@@ -12,8 +12,9 @@ import { spawn } from "node:child_process";
 import { constants } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
-import { isProcessAlive, isProcessIdentityLive, ownedChild, procfsDocument, terminate } from "../../src/process/process-facts.ts";
+import { isProcessAlive, isProcessIdentityLive, ownedChild, processIdentity, procfsDocument, terminate } from "../../src/process/process-facts.ts";
 import { boundedEnding, kernelCpuLimit, snapshotSubprocessBounds, type SubprocessBounds } from "../../src/process/subprocess-bounds.ts";
 import { boundedRunDiagnostic, resolveCpuBoundedStop, runBoundedTestProcess, runCpuBounded } from "../../src/process/supervised-run.ts";
 import { ensureTestProcessSupervisor } from "../../guardian/build.ts";
@@ -25,6 +26,28 @@ import { canonicalJson } from "../../src/kernel/integrity.ts";
 const TIGHT: SubprocessBounds = { cpuBudgetMs: 400, stallMs: 600, hangBackstopMs: 120_000, pollMs: 50, killGraceMs: 200, outputBytes: 1 << 20 };
 const NODE = process.execPath;
 const ENV = { PATH: process.env["PATH"] ?? "" };
+
+/** Data for the builtins-only fixture; no arbitrary source or command is admitted. */
+type GrandchildFixture = Readonly<
+  | { role: "quiet"; lifetimeMs: number }
+  | { role: "burn"; cpuMs: number }
+  | { role: "linger"; cpuCapMs: number }
+  | { role: "owned-pipe"; directory: string; release: string; closed: string; timedOut: string; lifetimeMs: number }
+>;
+type LeaderFixture = Readonly<{
+  role: "leader"; pidFile: string; child: GrandchildFixture; leaderBurnMs: number;
+  rendezvous?: Readonly<{ detached: boolean; admitFile: string; readyFile: string }>;
+}>;
+type BoundedFixture = GrandchildFixture | LeaderFixture | Readonly<
+  | { role: "term-exit"; directory: string; leaderPid: string; ready: string; start: string; handled: string; fallback: string; lifetimeMs: number }
+  | { role: "snapshot-release"; directory: string; ready: string; release: string; pidFile?: string }
+  | { role: "observer-release"; directory: string; ready: string; release: string; lifetimeMs: number }
+>;
+const BOUNDED_FIXTURE = fileURLToPath(new URL("./bounded-run-fixture.mjs", import.meta.url));
+function fixtureArguments(fixture: BoundedFixture): readonly string[] {
+  return [BOUNDED_FIXTURE, JSON.stringify(fixture)];
+}
+
 
 test("the canonical bounds snapshot admits only known scalar bounds, freezes their values and never reads compatible extras", () => {
   const sentinel = "DIAGNOSTIC_PRIVATE_EXTRA_SENTINEL";
@@ -101,36 +124,28 @@ test("the work-bounded run: a command that exits at once is never mistaken for a
 /**
  * A leader that starts a grandchild INHERITING its pipes (same process group), records the
  * grandchild's pid in `pidFile`, optionally burns `leaderBurnMs` of CPU, and exits. The
- * grandchild runs `grandchild` (a node one-liner) while holding the pipes open.
+ * grandchild runs the selected fixed fixture behavior while holding the pipes open.
  */
-function leaderWithGrandchild(pidFile: string, grandchild: string, leaderBurnMs = 0, rendezvous?: Readonly<{ detached: boolean; admitFile: string; readyFile: string }>): string {
-  const stdio = rendezvous === undefined ? '"inherit"' : '["ignore", "inherit", "inherit", "ipc"]';
-  const detached = rendezvous?.detached === true ? ", detached: true" : "";
-  return [
-    `const { spawn } = require("node:child_process");`,
-    `const g = spawn(process.execPath, ["-e", ${JSON.stringify(grandchild)}], { stdio: ${stdio}${detached} });`,
-    `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(g.pid));`,
-    `const used = () => { const u = process.cpuUsage(); return (u.user + u.system) / 1000; }; const until = used() + ${String(leaderBurnMs)}; while (used() < until) {}`,
-    rendezvous === undefined ? `process.exit(0);` : `const fs = require("node:fs"); let ready = false; let admitted = false; const finish = () => { if (!ready || admitted || !fs.existsSync(${JSON.stringify(rendezvous.admitFile)})) return; admitted = true; admission.close(); process.exit(0); }; const admission = fs.watch(require("node:path").dirname(${JSON.stringify(rendezvous.admitFile)}), finish); g.once("message", (message) => { if (message === "ready") { ready = true; fs.writeFileSync(${JSON.stringify(rendezvous.readyFile)}, "ready"); finish(); } }); finish();`,
-  ].join(" ");
+function leaderWithGrandchild(pidFile: string, grandchild: GrandchildFixture, leaderBurnMs = 0, rendezvous?: Readonly<{ detached: boolean; admitFile: string; readyFile: string }>): LeaderFixture {
+  return { role: "leader", pidFile, child: grandchild, leaderBurnMs, ...(rendezvous === undefined ? {} : { rendezvous }) };
 }
 
 test("the work-bounded run bounds the whole GROUP: a grandchild holding the pipe asleep is a stall, one burning CPU is over budget, and the leader's CPU never leaves the total when it exits", async () => {
   const dir = createTempDir("bounded-group-");
   // 1. The leader exits at once; the grandchild sleeps holding the pipe: the run lasts, then stalls, and the group dies.
   const sleeper = join(dir, "sleeper");
-  const asleep = await runCpuBounded(NODE, ["-e", leaderWithGrandchild(sleeper, QUIET)], { cwd: dir, env: ENV, bounds: TIGHT });
+  const asleep = await runCpuBounded(NODE, fixtureArguments(leaderWithGrandchild(sleeper, { role: "quiet", lifetimeMs: QUIET_LIFE_MS })), { cwd: dir, env: ENV, bounds: TIGHT });
   assert.equal(asleep.ending, "stalled");
   assert.equal(isProcessAlive(Number(readFileSync(sleeper, "utf8"))), false, "the grandchild was stopped with its group");
   // 2. The grandchild burns CPU after the leader exits: over budget, the group dies.
   const burner = join(dir, "burner");
-  const burning = await runCpuBounded(NODE, ["-e", leaderWithGrandchild(burner, SPIN)], { cwd: dir, env: ENV, bounds: TIGHT });
+  const burning = await runCpuBounded(NODE, fixtureArguments(leaderWithGrandchild(burner, { role: "burn", cpuMs: SPIN_CAP_MS })), { cwd: dir, env: ENV, bounds: TIGHT });
   assert.equal(burning.ending, "cpu-exhausted");
   assert.equal(isProcessAlive(Number(readFileSync(burner, "utf8"))), false, "the burning grandchild was stopped with its group");
   // 3. The leader burns past the budget, then exits (reaped by this process) while an idle grandchild holds the pipe:
   //    its CPU stays in the total, so the run is over budget, never merely stalled.
   const spent = join(dir, "spent");
-  const leaderSpent = await runCpuBounded(NODE, ["-e", leaderWithGrandchild(spent, QUIET, 700)], { cwd: dir, env: ENV, bounds: { ...TIGHT, stallMs: 5_000 } });
+  const leaderSpent = await runCpuBounded(NODE, fixtureArguments(leaderWithGrandchild(spent, { role: "quiet", lifetimeMs: QUIET_LIFE_MS }, 700)), { cwd: dir, env: ENV, bounds: { ...TIGHT, stallMs: 5_000 } });
   assert.equal(leaderSpent.ending, "cpu-exhausted");
   assert.ok((leaderSpent.cpuMs ?? 0) > TIGHT.cpuBudgetMs, `the total kept the exited leader's work (${String(leaderSpent.cpuMs)} ms)`);
   assert.equal(isProcessAlive(Number(readFileSync(spent, "utf8"))), false);
@@ -141,8 +156,7 @@ test("a stopped run answers only once its GROUP is gone: a member that closes it
   const member = join(dir, "member");
   // The grandchild works in slices (so its SIGTERM handler runs), closes its stdout and stderr on SIGTERM (the run's
   // pipes close at once) and keeps working, up to its own CPU cap. Only the terminator's SIGKILL ends it.
-  const lingering = `const fs = require("node:fs"); process.on("SIGTERM", () => { fs.closeSync(1); fs.closeSync(2); }); const used = () => { const u = process.cpuUsage(); return (u.user + u.system) / 1000; }; const t = setInterval(() => { const until = used() + 20; while (used() < until) {} if (used() > ${String(SPIN_CAP_MS)}) clearInterval(t); }, 0);`;
-  const run = await runCpuBounded(NODE, ["-e", leaderWithGrandchild(member, lingering)], { cwd: dir, env: ENV, bounds: TIGHT });
+  const run = await runCpuBounded(NODE, fixtureArguments(leaderWithGrandchild(member, { role: "linger", cpuCapMs: SPIN_CAP_MS })), { cwd: dir, env: ENV, bounds: TIGHT });
   assert.equal(run.ending, "cpu-exhausted");
   assert.equal(isProcessAlive(Number(readFileSync(member, "utf8"))), false, "the member that let go of the pipes was still running when the run answered");
 });
@@ -185,21 +199,13 @@ async function observeNormalTermExit() {
   const start = join(dir, "start");
   const handled = join(dir, "term-handled");
   const fallback = join(dir, "fixture-backstop");
-  const command = [
-    `process.on("SIGTERM", () => { require("node:fs").writeFileSync(${JSON.stringify(handled)}, "term"); process.exit(0); });`,
-    `setTimeout(() => { require("node:fs").writeFileSync(${JSON.stringify(fallback)}, "fixture safety only"); process.exit(73); }, ${String(QUIET_LIFE_MS)});`,
-    `require("node:fs").writeFileSync(${JSON.stringify(leaderPid)}, String(process.pid));`,
-    'const fs = require("node:fs"); let started = false;',
-    `const begin = () => { if (started || !fs.existsSync(${JSON.stringify(start)})) return; started = true; admission.close(); };`,
-    `const admission = fs.watch(${JSON.stringify(dir)}, begin);`,
-    `fs.writeFileSync(${JSON.stringify(ready)}, "ready"); begin();`,
-  ].join(" ");
+  const command = fixtureArguments({ role: "term-exit", directory: dir, leaderPid, ready, start, handled, fallback, lifetimeMs: QUIET_LIFE_MS });
   let leader: ReturnType<typeof ownedChild> | undefined;
   let leaderGoneWhenAnswered = false;
   let cleanup: Awaited<ReturnType<typeof terminate>> | null = null;
   let run: Awaited<ReturnType<typeof runCpuBounded>> | undefined;
   try {
-    run = await runCpuBounded(NODE, ["-e", command], {
+    run = await runCpuBounded(NODE, command, {
       cwd: dir, env: ENV, bounds: TIGHT,
       onObservation: (event) => {
         if (event.phase !== "watch" || event.diagnostics.stopRequest !== null || !existsSync(ready) || leader !== undefined) return;
@@ -330,13 +336,8 @@ test("the actual bounded watch and record use one admitted snapshot after caller
   let stage = 0;
   let observedAfterMutation = false;
   let stoppedAfterMutation = false;
-  const child = [
-    'const fs = require("node:fs"); let ended = false;',
-    `const finish = () => { if (ended || !fs.existsSync(${JSON.stringify(release)})) return; ended = true; watch.close(); process.stdout.write("SNAPSHOT_FROZEN"); };`,
-    `const watch = fs.watch(${JSON.stringify(dir)}, finish);`,
-    `fs.writeFileSync(${JSON.stringify(ready)}, "ready"); finish();`,
-  ].join(" ");
-  const run = await runCpuBounded(NODE, ["-e", child], {
+  const child = fixtureArguments({ role: "snapshot-release", directory: dir, ready, release });
+  const run = await runCpuBounded(NODE, child, {
     cwd: dir, env: ENV, bounds: caller,
     onObservation: (event) => {
       if (event.phase !== "watch") return;
@@ -357,6 +358,59 @@ test("the actual bounded watch and record use one admitted snapshot after caller
   assert.equal(run.stdout.toString("utf8"), "SNAPSHOT_FROZEN");
   assert.deepEqual(run.diagnostics.admittedBounds, TIGHT);
   assert.equal(Object.isFrozen(run.diagnostics.admittedBounds), true);
+});
+
+test("fixed fixture programs preserve quote, backslash and newline path data without generating code", async () => {
+  const programBefore = readFileSync(BOUNDED_FIXTURE);
+  const names = ["plain", "quote'\"", "back\\slash", "line\nbreak"] as const;
+  for (const name of names) {
+    const dir = createTempDir("bounded-fixture-data-");
+    const ready = join(dir, "ready-" + name);
+    const release = join(dir, "release-" + name);
+    const pidFile = join(dir, "pid-" + name);
+    const fixture: BoundedFixture = { role: "snapshot-release", directory: dir, ready, release, pidFile };
+    let owned: ReturnType<typeof ownedChild> | undefined;
+    let ownedDuringRead = false;
+    let commandLine: string | undefined;
+    try {
+      const run = await runCpuBounded(NODE, fixtureArguments(fixture), {
+        cwd: dir, env: ENV, bounds: TIGHT,
+        onObservation: (event) => {
+          if (event.phase !== "watch" || event.diagnostics.stopRequest !== null || owned !== undefined || !existsSync(ready)) return;
+          owned = ownedChild({ pid: Number(readFileSync(pidFile, "utf8")) });
+          const before = processIdentity(owned.pid);
+          const knownBefore = owned.startTime !== null && before.startTime !== null && before.startTime === owned.startTime;
+          commandLine = knownBefore ? procfsDocument(String(owned.pid), "cmdline") : undefined;
+          const after = processIdentity(owned.pid);
+          ownedDuringRead = knownBefore && after.startTime !== null && after.startTime === owned.startTime && isProcessIdentityLive(owned);
+          writeFileSync(release, "release");
+        },
+      });
+      assert.equal(run.ending, "exited", boundedRunDiagnostic(run));
+      assert.deepEqual([run.status, run.signal], [0, null], boundedRunDiagnostic(run));
+      assert.equal(run.stdout.toString("utf8"), "SNAPSHOT_FROZEN");
+      assert.equal(ownedDuringRead, true, "the argv read is bracketed by readable non-null start times matching the captured child identity");
+      assert.notEqual(commandLine, undefined, "the real owned child's argv must be observable, never guessed");
+      const actualArguments = commandLine!.split("\0");
+      if (actualArguments.at(-1) === "") actualArguments.pop();
+      assert.equal(actualArguments[0], NODE);
+      assert.equal(actualArguments[1], BOUNDED_FIXTURE, "FIXTURE_SOURCE_DATA_BOUNDARY: the running child executes the fixed file, not input-generated source");
+      assert.equal(actualArguments.length, 3, "only one JSON data argument accompanies the fixed program");
+      assert.deepEqual(JSON.parse(actualArguments[2]!), fixture, "the actual native argv round-trips every path character");
+      assert.deepEqual(readFileSync(actualArguments[1]!), programBefore, "the program actually executed is byte-identical for every input");
+      assert.equal(readFileSync(ready, "utf8"), "ready");
+      assert.equal(readFileSync(release, "utf8"), "release");
+      assert.deepEqual(readFileSync(BOUNDED_FIXTURE), programBefore, "fixture data never rewrites the source file");
+      assert.equal(owned !== undefined && !isProcessIdentityLive(owned), true, "the owned fixture is gone when its run answers");
+    } finally {
+      writeFileSync(release, "release");
+      if (owned !== undefined) {
+        const cleanup = await terminate({ group: owned }, { graceMs: TIGHT.killGraceMs });
+        assert.notEqual(cleanup.ending, "unconfirmed");
+      }
+    }
+  }
+  assert.deepEqual(readFileSync(BOUNDED_FIXTURE), programBefore, "all character cases retain the same fixed source bytes");
 });
 
 test("NO-LOAD: a busy command a loaded host starves of its core is NEVER stalled (its run-queue wait is not held against it); a blocked one is", async () => {
@@ -453,14 +507,7 @@ async function observeOwnedPipeHolder(detached: boolean): Promise<Readonly<{
   const closedWatch = watch(dir, guarded("test.bounded-pair.helper-closed", () => {
     if (existsSync(closed)) resolveClosed();
   }));
-  const helper = [
-    'const fs = require("node:fs"); let done = false;',
-    `const finish = (reason) => { if (done) return; done = true; monitor.close(); clearTimeout(cleanup); if (reason === "cleanup") fs.writeFileSync(${JSON.stringify(timedOut)}, "cleanup only"); fs.writeFileSync(${JSON.stringify(closed + ".next")}, reason); fs.renameSync(${JSON.stringify(closed + ".next")}, ${JSON.stringify(closed)}); process.exit(reason === "cleanup" ? 71 : 0); };`,
-    `const release = () => { if (fs.existsSync(${JSON.stringify(release)})) finish("release"); };`,
-    `const monitor = fs.watch(${JSON.stringify(dir)}, release);`,
-    `const cleanup = setTimeout(() => finish("cleanup"), ${String(QUIET_LIFE_MS)});`,
-    'process.on("SIGTERM", () => finish("term")); process.send("ready"); release();',
-  ].join(" ");
+  const helper: GrandchildFixture = { role: "owned-pipe", directory: dir, release, closed, timedOut, lifetimeMs: QUIET_LIFE_MS };
   let ownedHelper: ReturnType<typeof ownedChild> | undefined;
   let authoritativeGone = false;
   let realLiveStall = false;
@@ -470,7 +517,7 @@ async function observeOwnedPipeHolder(detached: boolean): Promise<Readonly<{
   let missingCloseAfterExit = false;
   let run: Awaited<ReturnType<typeof runCpuBounded>>;
   try {
-    run = await runCpuBounded(NODE, ["-e", leaderWithGrandchild(pidFile, helper, 0, { detached, admitFile: admit, readyFile: ready })], {
+    run = await runCpuBounded(NODE, fixtureArguments(leaderWithGrandchild(pidFile, helper, 0, { detached, admitFile: admit, readyFile: ready })), {
       cwd: dir, env: ENV, bounds: TIGHT,
       onObservation: (event) => {
         if (event.phase === "watch" && ownedHelper === undefined && event.diagnostics.stopRequest === null && existsSync(ready)) {
@@ -547,7 +594,7 @@ test("controlled native leader exit still bounds its live same-group quiet holde
   assert.equal(observed.run.ending, "stalled", boundedRunDiagnostic(observed.run));
 });
 
-const OBSERVER_LIFECYCLE_DRIVER = "// Native-supervised fixture child for observer lifecycle checks.\nimport assert from \"node:assert/strict\";\nimport { existsSync, readFileSync, writeFileSync, writeSync } from \"node:fs\";\nconst c = JSON.parse(process.argv[2]);\n(await import(c.bootstrapUrl)).bootstrapProcess({ role: \"cli\" });\nconst policy = await import(c.policyUrl);\nconst { runCpuBounded, boundedRunDiagnostic } = await import(c.runnerUrl);\nconst { isProcessAlive } = await import(c.factsUrl);\nlet seen = false;\nlet rejectObserver;\nlet rejected = false;\nconst held = new Promise((_resolve, reject) => { rejectObserver = reject; });\nlet nativeEvent = null;\nlet terminationEvent = null;\nconst mutations = Object.create(null);\nconst trySet = (name, object, key, value) => {\n  if (object !== null && !(name in mutations)) mutations[name] = Reflect.set(object, key, value);\n};\nassert.deepEqual(policy.processFaultCounts(), { guardedCallbackFaults: 0, unhandledRejections: 0, uncaughtExceptions: 0 });\nconst run = await runCpuBounded(process.execPath, [\"-e\", c.command], {\n  cwd: c.cwd, env: c.env, bounds: c.bounds,\n  onObservation: (event) => {\n    if (c.mode === \"immutable\") {\n      seen = true;\n      const d = event.diagnostics;\n      if (d.lastObservation?.nativeExit !== null && d.lastObservation?.nativeExit !== undefined) nativeEvent ??= event;\n      if (event.phase === \"termination\") terminationEvent = event;\n      trySet(\"bounds\", d.admittedBounds, \"stallMs\", 1);\n      trySet(\"observation\", d.lastObservation, \"idleMs\", -1);\n      trySet(\"nativeExit\", d.lastObservation?.nativeExit ?? null, \"signal\", \"SIGXCPU\");\n      trySet(\"stop\", d.stopRequest, \"ending\", \"hung\");\n      trySet(\"stopObservation\", d.stopRequest?.observation ?? null, \"idleMs\", -1);\n      trySet(\"termination\", d.termination, \"ending\", \"unconfirmed\");\n      return { ending: \"cpu-rlimit\", status: 99, signal: \"SIGXCPU\", diagnostics: { admittedBounds: { stallMs: 1 } } };\n    }\n    if (c.mode === \"throw\") {\n      if (!seen && event.phase === \"termination\") {\n        seen = true;\n        throw new TypeError(\"BOUNDED_OBSERVER_SYNC\");\n      }\n      return;\n    }\n    if (!seen && event.phase === \"watch\" && existsSync(c.ready)) {\n      seen = true;\n      writeFileSync(c.release, \"release\");\n      return held;\n    }\n  },\n});\nassert.equal(seen, true, boundedRunDiagnostic(run));\nif (c.mode === \"reject\") {\n  assert.equal(run.ending, \"exited\", boundedRunDiagnostic(run));\n  assert.equal(run.status, 0);\n  assert.equal(rejected, false, \"actual run resolves while observer Promise is still pending\");\n  rejected = true;\n  rejectObserver(new RangeError(\"BOUNDED_OBSERVER_ASYNC\"));\n  await new Promise((resolve) => setImmediate(resolve));\n} else {\n  assert.equal(run.ending, \"stalled\", boundedRunDiagnostic(run));\n}\nif (c.mode === \"immutable\") {\n  assert.equal(run.status, 0);\n  assert.equal(run.signal, null);\n  assert.ok(nativeEvent);\n  assert.ok(terminationEvent);\n  assert.deepEqual(run.diagnostics.admittedBounds, c.bounds);\n  for (const name of [\"bounds\", \"observation\", \"nativeExit\", \"stop\", \"stopObservation\", \"termination\"]) assert.equal(mutations[name], false, name);\n  for (const event of [nativeEvent, terminationEvent]) {\n    assert.equal(Object.isFrozen(event), true);\n    assert.equal(Object.isFrozen(event.diagnostics), true);\n    for (const value of [event.diagnostics.admittedBounds, event.diagnostics.lastObservation, event.diagnostics.lastObservation?.nativeExit, event.diagnostics.stopRequest, event.diagnostics.stopRequest?.observation, event.diagnostics.termination]) {\n      if (value !== null && value !== undefined) assert.equal(Object.isFrozen(value), true);\n    }\n  }\n  assert.equal(isProcessAlive(Number(readFileSync(c.grandchild, \"utf8\"))), false);\n  assert.deepEqual(policy.processFaultCounts(), { guardedCallbackFaults: 0, unhandledRejections: 0, uncaughtExceptions: 0 });\n} else {\n  assert.deepEqual(policy.processFaultCounts(), { guardedCallbackFaults: 1, unhandledRejections: 0, uncaughtExceptions: 0 });\n  assert.match(policy.lastProcessFault(), /^callback fault in process\\.cpu-bounded\\.observation: /u);\n}\nwriteSync(1, \"BOUNDED_OBSERVER_LIFECYCLE \" + JSON.stringify({\n  mode: c.mode, seen, counts: policy.processFaultCounts(), last: policy.lastProcessFault(),\n  ending: run.ending, status: run.status, signal: run.signal,\n  pendingAtRunCompletion: c.mode === \"reject\", mutations,\n}) + \"\\n\");\nprocess.exitCode = 0;\nprocess.exit(0);\n";
+const OBSERVER_LIFECYCLE_DRIVER = "// Native-supervised fixture child for observer lifecycle checks.\nimport assert from \"node:assert/strict\";\nimport { existsSync, readFileSync, writeFileSync, writeSync } from \"node:fs\";\nconst c = JSON.parse(process.argv[2]);\n(await import(c.bootstrapUrl)).bootstrapProcess({ role: \"cli\" });\nconst policy = await import(c.policyUrl);\nconst { runCpuBounded, boundedRunDiagnostic } = await import(c.runnerUrl);\nconst { isProcessAlive } = await import(c.factsUrl);\nlet seen = false;\nlet rejectObserver;\nlet rejected = false;\nconst held = new Promise((_resolve, reject) => { rejectObserver = reject; });\nlet nativeEvent = null;\nlet terminationEvent = null;\nconst mutations = Object.create(null);\nconst trySet = (name, object, key, value) => {\n  if (object !== null && !(name in mutations)) mutations[name] = Reflect.set(object, key, value);\n};\nassert.deepEqual(policy.processFaultCounts(), { guardedCallbackFaults: 0, unhandledRejections: 0, uncaughtExceptions: 0 });\nconst run = await runCpuBounded(process.execPath, [c.fixturePath, JSON.stringify(c.fixture)], {\n  cwd: c.cwd, env: c.env, bounds: c.bounds,\n  onObservation: (event) => {\n    if (c.mode === \"immutable\") {\n      seen = true;\n      const d = event.diagnostics;\n      if (d.lastObservation?.nativeExit !== null && d.lastObservation?.nativeExit !== undefined) nativeEvent ??= event;\n      if (event.phase === \"termination\") terminationEvent = event;\n      trySet(\"bounds\", d.admittedBounds, \"stallMs\", 1);\n      trySet(\"observation\", d.lastObservation, \"idleMs\", -1);\n      trySet(\"nativeExit\", d.lastObservation?.nativeExit ?? null, \"signal\", \"SIGXCPU\");\n      trySet(\"stop\", d.stopRequest, \"ending\", \"hung\");\n      trySet(\"stopObservation\", d.stopRequest?.observation ?? null, \"idleMs\", -1);\n      trySet(\"termination\", d.termination, \"ending\", \"unconfirmed\");\n      return { ending: \"cpu-rlimit\", status: 99, signal: \"SIGXCPU\", diagnostics: { admittedBounds: { stallMs: 1 } } };\n    }\n    if (c.mode === \"throw\") {\n      if (!seen && event.phase === \"termination\") {\n        seen = true;\n        throw new TypeError(\"BOUNDED_OBSERVER_SYNC\");\n      }\n      return;\n    }\n    if (!seen && event.phase === \"watch\" && existsSync(c.ready)) {\n      seen = true;\n      writeFileSync(c.release, \"release\");\n      return held;\n    }\n  },\n});\nassert.equal(seen, true, boundedRunDiagnostic(run));\nif (c.mode === \"reject\") {\n  assert.equal(run.ending, \"exited\", boundedRunDiagnostic(run));\n  assert.equal(run.status, 0);\n  assert.equal(rejected, false, \"actual run resolves while observer Promise is still pending\");\n  rejected = true;\n  rejectObserver(new RangeError(\"BOUNDED_OBSERVER_ASYNC\"));\n  await new Promise((resolve) => setImmediate(resolve));\n} else {\n  assert.equal(run.ending, \"stalled\", boundedRunDiagnostic(run));\n}\nif (c.mode === \"immutable\") {\n  assert.equal(run.status, 0);\n  assert.equal(run.signal, null);\n  assert.ok(nativeEvent);\n  assert.ok(terminationEvent);\n  assert.deepEqual(run.diagnostics.admittedBounds, c.bounds);\n  for (const name of [\"bounds\", \"observation\", \"nativeExit\", \"stop\", \"stopObservation\", \"termination\"]) assert.equal(mutations[name], false, name);\n  for (const event of [nativeEvent, terminationEvent]) {\n    assert.equal(Object.isFrozen(event), true);\n    assert.equal(Object.isFrozen(event.diagnostics), true);\n    for (const value of [event.diagnostics.admittedBounds, event.diagnostics.lastObservation, event.diagnostics.lastObservation?.nativeExit, event.diagnostics.stopRequest, event.diagnostics.stopRequest?.observation, event.diagnostics.termination]) {\n      if (value !== null && value !== undefined) assert.equal(Object.isFrozen(value), true);\n    }\n  }\n  assert.equal(isProcessAlive(Number(readFileSync(c.grandchild, \"utf8\"))), false);\n  assert.deepEqual(policy.processFaultCounts(), { guardedCallbackFaults: 0, unhandledRejections: 0, uncaughtExceptions: 0 });\n} else {\n  assert.deepEqual(policy.processFaultCounts(), { guardedCallbackFaults: 1, unhandledRejections: 0, uncaughtExceptions: 0 });\n  assert.match(policy.lastProcessFault(), /^callback fault in process\\.cpu-bounded\\.observation: /u);\n}\nwriteSync(1, \"BOUNDED_OBSERVER_LIFECYCLE \" + JSON.stringify({\n  mode: c.mode, seen, counts: policy.processFaultCounts(), last: policy.lastProcessFault(),\n  ending: run.ending, status: run.status, signal: run.signal,\n  pendingAtRunCompletion: c.mode === \"reject\", mutations,\n}) + \"\\n\");\nprocess.exitCode = 0;\nprocess.exit(0);\n";
 
 function runBoundedObserverLifecycle(mode: "throw" | "reject" | "immutable") {
   const dir = createTempDir("bounded-observer-lifecycle-");
@@ -555,21 +602,18 @@ function runBoundedObserverLifecycle(mode: "throw" | "reject" | "immutable") {
   const ready = join(dir, "ready");
   const release = join(dir, "release");
   const grandchild = join(dir, "grandchild");
-  const controlled = [
-    'const fs = require("node:fs"); let ended = false; let cleanup;',
-    "const finish = () => { if (ended || !fs.existsSync(" + JSON.stringify(release) + ")) return; ended = true; clearTimeout(cleanup); watch.close(); };",
-    "const watch = fs.watch(" + JSON.stringify(dir) + ", finish);",
-    "cleanup = setTimeout(() => { if (ended) return; ended = true; watch.close(); process.exitCode = 86; }, " + String(QUIET_LIFE_MS) + ");",
-    "fs.writeFileSync(" + JSON.stringify(ready) + ', "ready"); finish();',
-  ].join(" ");
-  const command = mode === "reject" ? controlled : mode === "immutable" ? leaderWithGrandchild(grandchild, QUIET) : QUIET;
+  const fixture: BoundedFixture = mode === "reject"
+    ? { role: "observer-release", directory: dir, ready, release, lifetimeMs: QUIET_LIFE_MS }
+    : mode === "immutable"
+      ? leaderWithGrandchild(grandchild, { role: "quiet", lifetimeMs: QUIET_LIFE_MS })
+      : { role: "quiet", lifetimeMs: QUIET_LIFE_MS };
   writeFileSync(entry, OBSERVER_LIFECYCLE_DRIVER);
   const input = {
     bootstrapUrl: new URL("../../src/runtime/cli-debug.ts", import.meta.url).href,
     policyUrl: new URL("../../src/process/fault-policy.ts", import.meta.url).href,
     runnerUrl: new URL("../../src/process/supervised-run.ts", import.meta.url).href,
     factsUrl: new URL("../../src/process/process-facts.ts", import.meta.url).href,
-    mode, cwd: dir, ready, release, grandchild, command, bounds: TIGHT, env: ENV,
+    mode, cwd: dir, ready, release, grandchild, fixturePath: BOUNDED_FIXTURE, fixture, bounds: TIGHT, env: ENV,
   };
   return runBoundedTestProcess(ensureTestProcessSupervisor(), NODE, [entry, JSON.stringify(input)], {
     cwd: dir, env: process.env, timeoutMs: TIGHT.hangBackstopMs, killGraceMs: TIGHT.killGraceMs,
