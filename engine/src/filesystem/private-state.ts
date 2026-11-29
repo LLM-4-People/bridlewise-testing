@@ -1,11 +1,13 @@
 import { guarded } from "../process/fault-policy.ts";
-import { mkdirSync, readdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readdirSync, realpathSync, rmSync, type Stats } from "node:fs";
+import { basename, join } from "node:path";
 
 import { randomBytes, sha256 } from "../kernel/integrity.ts";
 import { ROOT_POLICY } from "../kernel/root-policy.ts";
+import { InputError } from "../kernel/errors.ts";
 import { isProcessIdentityLive, processIdentity, type ProcessIdentity } from "../process/process-facts.ts";
 import { auditEvent } from "../shared/debug/debug-system.ts";
+import type { ContainedFolder } from "./path-identity.ts";
 
 /**
  * THE PRIVATE-STATE MODES AND THE ONE STATE-DIRECTORY CREATOR.
@@ -25,6 +27,14 @@ import { auditEvent } from "../shared/debug/debug-system.ts";
  */
 export const PRIVATE_STATE_DIRECTORY_MODE = ROOT_POLICY.filesystemInfrastructure.privateState.directoryMode;
 export const PRIVATE_STATE_FILE_MODE = ROOT_POLICY.filesystemInfrastructure.privateState.fileMode;
+
+/** Why an existing directory cannot keep private state; the caller owns its refusal wording. */
+export function privateStateDirectoryRefusal(stat: Pick<Stats, "isDirectory" | "uid" | "mode">, ownerUid: number | undefined): "not-directory" | "different-owner" | "not-private" | undefined {
+  if (!stat.isDirectory()) return "not-directory";
+  if (ownerUid !== undefined && stat.uid !== ownerUid) return "different-owner";
+  if ((stat.mode & 0o077) !== 0) return "not-private";
+  return undefined;
+}
 
 /**
  * Creates `path` and every missing ancestor at the private-state mode, and
@@ -62,6 +72,9 @@ export function ensurePrivateStateDirectory(path: string): string {
  * tells an owned temporary, and its live or dead owner, from a real entry).
  */
 export function ownedTemporaryName(prefix: string): string {
+  if (typeof prefix !== "string" || basename(prefix) !== prefix || !OWNED_PREFIX.test(prefix)) {
+    throw new InputError("An owned temporary prefix must be a filename prefix ending in a hyphen.", "temporary_prefix_invalid");
+  }
   const owner = processIdentity();
   return `${prefix}${String(owner.pid)}-${String(owner.startTime ?? 0)}-${randomBytes(TEMPORARY_NONCE_BYTES).toString("hex")}`;
 }
@@ -89,21 +102,34 @@ export function isOwnedSiblingTemporary(name: string, kind: string): boolean {
 }
 
 const OWNER_FIELDS = `(\\d+)-(\\d+)-[0-9a-f]{${String(TEMPORARY_NONCE_BYTES * 2)}}`;
-const OWNED_SIBLING = new RegExp(`^\\..+\\.([A-Za-z][\\w]*(?:-[A-Za-z][\\w]*)*)-${OWNER_FIELDS}\\.tmp$`, "u");
-const OWNED_PER_RUN = new RegExp(`^[\\w.-]+?-${OWNER_FIELDS}$`, "u");
+const OWNED_PREFIX_PATTERN = "[^/\\0]+?-";
+const OWNED_PREFIX = new RegExp(`^${OWNED_PREFIX_PATTERN}$`, "u");
+const OWNED_SIBLING = new RegExp(`^\\.[^/\\0]+\\.([A-Za-z][\\w]*(?:-[A-Za-z][\\w]*)*)-${OWNER_FIELDS}\\.tmp$`, "u");
+const OWNED_PER_RUN = new RegExp(`^(${OWNED_PREFIX_PATTERN})${OWNER_FIELDS}$`, "u");
+/** An explicit retention intent, kept by both exit cleanup and every abandoned-directory sweep. */
+const RETAINED_TEMPORARY_SUFFIX = ".retained";
 
 /**
  * THE ONE PARSE of an owned temporary's name (either form): its owner (pid
  * and start time; `null` start time when unknown) and, for a sibling, its
  * kind — or `undefined` for a name that is not an owned temporary.
  */
-export function ownedTemporaryOwnerOf(name: string): (ProcessIdentity & Readonly<{ kind: string | null }>) | undefined {
-  const sibling = OWNED_SIBLING.exec(name);
-  const match = sibling === null ? OWNED_PER_RUN.exec(name) : null;
-  const pid = sibling?.[2] ?? match?.[1];
-  const start = sibling?.[3] ?? match?.[2];
+type OwnedTemporaryOwner = ProcessIdentity & Readonly<{ kind: string | null; retained?: true }>;
+
+export function ownedTemporaryOwnerOf(name: string): OwnedTemporaryOwner | undefined {
+  return parseOwnedTemporary(name);
+}
+
+/** One parse for public owner/liveness reads and exact-prefix or global reclamation. */
+function parseOwnedTemporary(name: string, requiredPrefix?: string): OwnedTemporaryOwner | undefined {
+  const retained = name.endsWith(RETAINED_TEMPORARY_SUFFIX);
+  const sibling = retained ? null : OWNED_SIBLING.exec(name);
+  const match = sibling === null ? OWNED_PER_RUN.exec(retained ? name.slice(0, -RETAINED_TEMPORARY_SUFFIX.length) : name) : null;
+  if (requiredPrefix !== undefined && (match === null || match[1] !== requiredPrefix)) return undefined;
+  const pid = sibling?.[2] ?? match?.[2];
+  const start = sibling?.[3] ?? match?.[3];
   if (pid === undefined || start === undefined) return undefined;
-  return Object.freeze({ pid: Number(pid), startTime: Number(start) === 0 ? null : Number(start), kind: sibling?.[1] ?? null });
+  return Object.freeze({ pid: Number(pid), startTime: Number(start) === 0 ? null : Number(start), kind: sibling?.[1] ?? null, ...(retained ? { retained: true as const } : {}) });
 }
 
 /** Whether `name` is an owned temporary (either form) whose owner still runs (a concurrent writer's, never swept). */
@@ -112,11 +138,7 @@ export function isOwnedTemporaryLive(name: string): boolean {
   return owner !== undefined && isProcessIdentityLive(owner);
 }
 
-function escapeForPattern(text: string): string {
-  return text.replace(/[\\^$.*+?()[\]{}|]/gu, "\\$&");
-}
-
-/** The owned temporary directories this process created and has not removed; each is removed when the process exits. */
+/** Nonretained owned directories this process has not removed; each is removed when it exits. */
 const LIVE_OWNED_DIRECTORIES = new Set<string>();
 let exitRemovalArmed = false;
 
@@ -140,22 +162,36 @@ function removeLiveOwnedDirectories(): void {
  * process's directories stayed forever: 164 guardian spawn directories were
  * found in /tmp).
  *
- * IT DIES WITH ITS PROCESS: a directory nobody removed (a caller that forgot
+ * IT DIES WITH ITS PROCESS by default: a directory nobody removed (a caller that forgot
  * to release it, a test that returned early) is removed when the process
  * exits; one the process could not remove because it was KILLED is swept by
  * the next creation under the same parent, its owner being dead. Remove one
- * earlier with {@link removeOwnedTemporaryDirectory}.
+ * earlier with {@link removeOwnedTemporaryDirectory}. Explicit `retainOnExit`
+ * keeps it for inspection: the naming owner records that intent so neither
+ * exit cleanup nor a later abandoned-directory sweep removes it.
  */
-export function createOwnedTemporaryDirectory(parent: string, prefix: string): string {
-  sweepAbandonedTemporaries(parent, prefix);
-  const directory = join(parent, ownedTemporaryName(prefix));
+export function createOwnedTemporaryDirectory(parent: string | ContainedFolder, prefix: string, options: Readonly<{ retainOnExit?: boolean }> = {}): string {
+  const name = ownedTemporaryName(prefix);
+  const retainOnExit = options.retainOnExit === true;
+  const parentPath = typeof parent === "string" ? parent : parent.path;
+  sweepAbandonedTemporaries(parentPath, prefix);
+  const directory = join(parentPath, `${name}${retainOnExit ? RETAINED_TEMPORARY_SUFFIX : ""}`);
   mkdirSync(directory, { mode: PRIVATE_STATE_DIRECTORY_MODE });
+  let actual: string;
+  try {
+    // A descriptor-held parent can close after creation; lifetime cleanup keeps the actual path.
+    actual = typeof parent === "string" ? directory : realpathSync(directory);
+  } catch (error) {
+    try { rmSync(directory, { recursive: true, force: true }); } catch (cleanup) { throw new AggregateError([error, cleanup], "Temporary path resolution and cleanup failed"); }
+    throw error;
+  }
+  if (retainOnExit) return actual;
   if (!exitRemovalArmed) {
     exitRemovalArmed = true;
     process.once("exit", guarded("filesystem.owned-temporaries.exit-removal", removeLiveOwnedDirectories));
   }
-  LIVE_OWNED_DIRECTORIES.add(directory);
-  return directory;
+  LIVE_OWNED_DIRECTORIES.add(actual);
+  return actual;
 }
 
 /** Removes an {@link createOwnedTemporaryDirectory} directory now (idempotent). */
@@ -166,7 +202,7 @@ export function removeOwnedTemporaryDirectory(directory: string): void {
 
 /**
  * The entries of `parent` named by {@link ownedTemporaryName} with `prefix`
- * whose owner is no longer running; with no prefix, every owned name there
+ * whose owner is no longer running and did not explicitly retain it; with no prefix, every owned name there
  * (any prefix, told apart by the owner fields and the policy-sized nonce) — the
  * sweep a test runner makes of its temp root when a run ends, since a test
  * worker ended by a signal runs no exit hook.
@@ -179,16 +215,9 @@ export function abandonedTemporaries(parent: string, prefix?: string): readonly 
     // No parent yet: nothing was ever left there.
     return [];
   }
-  const prefixed = prefix === undefined ? undefined : new RegExp(`^${escapeForPattern(prefix)}(\\d+)-(\\d+)-[0-9a-f]+$`, "u");
   return entries.filter((entry) => {
-    if (prefixed === undefined) {
-      const owner = ownedTemporaryOwnerOf(entry);
-      return owner !== undefined && owner.kind === null && !isProcessIdentityLive(owner);
-    }
-    const match = prefixed.exec(entry);
-    if (match === null) return false;
-    const startTime = Number(match[2]);
-    return !isProcessIdentityLive({ pid: Number(match[1]), startTime: startTime === 0 ? null : startTime });
+    const owner = parseOwnedTemporary(entry, prefix);
+    return owner !== undefined && owner.retained !== true && owner.kind === null && !isProcessIdentityLive(owner);
   });
 }
 

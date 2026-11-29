@@ -4,6 +4,7 @@
  * offset per entry indexes the file, and the write buffer has a fixed size.
  */
 import { closeSync, existsSync, ftruncateSync, openSync, readSync, unlinkSync, writeSync } from "node:fs";
+import { admitPrivateStorageFile } from "../../filesystem/temporary-root.ts";
 import { PRIVATE_STATE_FILE_MODE } from "../../filesystem/private-state.ts";
 import { HarnessError, InputError } from "../../kernel/errors.ts";
 import { bestEffort } from "../../shared/best-effort.ts";
@@ -71,10 +72,10 @@ export class ContentStore {
   private destroyed = false;
 
   constructor(path: string, maxEntries: number) {
-    this.path = path;
     this.offsets = new ContentOffsets(maxEntries);
-    if (existsSync(path)) unlinkSync(path);
-    this.fd = openSync(path, "w+", PRIVATE_STATE_FILE_MODE);
+    this.path = admitPrivateStorageFile(path);
+    if (existsSync(this.path)) unlinkSync(this.path);
+    this.fd = openSync(this.path, "w+", PRIVATE_STATE_FILE_MODE);
   }
 
   private descriptor(): number {

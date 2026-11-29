@@ -179,10 +179,6 @@
       "reason": "#563"
     },
     {
-      "key": "architecture-effect-boundary:src/filesystem/temporary-root.ts:pure:filesystem-read",
-      "reason": "#563"
-    },
-    {
       "key": "architecture-effect-boundary:src/git/checkout-state-record.ts:pure:filesystem-read",
       "reason": "#563"
     },
@@ -752,10 +748,6 @@
     },
     {
       "key": "architecture-effect-owner:src/filesystem/self-protection/key-home.ts:node:fs:filesystem-read,filesystem-write",
-      "reason": "#563"
-    },
-    {
-      "key": "architecture-effect-owner:src/filesystem/temporary-root.ts:node:fs:filesystem-read",
       "reason": "#563"
     },
     {
@@ -3164,10 +3156,6 @@
     },
     {
       "key": "production-effect-api:mcp/transport/stdio.ts:kill",
-      "reason": "#563"
-    },
-    {
-      "key": "production-effect-api:memory/scale/memory-store-1b.ts:mkdirSync",
       "reason": "#563"
     },
     {

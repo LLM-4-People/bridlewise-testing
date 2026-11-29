@@ -7,12 +7,13 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { temporaryRootHeadroom, temporaryRootKeepOutRefusal, temporaryRootPreflightLine } from "../../src/filesystem/temporary-root.ts";
+import { admitPrivateTemporaryRoot, openPrivateTemporaryRoot, temporaryRootHeadroom, temporaryRootKeepOutRefusal, temporaryRootPreflightLine } from "../../src/filesystem/temporary-root.ts";
+import { createOwnedTemporaryDirectory, privateStateDirectoryRefusal } from "../../src/filesystem/private-state.ts";
 import { PRODUCT_NAME } from "../../src/kernel/product-identity.ts";
 import { ROOT_POLICY } from "../../src/kernel/root-policy.ts";
 import { createTempDir } from "../support/temp-dir.ts";
@@ -104,4 +105,80 @@ test("DRIVEN: the web runner sweeps what ended processes left in its temp root w
   assert.equal(web.status, 0, web.stderr);
   assert.equal(existsSync(abandoned), false, "the web runner's end-of-run sweep did not run");
   assert.match(web.stderr, /\[run-tests\] removed 1 temporary folder\(s\) left by ended processes/u);
+});
+
+test("sensitive temporary admission creates nothing and the shared creator makes only private scratch", () => {
+  const parent = createTempDir("sensitive-temp-parent-");
+  const harness = fileURLToPath(new URL("../../", import.meta.url));
+  const before = readdirSync(parent);
+  assert.equal(admitPrivateTemporaryRoot(harness, parent), parent);
+  assert.deepEqual(readdirSync(parent), before, "admission must be read-only");
+  const held = openPrivateTemporaryRoot(harness, parent);
+  let scratch: string;
+  try { scratch = createOwnedTemporaryDirectory(held, "capture-"); } finally { held.close(); }
+  assert.ok(scratch.startsWith(`${parent}/capture-`));
+  assert.equal(statSync(scratch).mode & 0o777, 0o700);
+  assert.deepEqual(readdirSync(scratch), []);
+  assert.deepEqual(readdirSync(parent), [scratch.slice(parent.length + 1)]);
+});
+
+test("sensitive temporary state refuses public host roots and their aliases before creating anything", () => {
+  const parent = createTempDir("sensitive-temp-public-alias-");
+  const harness = fileURLToPath(new URL("../../", import.meta.url));
+  const alias = join(parent, "public");
+  symlinkSync("/tmp", alias);
+  for (const root of ["/tmp", "/tmp/not-yet-created-sensitive-temp", "/var/tmp", alias, join(alias, "not-yet-created"), "/proc/self/root/tmp"]) {
+    assert.throws(() => admitPrivateTemporaryRoot(harness, root), { code: "temporary_root_public" }, root);
+  }
+  assert.deepEqual(readdirSync(parent), ["public"]);
+});
+
+test("sensitive temporary state refuses links at either directory depth, nonprivate roots and absent roots", () => {
+  const parent = createTempDir("sensitive-temp-unsafe-");
+  const real = join(parent, "real");
+  const nested = join(real, "nested");
+  mkdirSync(nested, { recursive: true, mode: 0o700 });
+  const alias = join(parent, "alias");
+  symlinkSync(real, alias);
+  const harness = fileURLToPath(new URL("../../", import.meta.url));
+  for (const root of [alias, join(alias, "nested")]) {
+    assert.throws(() => admitPrivateTemporaryRoot(harness, root), (error: unknown) => {
+      assert.ok(error instanceof Error && "code" in error);
+      assert.ok(["path_through_link", "path_not_a_folder"].includes(String(error.code)), error.message);
+      return true;
+    });
+  }
+  chmodSync(real, 0o755);
+  assert.throws(() => admitPrivateTemporaryRoot(harness, real), { code: "temporary_root_unsafe" });
+  const missing = join(parent, "missing");
+  assert.throws(() => admitPrivateTemporaryRoot(harness, missing), { code: "temporary_root_missing" });
+  assert.equal(existsSync(missing), false);
+  assert.deepEqual(readdirSync(real), ["nested"]);
+  assert.deepEqual(readdirSync(nested), []);
+});
+
+test("sensitive temporary state retains the existing relative and safety-floor refusals and rejects escaping prefixes", () => {
+  const { home, harnessRoot, state } = plantedHome();
+  withHome(home, () => {
+    assert.throws(() => admitPrivateTemporaryRoot(harnessRoot, "relative/temp"), { code: "temporary_root_kept_out" });
+    assert.throws(() => admitPrivateTemporaryRoot(harnessRoot, join(state, `${PRODUCT_NAME}-tmp`, "run")), { code: "temporary_root_kept_out" });
+  });
+  const parent = createTempDir("sensitive-temp-prefix-");
+  for (const prefix of ["", ".", "..", "../escape-", "/escape-", "null\0name"]) {
+    assert.throws(() => createOwnedTemporaryDirectory(parent, prefix), { code: "temporary_prefix_invalid" });
+  }
+  assert.deepEqual(readdirSync(parent), []);
+});
+
+test("private-home and temporary-root share one directory privacy verdict without changing absent-owner semantics", () => {
+  const root = createTempDir("private-directory-verdict-");
+  const privateDirectory = statSync(root);
+  assert.equal(privateStateDirectoryRefusal(privateDirectory, privateDirectory.uid), undefined);
+  assert.equal(privateStateDirectoryRefusal(privateDirectory, undefined), undefined);
+  assert.equal(privateStateDirectoryRefusal(privateDirectory, privateDirectory.uid + 1), "different-owner");
+  chmodSync(root, 0o755);
+  assert.equal(privateStateDirectoryRefusal(statSync(root), privateDirectory.uid), "not-private");
+  const file = join(root, "public-fixture.txt");
+  writeFileSync(file, "public fixture only\n");
+  assert.equal(privateStateDirectoryRefusal(statSync(file), privateDirectory.uid), "not-directory");
 });

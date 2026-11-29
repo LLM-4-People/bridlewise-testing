@@ -30,7 +30,7 @@ import { SecurityError } from "../kernel/errors.ts";
 import { ROOT_POLICY } from "../kernel/root-policy.ts";
 import { protectedCheckoutsOfThisProcess } from "./checkout-write-door.ts";
 import { identityOverlapIndex, resolveLocation, type ResolvedAbsolutePath } from "./path-identity.ts";
-import { PRIVATE_STATE_DIRECTORY_MODE } from "./private-state.ts";
+import { privateStateDirectoryRefusal, PRIVATE_STATE_DIRECTORY_MODE } from "./private-state.ts";
 import { userBaseFolder } from "./user-folders.ts";
 
 /** Where a private home is: the policy block every home declares in ROOT_POLICY. */
@@ -110,15 +110,7 @@ export function admitPrivateHome(home: PrivateHome, location: string, neighbours
     refuse(`The ${home.what} ${location} is a link; it is kept only in a real folder (point ${variable} at the folder itself).`, `${home.code}_unsafe`);
   }
   const resolved = resolveLocation(location, `the ${home.what}`);
-  // Created here: exactly the private mode whatever the umask (a umask can only remove bits).
-  if (mkdirSync(resolved, { recursive: true, mode: PRIVATE_STATE_DIRECTORY_MODE }) !== undefined) chmodSync(resolved, PRIVATE_STATE_DIRECTORY_MODE);
-  const stat = lstatSync(resolved);
-  if (!stat.isDirectory()) refuse(`The ${home.what} ${resolved} is not a folder (a link or a file), so nothing is kept there.`, `${home.code}_unsafe`);
-  const uid = process.getuid?.();
-  if (uid !== undefined && stat.uid !== uid) refuse(`The ${home.what} ${resolved} belongs to another user, so nothing is kept there.`, `${home.code}_unsafe`);
-  if ((stat.mode & 0o077) !== 0) {
-    refuse(`The ${home.what} ${resolved} can be read by other users (mode ${(stat.mode & 0o777).toString(8)}); run \`chmod 700 ${resolved}\` and start again.`, `${home.code}_unsafe`);
-  }
+  // Judge identity before mkdir: a refusal must not create a directory inside a neighbour.
   const identity = identityOverlapIndex();
   for (const neighbour of neighbours) {
     const place = resolveLocation(neighbour.path, neighbour.what);
@@ -128,6 +120,15 @@ export function admitPrivateHome(home: PrivateHome, location: string, neighbours
         `${home.code}_not_disjoint`,
       );
     }
+  }
+  // Created here: exactly the private mode whatever the umask (a umask can only remove bits).
+  if (mkdirSync(resolved, { recursive: true, mode: PRIVATE_STATE_DIRECTORY_MODE }) !== undefined) chmodSync(resolved, PRIVATE_STATE_DIRECTORY_MODE);
+  const stat = lstatSync(resolved);
+  const directoryRefusal = privateStateDirectoryRefusal(stat, process.getuid?.());
+  if (directoryRefusal === "not-directory") refuse(`The ${home.what} ${resolved} is not a folder (a link or a file), so nothing is kept there.`, `${home.code}_unsafe`);
+  if (directoryRefusal === "different-owner") refuse(`The ${home.what} ${resolved} belongs to another user, so nothing is kept there.`, `${home.code}_unsafe`);
+  if (directoryRefusal === "not-private") {
+    refuse(`The ${home.what} ${resolved} can be read by other users (mode ${(stat.mode & 0o777).toString(8)}); run \`chmod 700 ${resolved}\` and start again.`, `${home.code}_unsafe`);
   }
   return resolved;
 }

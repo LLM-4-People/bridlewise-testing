@@ -18,6 +18,7 @@
 // and `unified/unified-memory-store.ts` for the retrieval tier).
 
 import { existsSync, rmSync } from "node:fs";
+import { admitPrivateStorageFile } from "../../filesystem/temporary-root.ts";
 import { generateId } from "../../kernel/integrity.ts";
 import { InputError } from "../../kernel/errors.ts";
 import { handleError } from "../debug/debug-system.ts";
@@ -381,6 +382,8 @@ export function createSharedMemoryStore(options: SharedMemoryStoreOptions = {}):
     },
     setStorageBackend(backend) {
       if (backend === storage.backend) return;
+      // Admission precedes config changes, closing the old port and deleting its file.
+      const coldPath = config.storage.coldPath === null ? null : admitPrivateStorageFile(config.storage.coldPath);
       const previousBackend = storage.backend;
       // Validate + commit the config first (throws typed InputError on an
       // unknown backend, leaving the old port untouched).
@@ -391,8 +394,8 @@ export function createSharedMemoryStore(options: SharedMemoryStoreOptions = {}):
       // make the new port fail to open (sqlite) or read it as corruption.
       // Dropping it loses nothing: all tiers are held in memory and the full
       // snapshot is re-persisted in the new format below.
-      if (config.storage.coldPath !== null && existsSync(config.storage.coldPath)) {
-        rmSync(config.storage.coldPath, { force: true });
+      if (coldPath !== null && existsSync(coldPath)) {
+        rmSync(admitPrivateStorageFile(coldPath), { force: true });
       }
       try {
         storage = createStorage({ backend, path: config.storage.coldPath });

@@ -6,11 +6,10 @@
 
 import type { MemoryEntry } from "../memory-entry.ts";
 import type { StorageBackend } from "../memory-config.ts";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { InputError } from "../../../kernel/errors.ts";
-import { createOwnedTemporaryDirectory } from "../../../filesystem/private-state.ts";
+import { createPrivateTemporaryDirectory } from "../../../filesystem/temporary-root.ts";
 import { createAppendLogStorage } from "./append-log-backend.ts";
 import { createJsonStorage } from "./json-backend.ts";
 import { createMsgpackStorage } from "./msgpack-backend.ts";
@@ -43,7 +42,7 @@ export type BackendStorageOptions = Readonly<{ path: string }>;
 
 export function createStorage(options: StorageFactoryOptions): MemoryStoragePort {
   const backendOptions: BackendStorageOptions = {
-    path: options.path ?? join(createOwnedTemporaryDirectory(tmpdir(), "shared-memory-cold-"), `cold.${options.backend}`),
+    path: options.path ?? join(createPrivateTemporaryDirectory("shared-memory-cold-"), `cold.${options.backend}`),
   };
   switch (options.backend) {
     case "json":
