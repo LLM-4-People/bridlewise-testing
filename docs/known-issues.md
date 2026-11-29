@@ -22,7 +22,7 @@ This is a gap register, not a roadmap promise. Every item below is known, stated
 | [Provider coverage](#7-provider-coverage) | Only OpenAI-style protocols are verified; native Anthropic and Gemini adapters are not | Partial |
 | [No signed releases](#8-no-signed-releases) | Checksums and provenance help, but no OS-signed installer or independent audit | Partial |
 | [Social preview is manual](#9-social-preview-is-manual) | The repository card can drift from the current UI | Partial |
-| [No hosted demo](#10-no-hosted-demo) | Evaluation requires a clone, Node 24, and a provider | By design |
+| [Try the examples online and run your own project in a workspace](#10-try-the-examples-online-and-run-your-own-project-in-a-workspace) | The browser examples use an illustrative run record and simulated tool calls | Workspace required for your own project |
 
 ## 1. Pre-admission
 
@@ -120,15 +120,15 @@ Read the capability decisions, not just the boolean. Use a disposable copy. Trea
 
 **Status:** Partial. The asset exists; the update path is manual.
 
-## 10. No hosted demo
+<a id="10-no-hosted-demo"></a>
 
-**What it is.** There is no hosted demo, SaaS account, cloud execution, or one-click trial. Running Bridlewise requires a clone, Node `>=24.18 <25`, both dependency installs, and a model provider you configure.
+## 10. Try the examples online and run your own project in a workspace
 
-**Impact.** Evaluation has friction. A visitor cannot click a link and see a live run against a real repository. The [interactive run]({{ '/run/' | relative_url }}) and [policy lab]({{ '/policy-lab/' | relative_url }}) are illustrations, not a hosted harness.
+Open the [interactive run]({{ '/run/' | relative_url }}), step through Run 0001, and select **Follow evidence** to inspect the evidence behind a decision in the example.
 
-**Mitigation.** Follow the [Quickstart]({{ '/quickstart/' | relative_url }}), use a disposable project, and try fixture mode to exercise the interface without a live model call. The snapshot includes a [devcontainer for a disposable workspace]({{ '/codespaces/' | relative_url }}); it is not a hosted service and does not replace the security boundary.
+In the [policy lab]({{ '/policy-lab/' | relative_url }}), simulate `read_file` or `edit_file` and see how the gate responds. Select **Copy receipt** to keep a copy of the simulated policy state. Both examples run in your browser without a model provider or access to your repository.
 
-**Status:** By design. A hosted demo would require a security model the preview does not have.
+To run Bridlewise on your own project, follow the [Quickstart]({{ '/quickstart/' | relative_url }}) with a disposable checkout. The [devcontainer guide]({{ '/codespaces/' | relative_url }}) describes the workspace setup. Fixture mode exercises the interface offline. A live model run requires a configured provider.
 
 ## Tracked work
 
