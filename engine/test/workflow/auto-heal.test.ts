@@ -56,6 +56,15 @@ function readManifestEntries(root: string): readonly TestSurfaceDispositionEntry
 test("auto-heal: actual maintenance CLI preserves a no-op success without a test worker and a real refusal", async () => {
   const copy = createRepositoryWorkingCopy("auto-heal-cli-", { include: engineGeneratorPopulation });
   try {
+    // Observe the real entry's acquisition without replacing its behavior:
+    // maintenance needs no measured tree, while suite intent still takes one.
+    const treeIdentity = join(copy.engineRoot, "src", "shared", "tree-identity.ts");
+    const treeSource = readFileSync(treeIdentity, "utf8");
+    const treeEntry = "export function readMeasuredTree(directory: string): string | null {";
+    const treeRead = "[fixture-measured-tree-read]";
+    assert.equal(treeSource.split(treeEntry).length, 2, "instrument exactly the incumbent tree reader");
+    writeFileSync(treeIdentity, treeSource.replace(treeEntry,
+      `${treeEntry}\n  process.stderr.write(${JSON.stringify(`${treeRead}\n`)});`));
     const manifestPath = join(copy.engineRoot, MANIFEST_REL_PATH);
     const manifestBefore = readFileSync(manifestPath, "utf8");
     const untracked = join(copy.engineRoot, "test", "workflow", "maintenance-untracked-fixture.test.ts");
@@ -86,6 +95,8 @@ test("auto-heal: actual maintenance CLI preserves a no-op success without a test
       const output = stdout.join("") + stderr.join("");
       assert.equal(supervisedCommandOutcome(command, "actual maintenance CLI").kind, "pass", output);
       assert.equal(readFileSync(manifestPath, "utf8"), manifestBefore, "refusal and no-op preserve disposition bytes");
+      assert.equal(stderr.join("").split(treeRead).length - 1, operation === "suite" ? 1 : 0,
+        "only actual suite intent acquires its initial measured tree");
       if (refuse) {
         assert.equal(command.exitCode, 1, output);
         assert.match(output, /test_surface_source_untracked/u);

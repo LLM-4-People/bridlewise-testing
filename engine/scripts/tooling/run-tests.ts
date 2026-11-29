@@ -106,11 +106,16 @@ export async function runWorkerWithEvidence(
 
 type TestCommandResult = Readonly<{ operation: "maintenance" | "suite"; exitCode: number }>;
 
+type TestCommandIntent = Readonly<{ argv: readonly string[]; operation: TestCommandResult["operation"] }>;
 
-async function runCli(invocationId: string, observedTerminal: (execution: CompletedExecution) => void): Promise<TestCommandResult> {
-  const argv = process.argv.slice(2);
+function testCommandIntent(argv: readonly string[]): TestCommandIntent {
   const operation = argv[0] === "--auto-add-dispositions" && argv.length % 2 === 1 &&
     argv.slice(1).every((value, index) => index % 2 === 1 || value === "--prune") ? "maintenance" : "suite";
+  return { argv, operation };
+}
+
+async function runCli(intent: TestCommandIntent, invocationId: string, observedTerminal: (execution: CompletedExecution) => void): Promise<TestCommandResult> {
+  const { argv, operation } = intent;
   let releaseInstrumentLock: ((failure?: unknown) => void) | undefined;
   // A failing run hands its failure to the release, so a run cut at its memory cap is refused WITH it.
   const finish = (exitCode: number, failure?: unknown): TestCommandResult => {
@@ -949,10 +954,13 @@ if (isEntryPoint(import.meta.url)) {
   bootstrapProcess({ role: "cli" });
   const invocationId = qualificationInvocation(process.env);
   const root = fileURLToPath(new URL("../../", import.meta.url));
-  const tree = readMeasuredTree(root);
+  const intent = testCommandIntent(process.argv.slice(2));
+  // Only suite finalization consumes this whole-repository snapshot. Metadata
+  // maintenance retains its floor checks without creating unused provenance.
+  const tree = intent.operation === "suite" ? readMeasuredTree(root) : null;
   let execution: CompletedExecution | undefined;
   let result: TestCommandResult | undefined;
-  result = await runCli(invocationId, (observed) => { execution = observed; });
+  result = await runCli(intent, invocationId, (observed) => { execution = observed; });
   if (result === undefined) throw new Error("the engine runner answered nothing");
   process.exitCode = result.exitCode;
   process.stderr.write(`${sweepEndedRunTemporaries("run-tests")}\n`);
