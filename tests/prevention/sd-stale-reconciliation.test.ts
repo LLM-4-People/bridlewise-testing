@@ -41,7 +41,7 @@
  */
 import { describe, expect, test, afterAll, vi } from "vitest";
 import { processIdentity, processIdentityRecord } from "../../engine/src/process/process-facts.ts";
-import { execSync } from "node:child_process";
+import { execFileSync, execSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createTempDir } from "../helpers/temp-dir.ts";
@@ -633,6 +633,15 @@ describe("sd.mjs start — the launch command's shell quoting (the words systemd
     expect(bareObserved).not.toContain(`--working-directory=${SPACE_TREE}`);
   });
 
+  test.each(["TMPDIR", "TMP", "TEMP"])("a launched child uses the private temporary directory supplied through %s", (name) => {
+    const selected = serverLaunchEnvironment({ [name]: probeDir });
+    const observed = execFileSync(process.execPath, ["-p", "require('node:os').tmpdir()"], {
+      env: selected,
+      encoding: "utf8",
+    });
+    expect(observed.trim()).toBe(probeDir);
+  });
+
   test("configured web paths survive the real launch parser and unrelated environment stays out", () => {
     const marker = join(probeDir, "unwanted-expansion");
     const database = `${probeDir}/data 'quoted' $HOME $(touch ${posixShellQuoted(marker)}) \`touch ${posixShellQuoted(marker)}\`.db`;
@@ -698,6 +707,7 @@ describe("sd.mjs start — the launch command's shell quoting (the words systemd
     vi.stubEnv("HARNESS_API_KEY", credential);
     vi.stubEnv("HARNESS_WEB_AUTH_PASSWORD", credential);
     vi.stubEnv("HARNESS_WEB_DB_PATH", database);
+    vi.stubEnv("TMPDIR", probeDir);
     vi.stubEnv("HARNESS_KEY_HOME", key);
     vi.stubEnv("HARNESS_WEB_HOST", "");
     vi.stubEnv("UNRELATED_TOKEN", "caller-only-credential");
@@ -767,6 +777,7 @@ describe("sd.mjs start — the launch command's shell quoting (the words systemd
       expect(launches, "the actual cmdStart must reach the launch boundary").toHaveLength(1);
       expect(managerEnvironments).toHaveLength(1);
       const managerEnvironment = managerEnvironments[0]!;
+      expect(managerEnvironment.TMPDIR).toBe(probeDir);
       expect(managerEnvironment.HARNESS_WEB_ALLOWED_ORIGIN).toBe("https://careful-horse-example-5173.app.github.dev");
       expect(managerEnvironment.XDG_RUNTIME_DIR).toBe("/scratch/manager");
       expect(managerEnvironment.DBUS_SESSION_BUS_ADDRESS).toBe("unix:path=/scratch/manager/bus");
@@ -778,6 +789,7 @@ describe("sd.mjs start — the launch command's shell quoting (the words systemd
       // own (inherited) environment, so no path or password is in /proc.
       expect(setenv.every((word) => !word.slice("--setenv=".length).includes("=")), `no value on the command line: ${setenv.join(" ")}`).toBe(true);
       const forwarded = new Set(setenv.map((word) => word.slice("--setenv=".length)));
+      expect(forwarded.has("TMPDIR")).toBe(true);
       for (const name of ["HARNESS_WEB_DB_PATH", "HARNESS_KEY_HOME", "HARNESS_WEB_HOST"]) expect(forwarded.has(name), name).toBe(true);
       expect(forwarded.has("HARNESS_WEB_AUTH_PASSWORD"), "a set password is forwarded, an unset one is not invented").toBe(credential !== undefined);
       expect(forwarded.has("HARNESS_API_KEY"), "the dead provider-key variable is never forwarded").toBe(false);
@@ -787,6 +799,7 @@ describe("sd.mjs start — the launch command's shell quoting (the words systemd
         expect(children, "the failed systemd launch must actually dispatch the fallback").toHaveLength(1);
         expect(new Set(Object.keys(children[0]!.env)), "both branches receive the same selected caller environment").toEqual(forwarded);
         expect(children[0]!.env.HARNESS_WEB_DB_PATH).toBe(database);
+        expect(children[0]!.env.TMPDIR).toBe(probeDir);
         expect(children[0]!.env.HARNESS_WEB_ALLOWED_ORIGIN).toBe(managerEnvironment.HARNESS_WEB_ALLOWED_ORIGIN);
         expect(children[0]!.env.XDG_RUNTIME_DIR).toBeUndefined();
         expect(children[0]!.env.DBUS_SESSION_BUS_ADDRESS).toBeUndefined();
