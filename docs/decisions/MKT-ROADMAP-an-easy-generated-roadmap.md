@@ -25,11 +25,10 @@ good roadmap, we need to expose everything and it must be easy to follow".
   computed from evidence, as one easy page plus milestones, a Projects
   roadmap view and a feed.
 
-Done so far: the roadmap page (`docs/floor/roadmap.md`) has its status tables
-generated from the tracker and the evidence page's non-proofs
-(`scripts/floor/roadmap-status.ts`), guarded against hand edits by
-`tests/prevention/roadmap-status-owner.test.ts`.
+The implementation note of 2026-10-21 described status tables drawn from the
+tracker and the evidence page. Decision inputs, a Projects view and a feed
+were still planned at that point.
 
-Still missing: the decision records are not yet an input; an item's state
-comes from the page's hand-written plan block, not from evidence; there is no
-Projects roadmap view and no feed.
+The [roadmap](../floor/roadmap.md#at-a-glance) shows the current milestones
+and the evidence for their status. Its [generator](../../scripts/floor/roadmap-status.ts)
+reads both tracker items and decision records.
