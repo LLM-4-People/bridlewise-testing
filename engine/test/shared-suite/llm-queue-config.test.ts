@@ -142,6 +142,130 @@ test("EXP457: adaptive config defaults + overrides", () => {
   assert.equal(resolved2.adaptive.sampleWindow, 5);
 });
 
+test("adaptive profiles validate relationships after applying omitted defaults", () => {
+  for (const [field, value] of [
+    ["minConcurrency", DEFAULT_ADAPTIVE.maxConcurrency + 1],
+    ["fastLatencyMs", DEFAULT_ADAPTIVE.slowLatencyMs + 1],
+    ["slowLatencyMs", DEFAULT_ADAPTIVE.fastLatencyMs - 1],
+  ] as const) {
+    const result = resolveLLMConfig(baseConfig({ adaptive: { [field]: value } }) as never);
+    assert.equal(result.config, null, `${field} must be judged against the effective opposite bound`);
+    assert.match(result.error!, new RegExp(`adaptive\\.${field}`));
+  }
+});
+
+test("adaptive profiles refuse malformed objects and undeclared knobs", () => {
+  for (const adaptive of [null, [], true, { enabled: true, unregistered: true }]) {
+    const result = resolveLLMConfig(baseConfig({ adaptive }) as never);
+    assert.equal(result.config, null, "untrusted adaptive profiles must be refused explicitly");
+    assert.match(result.error!, /adaptive/);
+  }
+});
+
+test("adaptive profiles share the client's defaults and reject nonfinite numeric inputs", () => {
+  assert.deepEqual(resolveLLMConfig(baseConfig() as never).config?.adaptive, DEFAULT_ADAPTIVE);
+  for (const [field, value] of Object.entries(DEFAULT_ADAPTIVE)) {
+    const resolved = resolveLLMConfig(baseConfig({ adaptive: { [field]: undefined } }) as never);
+    assert.deepEqual(resolved.config?.adaptive, DEFAULT_ADAPTIVE, `${field} uses its declared default`);
+    assert.equal(Object.isFrozen(resolved.config?.adaptive), true);
+    if (typeof value !== "number") continue;
+    for (const invalid of [NaN, Infinity, -Infinity]) {
+      const rejected = resolveLLMConfig(baseConfig({ adaptive: { [field]: invalid } }) as never);
+      assert.equal(rejected.config, null, `${field} rejects a nonfinite value`);
+      assert.match(rejected.error!, new RegExp(`adaptive\\.${field}`));
+    }
+  }
+});
+
+test("enabled adaptive profiles bound the initial request queue through hold decisions", async () => {
+  serve(() => new Response(JSON.stringify(responseResource({ model: "fixture-model", content: "bounded" })), {
+    headers: { "content-type": "application/json" },
+  }));
+  for (const [configured, minimum, maximum, bounded] of [[8, 1, 2, 2], [1, 3, 8, 3]] as const) {
+    for (const enabled of [false, true]) {
+      const client = new SharedLLMClient(baseConfig({
+        model: "fixture-model", queue: { maxConcurrency: configured },
+        adaptive: { enabled, minConcurrency: minimum, maxConcurrency: maximum,
+          sampleWindow: 1, fastLatencyMs: 0, slowLatencyMs: Number.MAX_SAFE_INTEGER },
+      }) as never);
+      const initialQueue = client.getQueue().maxConcurrency;
+      const expected = enabled ? bounded : configured;
+      const response = await client.create({ model: "fixture-model", input: "bounded task" });
+      assert.equal(response.content, "bounded");
+      assert.equal(client.getAdaptive().lastDecision, enabled ? "hold" : "disabled");
+      assert.equal(client.getAdaptive().decisions.increase, 0);
+      assert.equal(client.getAdaptive().decisions.decrease, 0);
+      assert.equal(client.getQueue().maxConcurrency, expected, "a hold must retain the initially bounded queue");
+      assert.equal(initialQueue, expected, "the first request must already use the admitted capacity");
+      assert.equal(client.getQueue().active, 0);
+      assert.equal(client.getQueue().pending, 0);
+    }
+  }
+});
+
+test("fixed and adaptive profiles retain identical native output, retries and pre-dispatch cancellation", async () => {
+  async function replay(enabled: boolean) {
+    const attempts = new Map<string, number>();
+    const wire: unknown[] = [];
+    serve((_url, request) => {
+      const body = JSON.parse(request.body!);
+      const task = body.input as string;
+      wire.push(body);
+      const count = (attempts.get(task) ?? 0) + 1;
+      attempts.set(task, count);
+      if (count === 1) {
+        return new Response('{"error":{"message":"rate limited"}}', {
+          status: 429, headers: { "content-type": "application/json", "retry-after": "0" },
+        });
+      }
+      return new Response(JSON.stringify(responseResource({
+        id: `resp_${task}`, model: "fixture-model", content: `answer:${task}`,
+        usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 },
+      })), { headers: { "content-type": "application/json" } });
+    });
+    const client = new SharedLLMClient(baseConfig({
+      model: "fixture-model", maxRetries: { "rate-limit": 1 },
+      queue: { maxConcurrency: 8, maxQueueSize: 20, queueTimeoutMs: 5000 },
+      adaptive: { enabled, minConcurrency: 2, maxConcurrency: 8, sampleWindow: 1,
+        errorThreshold: 0, fastLatencyMs: 0, slowLatencyMs: Number.MAX_SAFE_INTEGER },
+    }) as never);
+    const output = [];
+    const caps = [];
+    for (const task of ["first", "second", "third", "fourth"]) {
+      const response = await client.create({ model: "fixture-model", input: task });
+      assert.equal(response.content, `answer:${task}`);
+      assert.equal(response.retries, 1);
+      output.push({ content: response.content, retries: response.retries, usage: response.usage });
+      caps.push(client.getQueue().maxConcurrency);
+    }
+    const beforeCancellation = [...attempts];
+    const abort = new AbortController();
+    abort.abort(new Error("fixture cancellation"));
+    await assert.rejects(client.create({ model: "fixture-model", input: "cancelled" }, { signal: abort.signal }), (error: unknown) => {
+      assert.ok(error instanceof LLMError);
+      assert.equal(error.code, "llm_cancelled");
+      return true;
+    });
+    assert.deepEqual([...attempts], beforeCancellation, "a cancelled request never reaches the provider");
+    assert.equal(client.getQueue().active, 0);
+    assert.equal(client.getQueue().pending, 0);
+    const stats = client.getStats();
+    return { output, caps, wire, attempts: [...attempts], retries: stats.totalRetries, errors: stats.totalErrors, tokens: stats.totalTokens };
+  }
+  const fixed = await replay(false);
+  const adaptive = await replay(true);
+  assert.deepEqual(adaptive.output, fixed.output);
+  assert.deepEqual(adaptive.wire, fixed.wire);
+  assert.deepEqual(adaptive.attempts, fixed.attempts);
+  assert.equal(fixed.retries, 4);
+  assert.equal(adaptive.retries, fixed.retries);
+  assert.equal(adaptive.errors, fixed.errors);
+  assert.deepEqual(adaptive.tokens, fixed.tokens);
+  assert.deepEqual(fixed.caps, [8, 8, 8, 8]);
+  assert.deepEqual(adaptive.caps, [4, 2, 2, 2]);
+  console.log(`  [adaptive-replay] ${JSON.stringify({ fixed: fixed.caps, adaptive: adaptive.caps, requestsPerTask: fixed.attempts, retries: adaptive.retries, tokens: adaptive.tokens })}`);
+});
+
 test("EXP457: exposure catalog includes the new queue + adaptive signals/actions/customization", () => {
   const snap = snapshotExposure("llm");
   assert.equal(snap.signals.length, LLM_EXPOSURE_COUNTS.signals, `signals=${snap.signals.length}`);

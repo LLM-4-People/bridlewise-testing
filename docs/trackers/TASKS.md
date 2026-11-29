@@ -63,6 +63,8 @@ Each row is one item file in `docs/trackers/items/` (format `bridlewise-tracker-
   Carried from\: M3 workstream 5, existing roadmap\.
 - [ ] **A stable extension surface with compatibility notes** — Extension points carry compatibility notes and a tested failure path\.
   Carried from\: M3 workstream 6, existing roadmap\.
+- [ ] **Wire an explicitly configured adaptive queue profile into task clients** — The existing shared client supports opt\-in AIMD queue adjustment\. Enabled profiles now bound the actual queue&#39;s initial capacity, including when every completed request produces a hold decision; disabled profiles retain the configured queue capacity\. The private profile schema and effective\-default checks are consumed by the existing public configuration resolver, with a loopback fixed/adaptive comparison of native output, attempts, retries, cancellation and queue decisions\. This establishes behavior, not a throughput or coding\-quality improvement\.
+  The web runtime still leaves adaptation disabled\. Compose the same schema in the central configuration owner, preserve settings authorization, make task cache identity depend on the resolved profile, isolate single\-shot probes, and connect actual dashboard state before calling the web behavior available\. See [the scoped design](../design/adaptive-concurrency.md)\.
 
 ## Flaky burn-down owners
 

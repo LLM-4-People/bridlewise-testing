@@ -298,3 +298,6 @@ docs/_site/
 docs/.jekyll-cache/
 /.site/
 docs/floor/data/
+# BEGIN GENERATED: the evidence folders git ignores, one per tracked evidence manifest (harness sync; engine/src/workflow/evidence-store.ts)
+/docs/design/evidence/
+# END GENERATED: the evidence folders
