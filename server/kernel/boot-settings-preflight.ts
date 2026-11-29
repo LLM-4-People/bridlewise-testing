@@ -14,13 +14,18 @@
  * inside the safety floor is refused the same way (`temporary_root_kept_out`).
  */
 import { webConsoleError } from "../observability/debug-bridge.ts";
-import { preparePrivateTemporaryEnvironment, refuseBootConfiguration } from "./boot-temporary-environment.ts";
+import { bootRefusalMessage, EXIT_CONFIGURATION_ERROR, preparePrivateTemporaryEnvironment } from "./boot-temporary-environment.ts";
 import { refreshSettingsSnapshot, CONFIG_UNREADABLE_CODE } from "./harness-config.ts";
 
 const boot = refreshSettingsSnapshot();
 if (boot.state === "unreadable" || boot.state === "refused") {
   // End synchronously before the server’s other module dependencies can read the refused settings.
-  refuseBootConfiguration(`${CONFIG_UNREADABLE_CODE} — fix or restore ${boot.path}, then start again`, webConsoleError);
+  webConsoleError(bootRefusalMessage({ code: CONFIG_UNREADABLE_CODE, message: `fix or restore ${boot.path}, then start again` }));
+  process.exit(EXIT_CONFIGURATION_ERROR);
 }
 
-await preparePrivateTemporaryEnvironment();
+const refusal = await preparePrivateTemporaryEnvironment();
+if (refusal !== null) {
+  webConsoleError(bootRefusalMessage(refusal));
+  process.exit(EXIT_CONFIGURATION_ERROR);
+}

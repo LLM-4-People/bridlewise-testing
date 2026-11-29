@@ -16,12 +16,10 @@
 
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { preparePrivateTemporaryEnvironment } from "../server/kernel/boot-temporary-environment.ts";
+import { bootRefusalMessage, EXIT_CONFIGURATION_ERROR, preparePrivateTemporaryEnvironment } from "../server/kernel/boot-temporary-environment.ts";
 import { mkdirSync } from "node:fs";
 import { ownedChild, ownedSelf, type OwnedProcess } from "../engine/src/process/process-facts.ts";
 import { DEV_PID_DIRECTORY, devPidfilePath, portAnswers, removeDevPidfile, stopDevGroup, writeDevPidfile } from "./dev-processes.ts";
-
-await preparePrivateTemporaryEnvironment();
 
 // Align with the server config owner (server/config.ts reads HARNESS_WEB_PORT,
 // default 5174) so the port-busy precheck targets the port the API server will
@@ -31,9 +29,6 @@ const API_PORT = Number(process.env.HARNESS_WEB_PORT ?? 5174);
 const WEB_PORT = 5173; // vite.config.ts strictPort: true
 
 type Managed = { name: string; proc: ChildProcess; pidFile: string; owned: OwnedProcess | undefined };
-
-mkdirSync(DEV_PID_DIRECTORY, { recursive: true });
-writeDevPidfile(devPidfilePath("parent"), ownedSelf());
 
 const managed: Managed[] = [];
 let shuttingDown = false;
@@ -90,9 +85,6 @@ async function shutdown(code: number): Promise<void> {
   process.exitCode = exitCode;
 }
 
-process.on("SIGINT", () => shutdown(0));
-process.on("SIGTERM", () => shutdown(0));
-
 /**
  * Pre-check: refuse to start if the API or web port is already in use. A
  * busy port would make a child fail to bind and crash mid-shutdown (a
@@ -115,13 +107,30 @@ async function precheckPorts(): Promise<boolean> {
   return false;
 }
 
-// Start API first (Vite proxy targets it), then Vite.
-if (await precheckPorts()) {
+async function launch(): Promise<void> {
+  const refusal = await preparePrivateTemporaryEnvironment();
+  if (refusal !== null) {
+    const { webConsoleError } = await import("../server/observability/debug-bridge.ts");
+    webConsoleError(bootRefusalMessage(refusal));
+    process.exitCode = EXIT_CONFIGURATION_ERROR;
+    return;
+  }
+
+  mkdirSync(DEV_PID_DIRECTORY, { recursive: true });
+  writeDevPidfile(devPidfilePath("parent"), ownedSelf());
+  process.on("SIGINT", () => shutdown(0));
+  process.on("SIGTERM", () => shutdown(0));
+
+  if (!(await precheckPorts())) {
+    process.exitCode = 1;
+    return;
+  }
+  // Start API first (Vite proxy targets it), then Vite.
   start("api", devPidfilePath("api"), "node", ["--experimental-strip-types", "server/index.ts"]);
   start("web", devPidfilePath("web"), "npx", ["vite"]);
 
   console.log("[dev:all] starting api + web servers...");
   console.log("[dev:all] pid files in " + DEV_PID_DIRECTORY + "/ (use 'npm run dev:stop' to stop)");
-} else {
-  process.exitCode = 1;
 }
+
+await launch();
