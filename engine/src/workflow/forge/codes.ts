@@ -83,6 +83,14 @@ const FORGE_CODES = deepFreeze({
 
 export type ForgeCode = keyof typeof FORGE_CODES;
 
+/** Registered protocol facts, including when reading a persisted refusal. */
+export function forgeCodeMetadata(value: unknown): Readonly<{ code: ForgeCode; classification: ForgeClass; retryable: boolean }> | undefined {
+  if (typeof value !== "string" || !Object.hasOwn(FORGE_CODES, value)) return undefined;
+  const code = value as ForgeCode;
+  const classification = FORGE_CODES[code].class;
+  return Object.freeze({ code, classification, retryable: classification === "budget" || classification === "errored" });
+}
+
 /** Facts a forge refusal may carry: plain values only, never a credential. */
 export type ForgeFacts = Readonly<Record<string, string | number | boolean | readonly string[]>>;
 
@@ -94,11 +102,12 @@ export class ForgeError extends HarnessError {
   readonly facts: ForgeFacts;
 
   constructor(code: ForgeCode, message: string, facts: ForgeFacts = {}) {
+    const metadata = forgeCodeMetadata(code)!;
     const flat: Record<string, string | number | boolean> = {};
     for (const [key, value] of Object.entries(facts)) flat[key] = Array.isArray(value) ? value.join(",") : value as string | number | boolean;
-    super(message, code, FORGE_CODES[code].class === "budget" || FORGE_CODES[code].class === "errored", flat);
+    super(message, code, metadata.retryable, flat);
     this.forgeCode = code;
-    this.forgeClass = FORGE_CODES[code].class;
+    this.forgeClass = metadata.classification;
     this.remedy = FORGE_CODES[code].remedy;
     this.facts = deepFreeze({ ...facts });
   }
