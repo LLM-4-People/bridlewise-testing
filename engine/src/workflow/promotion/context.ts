@@ -60,7 +60,7 @@ import { planRelease } from "./release-train.ts";
 import { profileHistory, profileOfTrailer, promotionTrailersOf, trailerHistory } from "./trailers.ts";
 
 /** The configuration a promotion reads: the command registry, the profile directory, the git it runs, the runner's retry policy and the lock wait. */
-export type PromotionDocument = Pick<ConfigDocument, "workspaceIsolation" | "promotion" | "workspaceGit" | "harness" | "resourceLock">;
+export type PromotionDocument = Pick<ConfigDocument, "workspaceIsolation" | "promotion" | "workspaceGit" | "harness" | "resourceLock" | "forge">;
 
 /** What every promotion question resolves before any profile is chosen (see the header). */
 export type RepositoryContext = Readonly<{
