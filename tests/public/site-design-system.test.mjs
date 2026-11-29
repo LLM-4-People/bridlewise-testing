@@ -48,12 +48,13 @@ test("the site build judges every stylesheet it hands Jekyll, and they read only
   try {
     const out = join(directory, "site");
     // The floor data is not a stylesheet: an empty snapshot keeps the build offline and fast.
-    await buildSiteSource({ root: ROOT, out, baseurl: "/site", floorData: async () => ({ atlas: {}, status: {} }) });
+    const source = await buildSiteSource({ root: ROOT, out, baseurl: "/site", floorData: async () => ({ atlas: {}, status: {} }) });
+    assert.deepEqual(source.artifacts.map((artifact) => artifact.sourceEntry), ["src/demo/index.html"], "the trusted production bundle is assembled by the normal command after source admission");
     const { sheets, markup, findings } = judgeSiteStyles({ root: ROOT, sourceRoot: out });
     assert.deepEqual(findings, []);
     for (const path of ["assets/css/style.css", "assets/floor/floor.css", ...PALETTE_BURN_DOWN.keys()]) assert.ok(sheets.includes(path), `the build input lists ${path}`);
     assert.ok(!sheets.includes("assets/css/tokens.css"), "the generated token sheet is the owner's projection, judged by its generator");
-    for (const path of ["_layouts/default.html", "_includes/design-head.html", "_includes/brand-mark.svg", "run/index.html", "policy-lab/index.html"]) assert.ok(markup.includes(path), `the build input lists ${path}`);
+    for (const path of ["_layouts/default.html", "_includes/design-head.html", "_includes/brand-mark.svg", "policy-lab/index.html"]) assert.ok(markup.includes(path), `the build input lists ${path}`);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

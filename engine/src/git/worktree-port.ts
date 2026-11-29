@@ -1,5 +1,5 @@
-import { existsSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { existsSync, lstatSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 
 import { HarnessError, InputError } from "../kernel/errors.ts";
 import { deepFreeze } from "../kernel/integrity.ts";
@@ -14,6 +14,8 @@ import { GIT_OBJECT_NAME, parsePushPorcelain, remoteTrackingPrefix, type GitIden
 import { rawDiffEntries, type GitRepository } from "./tree-reader.ts";
 import { COMMAND_ENVIRONMENT, GIT_NETWORK_ENVIRONMENT, projectEnvironment } from "../process/environment-projection.ts";
 import { ROOT_POLICY } from "../kernel/root-policy.ts";
+import { relativePathViolationKinds } from "../filesystem/path-boundary.ts";
+import { identityOverlapIndex, resolveLocation } from "../filesystem/path-identity.ts";
 
 /**
  * Worktree git port — typed operations for isolated agent workspaces.
@@ -145,6 +147,14 @@ export type DiffNameOnlyRequest = Readonly<{
   timeoutMs: number;
 }>;
 
+/** A real patch between two caller-owned regular files, without a repository/index. */
+export type NoIndexDiffRequest = Readonly<{
+  cwd: string;
+  beforePath: string;
+  afterPath: string;
+  timeoutMs: number;
+}>;
+
 export type WorktreeAddDetachedRequest = Readonly<{
   repoRoot: string;
   worktreePath: string;
@@ -246,6 +256,8 @@ export type WorktreeGitPort = Readonly<{
   symbolicBranch(cwd: string, timeoutMs: number): string | null;
   /** The paths the range's diff changes, read `-z`: NUL-delimited and never C-quoted — a non-ASCII path arrives as itself. */
   diffNameOnly(request: DiffNameOnlyRequest): readonly string[];
+  /** A bounded helper-free no-index file diff, preserving the raw stdout ending. */
+  diffNoIndex(request: NoIndexDiffRequest): string;
   /** Paths whose index entry differs from the worktree (`index-to-worktree`) or from HEAD (`head-to-index`), or that the index deletes from HEAD (`staged-deletions`). */
   diffNames(cwd: string, mode: "index-to-worktree" | "head-to-index" | "staged-deletions", timeoutMs: number): readonly string[];
   /** Blobs `fromSha`'s tree holds at paths `toSha`'s tree no longer has (renames off). */
@@ -783,6 +795,28 @@ export function createWorktreeGitPort(options: WorktreeGitPortOptions): Worktree
         allowedExitCodes: [0],
       });
       return deepFreeze(nulRecords(result.stdout).toSorted());
+    },
+
+    diffNoIndex(request: NoIndexDiffRequest): string {
+      assertAbsolutePath(request.cwd, "cwd");
+      const cwd = resolveLocation(request.cwd, "no-index diff directory");
+      if (!lstatSync(cwd, { throwIfNoEntry: false })?.isDirectory()) throw new InputError("No-index diff needs an existing directory", "worktree_path_invalid");
+      const locations = identityOverlapIndex();
+      for (const path of [request.beforePath, request.afterPath]) {
+        if (path === "-" || relativePathViolationKinds(path).length !== 0) throw new InputError("No-index diff operands must be clean relative file paths, never stdin", "worktree_argument_invalid");
+        const file = join(cwd, path);
+        if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) throw new InputError("No-index diff operands must be regular files", "worktree_argument_invalid");
+        if (!locations.atOrUnder(resolveLocation(file, "no-index diff file"), cwd)) throw new InputError("No-index diff operands must remain inside their directory", "worktree_argument_invalid");
+      }
+      // This trusted build read runs Git itself, never a configured pager,
+      // external diff driver or text conversion program. Server project Git
+      // retains its separate required confinement door.
+      return run("diff --no-index", {
+        args: ["-c", "gc.auto=0", "--no-pager", "-C", cwd, "diff", "--no-index", "--no-prefix", "--no-color", "--no-ext-diff", "--no-textconv", "--", request.beforePath, request.afterPath],
+        cwd,
+        timeoutMs: request.timeoutMs,
+        allowedExitCodes: [0, 1],
+      }).stdout;
     },
 
     mergeBase(repoRoot: string, refA: string, refB: string, timeoutMs: number): string {

@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
 
 import { resolveGitExecutable } from "../../src/git/git-adapter.ts";
-import { InputError } from "../../src/kernel/errors.ts";
+import { HarnessError, InputError } from "../../src/kernel/errors.ts";
+import { computeEdit } from "../../src/editor/edit-operations.ts";
+import { DEFAULT_GIT_INSPECT_TIMEOUT_MS } from "../../src/git/git-config.ts";
+import { DEFAULT_GIT_RUNTIME_MAXIMUM_BYTES } from "../../src/workflow/workflow-config.ts";
 import { deepFreeze } from "../../src/kernel/integrity.ts";
 import { ROOT_POLICY } from "../../src/kernel/root-policy.ts";
 import { isPathWithinWriteSet } from "../../src/workflow/workspace-contracts.ts";
@@ -46,6 +49,18 @@ function makeExec(
 
 function ok(stdout = ""): WorktreeGitExecResult {
   return deepFreeze({ status: 0, signal: null, timedOut: false, stdout, stderr: "" });
+}
+
+function noIndexFixture() {
+  const cwd = createTempDir("worktree-port-no-index-");
+  mkdirSync(join(cwd, "a"), { mode: 0o700 });
+  mkdirSync(join(cwd, "b"), { mode: 0o700 });
+  const before = "export const answer = 1;\n";
+  const after = "export const answer = 2;\n";
+  const request = { cwd, beforePath: "a/example.mjs", afterPath: "b/example.mjs", timeoutMs: DEFAULT_GIT_INSPECT_TIMEOUT_MS };
+  writeFileSync(join(cwd, request.beforePath), before, { mode: 0o600 });
+  writeFileSync(join(cwd, request.afterPath), after, { mode: 0o600 });
+  return { request, before, after };
 }
 
 // ---------------------------------------------------------------------------
@@ -134,6 +149,96 @@ test("worktreeLock passes --reason", () => {
   const port = createWorktreeGitPort({ exec: makeExec(() => ok(), captured) });
   port.worktreeLock({ repoRoot: "/repo", worktreePath: "/wt/a", reason: "quarantine", timeoutMs: 5 });
   assert.deepEqual(captured[0]!.args, ["-c", "gc.auto=0", "-C", "/repo", "worktree", "lock", "--reason", "quarantine", "--", "/wt/a"]);
+});
+
+test("diffNoIndex uses one fixed helper-free request and preserves raw stdout for statuses zero/one", () => {
+  const { request } = noIndexFixture();
+  for (const status of [0, 1]) {
+    const captured: WorktreeGitExecRequest[] = [];
+    const stdout = status === 0 ? "" : "raw patch with ending\n";
+    const port = createWorktreeGitPort({ exec: makeExec(() => ({ ...ok(stdout), status }), captured) });
+    assert.equal(port.diffNoIndex({ ...request, timeoutMs: 1234 }), stdout);
+    assert.equal(captured.length, 1);
+    assert.deepEqual(captured[0], {
+      args: ["-c", "gc.auto=0", "--no-pager", "-C", request.cwd, "diff", "--no-index", "--no-prefix", "--no-color", "--no-ext-diff", "--no-textconv", "--", request.beforePath, request.afterPath],
+      cwd: request.cwd, timeoutMs: 1234, allowedExitCodes: [0, 1],
+    });
+  }
+});
+
+test("diffNoIndex admits two regular contained files before asking any executor", () => {
+  const { request } = noIndexFixture();
+  let calls = 0;
+  const port = createWorktreeGitPort({ exec: () => { calls += 1; return ok(); } });
+  writeFileSync(join(request.cwd, "-"), "a real file, not stdin\n", { mode: 0o600 });
+  for (const path of ["-", "", "../outside.mjs", "/outside.mjs", "a/../example.mjs", "a\\example.mjs", "a//example.mjs", "a/\0x", "a/\nx", "a", "a/missing.mjs"]) {
+    assert.throws(() => port.diffNoIndex({ ...request, beforePath: path }), throwsCode("worktree_argument_invalid"));
+  }
+  const outside = createTempDir("worktree-port-no-index-outside-");
+  writeFileSync(join(outside, "outside.mjs"), "outside\n", { mode: 0o600 });
+  symlinkSync(join(outside, "outside.mjs"), join(request.cwd, "file-link"));
+  symlinkSync(outside, join(request.cwd, "folder-link"), "dir");
+  for (const path of ["file-link", "folder-link/outside.mjs"]) {
+    assert.throws(() => port.diffNoIndex({ ...request, beforePath: path }), throwsCode("worktree_argument_invalid"));
+  }
+  assert.equal(calls, 0);
+  writeFileSync(join(request.cwd, "--ext-diff"), "literal filename\n", { mode: 0o600 });
+  port.diffNoIndex({ ...request, beforePath: "--ext-diff" });
+  assert.equal(calls, 1, "a filename after the fixed -- remains data");
+});
+
+test("diffNoIndex keeps abnormal endings and pinned bounds as typed failures", () => {
+  const { request } = noIndexFixture();
+  for (const result of [
+    { ...ok(), status: 2 },
+    { ...ok(), status: null, signal: "SIGTERM" as const },
+  ]) {
+    const port = createWorktreeGitPort({ exec: () => result });
+    assert.throws(() => port.diffNoIndex(request), WorktreeGitError);
+  }
+  const timeout = createWorktreeGitPort({ exec: () => ({ ...ok(), timedOut: true }) });
+  assert.throws(() => timeout.diffNoIndex(request), WorktreeGitTimeout);
+  const overflow = new HarnessError("bounded capture refused", "pinned_process_output_too_large", false);
+  const bounded = createWorktreeGitPort({ exec: () => { throw overflow; } });
+  assert.throws(() => bounded.diffNoIndex(request), (error) => error === overflow);
+});
+
+test("diffNoIndex runs real pinned Git outside a repository and its patch applies exactly", () => {
+  const { request, before, after } = noIndexFixture();
+  withGitRuntime(resolveGitExecutable(), DEFAULT_GIT_RUNTIME_MAXIMUM_BYTES, (runtime) => {
+    const port = createWorktreeGitPort({ runtime });
+    assert.equal(existsSync(join(request.cwd, ".git")), false);
+    const patch = port.diffNoIndex(request);
+    assert.ok(patch.endsWith("\n"));
+    assert.equal(computeEdit(before, { kind: "applyPatch", patch }).newContent, after);
+    writeFileSync(join(request.cwd, request.afterPath), before);
+    assert.equal(port.diffNoIndex(request), "");
+  });
+});
+
+test("diffNoIndex suppresses live external-diff and textconv helpers after calibrated positive controls", () => {
+  const { request, before, after } = noIndexFixture();
+  const marker = join(request.cwd, "helper-ran");
+  const helper = join(request.cwd, "helper.sh");
+  writeFileSync(helper, "#!/bin/sh\nprintf called > helper-ran\nprintf helper-output\n", { mode: 0o700 });
+  writeFileSync(join(request.cwd, ".gitattributes"), "*.mjs diff=trap\n");
+  withGitRuntime(resolveGitExecutable(), DEFAULT_GIT_RUNTIME_MAXIMUM_BYTES, (runtime) => {
+    const exec = createPinnedWorktreeGitExec(runtime);
+    for (const args of [["init", "-q", "."], ["config", "diff.external", helper], ["config", "diff.trap.textconv", helper]]) {
+      const result = exec({ cwd: request.cwd, args, timeoutMs: request.timeoutMs, allowedExitCodes: [0] });
+      assert.equal(result.status, 0, result.stderr);
+    }
+    for (const enabled of [["--ext-diff", "--no-textconv"], ["--no-ext-diff", "--textconv"]]) {
+      const result = exec({ cwd: request.cwd, args: ["--no-pager", "diff", "--no-index", ...enabled, "--", request.beforePath, request.afterPath], timeoutMs: request.timeoutMs, allowedExitCodes: [0, 1] });
+      assert.ok(result.status === 0 || result.status === 1, result.stderr);
+      assert.equal(existsSync(marker), true, "the enabled helper fixture really executed");
+      rmSync(marker);
+    }
+    const patch = createWorktreeGitPort({ runtime }).diffNoIndex(request);
+    assert.equal(existsSync(marker), false);
+    assert.equal(computeEdit(before, { kind: "applyPatch", patch }).newContent, after);
+    assert.equal(readFileSync(join(request.cwd, request.beforePath), "utf8"), before);
+  });
 });
 
 test("diffNameOnly uses three-dot range when requested", () => {
