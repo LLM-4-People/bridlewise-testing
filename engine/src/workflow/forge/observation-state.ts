@@ -29,6 +29,7 @@ import { canonicalJson, deepFreeze, randomUuid, sha256, sha256HexSchema, type Ca
 import { assertNoDuplicateJsonObjectKeys, parseJsonExact } from "../../kernel/json-integrity.ts";
 import { schemaId } from "../../kernel/product-identity.ts";
 import { persistableText } from "../../privacy/evidence-handler.ts";
+import { bestEffort } from "../../shared/best-effort.ts";
 import { repositoryRegistryArea, type RepositoryRegistry } from "../repository-registry.ts";
 import {
   parseObservationCompletion,
@@ -234,13 +235,12 @@ function readState(authority: ReceiptAuthority, scopeHash: string): Readonly<{ c
     // Missing, unsafe, unreadable or corrupt derived bytes never replace or
     // conceal a valid selected receipt. Authoritative reads stay outside this
     // narrow catch and continue to refuse unsafe state.
-    try {
+    summaryStale = bestEffort(() => {
       const summaryBytes = readMutable(authority, OBSERVATION_STATE_FILES.summary);
-      if (summaryBytes !== null) {
-        const summary = summarySchema.parse(json(summaryBytes));
-        summaryStale = summary.attemptId !== current.attemptId || summary.completion.path !== current.completionPath || summary.completion.sha256 !== sha256(completionBytes);
-      }
-    } catch { summaryStale = true; }
+      if (summaryBytes === null) return true;
+      const summary = summarySchema.parse(json(summaryBytes));
+      return summary.attemptId !== current.attemptId || summary.completion.path !== current.completionPath || summary.completion.sha256 !== sha256(completionBytes);
+    }) ?? true;
   }
   const reselectedBytes = readMutable(authority, OBSERVATION_STATE_FILES.current);
   if (reselectedBytes === null || !selectedBytes.equals(reselectedBytes)) throw refusal("observation_selection_changed");

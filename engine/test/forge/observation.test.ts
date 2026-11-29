@@ -455,6 +455,19 @@ test("observation derives genuine Forge errors from registered codes despite mut
   }
   const clock = clockFixture();
   const fixture = journalFixture();
+  for (const field of ["resetAt", "retryAfterSeconds"] as const) {
+    const hostile = new ForgeError("github_rate_limited", "RAW_HOSTILE_FACT_ERROR");
+    const facts = Object.defineProperty({}, field, { get: () => { throw new Error("RAW_FACT_GETTER_ERROR"); } });
+    Object.defineProperty(hostile, "facts", { value: facts });
+    const hostileResult = await observeOnce({
+      scope: SCOPE, settings: SETTINGS, readers: { pullRequests: async () => { throw hostile; } },
+      journal: journalFixture().journal, now: clockFixture().now,
+    });
+    assert.equal(hostileResult.surfaces.pullRequests.status, "deferred", field);
+    assert.deepEqual(hostileResult.surfaces.pullRequests.problem, { ...forgeCodeMetadata("github_rate_limited"), resetAt: null, retryAfterSeconds: null, reason: "forge" });
+    assert.equal(JSON.stringify(hostileResult).includes("RAW_"), false);
+    assert.deepEqual(hostileResult.lastGood, {});
+  }
   const unregistered = new ForgeError("github_forbidden", "RAW_UNREGISTERED_ERROR");
   Object.assign(unregistered, { forgeCode: "RAW_UNREGISTERED_FORGE_CODE" });
   const result = await observeOnce({

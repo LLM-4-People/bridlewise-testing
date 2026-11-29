@@ -12,6 +12,7 @@ import { relativePathViolationKinds } from "../../filesystem/path-boundary.ts";
 import { canonicalDomainHash, canonicalJson, deepFreeze, sha256HexSchema, type CanonicalValue } from "../../kernel/integrity.ts";
 import { parseJsonExact } from "../../kernel/json-integrity.ts";
 import { cryptoDomain, schemaId } from "../../kernel/product-identity.ts";
+import { bestEffort } from "../../shared/best-effort.ts";
 import { forgeCodeMetadata, isForgeError, type ForgeClass, type ForgeCode } from "./codes.ts";
 
 export const OBSERVATION_SURFACES = ["pullRequests", "issues", "mergeQueue", "pages", "defaultBranch"] as const;
@@ -190,8 +191,8 @@ const completionSchema = z.strictObject({
   }
 });
 
-export function parseObservationSettings(value: unknown): ObservationSettings { return deepFreeze(settingsSchema.parse(value)); }
-export function parseObservationScope(value: unknown): ObservationScope { return deepFreeze(scopeSchema.parse(value)); }
+function parseObservationSettings(value: unknown): ObservationSettings { return deepFreeze(settingsSchema.parse(value)); }
+function parseObservationScope(value: unknown): ObservationScope { return deepFreeze(scopeSchema.parse(value)); }
 export function parseObservationLastGood(value: unknown): ObservationLastGood { return deepFreeze(lastGoodSchema.parse(value)); }
 export function parseObservationStart(value: unknown): ObservationStart { return deepFreeze(startSchema.parse(value)); }
 export function parseObservationCompletion(value: unknown): ObservationCompletion { return deepFreeze(completionSchema.parse(value)); }
@@ -207,9 +208,9 @@ function timestamp(now: () => Date): string | null {
 function problem(reason: Exclude<ObservationProblem["reason"], "forge" | null>, error?: unknown): ObservationProblem {
   const metadata = isForgeError(error) ? forgeCodeMetadata(error.forgeCode) : undefined;
   if (metadata === undefined || !isForgeError(error)) return deepFreeze({ code: null, classification: null, retryable: null, resetAt: null, retryAfterSeconds: null, reason });
-  let reset: unknown;
-  let retry: unknown;
-  try { reset = error.facts["resetAt"]; retry = error.facts["retryAfterSeconds"]; } catch { reset = undefined; retry = undefined; }
+  const facts = bestEffort(() => ({ reset: error.facts["resetAt"], retry: error.facts["retryAfterSeconds"] }));
+  const reset = facts?.reset;
+  const retry = facts?.retry;
   const resetAt = typeof reset === "string" && timestampSchema.safeParse(reset).success ? reset : null;
   return deepFreeze({
     ...metadata, resetAt,
