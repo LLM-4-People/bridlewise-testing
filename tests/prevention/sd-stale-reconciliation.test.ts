@@ -41,7 +41,7 @@
  */
 import { describe, expect, test, afterAll, vi } from "vitest";
 import { processIdentity, processIdentityRecord } from "../../engine/src/process/process-facts.ts";
-import { execFileSync, execSync } from "node:child_process";
+import { execSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createTempDir } from "../helpers/temp-dir.ts";
@@ -635,11 +635,15 @@ describe("sd.mjs start — the launch command's shell quoting (the words systemd
 
   test.each(["TMPDIR", "TMP", "TEMP"])("a launched child uses the private temporary directory supplied through %s", (name) => {
     const selected = serverLaunchEnvironment({ [name]: probeDir });
-    const observed = execFileSync(process.execPath, ["-p", "require('node:os').tmpdir()"], {
-      env: selected,
-      encoding: "utf8",
+    const probe = [
+      'import assert from "node:assert/strict";',
+      'import { systemTempRoot } from "./engine/test/support/temp-dir.ts";',
+      "assert.equal(systemTempRoot(), process.argv[1]);",
+    ].join("\n");
+    const child = spawnSync(process.execPath, ["--input-type=module", "--eval", probe, probeDir], {
+      cwd: REPO_ROOT, env: selected, encoding: "utf8",
     });
-    expect(observed.trim()).toBe(probeDir);
+    expect(child.status, child.stderr).toBe(0);
   });
 
   test("configured web paths survive the real launch parser and unrelated environment stays out", () => {
