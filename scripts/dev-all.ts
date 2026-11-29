@@ -16,9 +16,12 @@
 
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
+import { preparePrivateTemporaryEnvironment } from "../server/kernel/boot-temporary-environment.ts";
 import { mkdirSync } from "node:fs";
 import { ownedChild, ownedSelf, type OwnedProcess } from "../engine/src/process/process-facts.ts";
 import { DEV_PID_DIRECTORY, devPidfilePath, portAnswers, removeDevPidfile, stopDevGroup, writeDevPidfile } from "./dev-processes.ts";
+
+await preparePrivateTemporaryEnvironment();
 
 // Align with the server config owner (server/config.ts reads HARNESS_WEB_PORT,
 // default 5174) so the port-busy precheck targets the port the API server will
