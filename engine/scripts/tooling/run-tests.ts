@@ -19,7 +19,7 @@ import {
 } from "./test-execution.ts";
 import { computeTestResultReceiptDeterministicHash, testResultLedgerRows, type TestResultReceipt } from "./test-receipt.ts";
 import { enforceTestRunLock } from "./test-run-lock.ts";
-import { HarnessError, extractErrorMessage } from "../../src/kernel/errors.ts";
+import { HarnessError, InputError, extractErrorMessage } from "../../src/kernel/errors.ts";
 import { bestEffort } from "../../src/shared/best-effort.ts";
 import { atomicWriteFile } from "../../src/filesystem/atomic-write.ts";
 import { ensurePrivateStateDirectory } from "../../src/filesystem/private-state.ts";
@@ -108,9 +108,21 @@ type TestCommandResult = Readonly<{ operation: "maintenance" | "suite"; exitCode
 
 type TestCommandIntent = Readonly<{ argv: readonly string[]; operation: TestCommandResult["operation"] }>;
 
+function reportTestCommandError(error: unknown): void {
+  const code = error instanceof HarnessError ? error.code : "test_runner_failed";
+  process.stderr.write(`${canonicalJson({ error: code, message: extractErrorMessage(error) })}\n`);
+}
+
 function testCommandIntent(argv: readonly string[]): TestCommandIntent {
   const operation = argv[0] === "--auto-add-dispositions" && argv.length % 2 === 1 &&
     argv.slice(1).every((value, index) => index % 2 === 1 || value === "--prune") ? "maintenance" : "suite";
+  if (operation === "suite" && argv.length !== 0) {
+    throw new InputError(
+      "The full engine suite takes no arguments. From the engine package, use npm run test:unit -- <file...> for selected files; " +
+      "maintenance takes --auto-add-dispositions followed only by --prune <path> pairs.",
+      "test_runner_arguments_invalid",
+    );
+  }
   return { argv, operation };
 }
 
@@ -376,8 +388,7 @@ async function runCli(intent: TestCommandIntent, invocationId: string, observedT
     });
     return finish(Math.max(execution.exitCode, gateExitCode));
   } catch (error) {
-    const code = error instanceof HarnessError ? error.code : "test_runner_failed";
-    process.stderr.write(`${canonicalJson({ error: code, message: extractErrorMessage(error) })}\n`);
+    reportTestCommandError(error);
     return finish(1, error);
   }
 }
@@ -954,34 +965,42 @@ if (isEntryPoint(import.meta.url)) {
   bootstrapProcess({ role: "cli" });
   const invocationId = qualificationInvocation(process.env);
   const root = fileURLToPath(new URL("../../", import.meta.url));
-  const intent = testCommandIntent(process.argv.slice(2));
-  // Only suite finalization consumes this whole-repository snapshot. Metadata
-  // maintenance retains its floor checks without creating unused provenance.
-  const tree = intent.operation === "suite" ? readMeasuredTree(root) : null;
-  let execution: CompletedExecution | undefined;
-  let result: TestCommandResult | undefined;
-  result = await runCli(intent, invocationId, (observed) => { execution = observed; });
-  if (result === undefined) throw new Error("the engine runner answered nothing");
-  process.exitCode = result.exitCode;
-  process.stderr.write(`${sweepEndedRunTemporaries("run-tests")}\n`);
-  // Maintenance has no worker. Only explicit operation intent exempts it;
-  // a suite without an observed execution still refuses completion. Executions
-  // already carry the one live/replayed policy decision from their owner.
-  if (result.operation === "suite") {
-    if (execution === undefined) {
-      process.stderr.write("[run-tests] engine test command has no terminal proof\n");
-      process.exitCode = 1;
-    }
-    const history = resolve(root, TEST_RUN_HISTORY_PATH);
-    if (runForInvocation(history, invocationId) !== undefined) {
-      if (tree === null || readMeasuredTree(root) !== tree || execution?.terminal === undefined) {
-        process.stderr.write("[run-tests] current qualification lacks unchanged tree/terminal evidence\n");
+  let intent: TestCommandIntent | undefined;
+  try {
+    intent = testCommandIntent(process.argv.slice(2));
+  } catch (error) {
+    reportTestCommandError(error);
+    process.exitCode = 1;
+  }
+  if (intent !== undefined) {
+    // Only suite finalization consumes this whole-repository snapshot. Metadata
+    // maintenance retains its floor checks without creating unused provenance.
+    const tree = intent.operation === "suite" ? readMeasuredTree(root) : null;
+    let execution: CompletedExecution | undefined;
+    let result: TestCommandResult | undefined;
+    result = await runCli(intent, invocationId, (observed) => { execution = observed; });
+    if (result === undefined) throw new Error("the engine runner answered nothing");
+    process.exitCode = result.exitCode;
+    process.stderr.write(`${sweepEndedRunTemporaries("run-tests")}\n`);
+    // Maintenance has no worker. Only explicit operation intent exempts it;
+    // a suite without an observed execution still refuses completion. Executions
+    // already carry the one live/replayed policy decision from their owner.
+    if (result.operation === "suite") {
+      if (execution === undefined) {
+        process.stderr.write("[run-tests] engine test command has no terminal proof\n");
         process.exitCode = 1;
-      } else {
-        try { finalizeQualifiedRun(history, invocationId, tree, qualificationTerminal(invocationId, tree, execution.terminal)); }
-        catch {
-          process.stderr.write("[run-tests] current qualification finalization refused\n");
+      }
+      const history = resolve(root, TEST_RUN_HISTORY_PATH);
+      if (runForInvocation(history, invocationId) !== undefined) {
+        if (tree === null || readMeasuredTree(root) !== tree || execution?.terminal === undefined) {
+          process.stderr.write("[run-tests] current qualification lacks unchanged tree/terminal evidence\n");
           process.exitCode = 1;
+        } else {
+          try { finalizeQualifiedRun(history, invocationId, tree, qualificationTerminal(invocationId, tree, execution.terminal)); }
+          catch {
+            process.stderr.write("[run-tests] current qualification finalization refused\n");
+            process.exitCode = 1;
+          }
         }
       }
     }
