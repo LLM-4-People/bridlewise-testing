@@ -9,6 +9,7 @@
  *   harness forge apply (--token-env <VAR> | --token-stdin) [--accept-loosening <kind:scope:key>]…
  *                                                             send the whole plan, tighten first, then verify it
  *   harness forge audit (--token-env <VAR> | --token-stdin)   the plan judged: any drift fails
+ *   harness forge observe --once                          one configured read-only attempt; no timer
  *
  * The credential of plan, apply and audit is never an argument or a file:
  * `--token-env` names the environment variable a workflow set (the
@@ -23,7 +24,7 @@
  * (`forge_not_configured` otherwise).
  */
 import { admitHarnessKeyHome, type AdmittedKeyHome } from "../../filesystem/self-protection/key-home.ts";
-import { deepFreeze } from "../../kernel/integrity.ts";
+import { canonicalHash, deepFreeze } from "../../kernel/integrity.ts";
 import { guarded } from "../../process/fault-policy.ts";
 import { wrapResult, type CommandAnswer } from "../command-result.ts";
 import { readIntake } from "../community/sources.ts";
@@ -33,8 +34,8 @@ import { environmentKeyCustody, keyHomeCustody } from "./app-keys.ts";
 import { auditAppInstallation } from "./apps-audit.ts";
 import { serveAppsPage, type AppsPage, type AppsPageOptions } from "./apps-page.ts";
 import { ForgeError } from "./codes.ts";
-import { configuredForge } from "./configured-forge.ts";
-import { environmentCredential, memoryCredential } from "./credentials.ts";
+import { configuredForge, configuredForgeClient, configuredForgeObservationContext } from "./configured-forge.ts";
+import { appInstallationCredential, environmentCredential, memoryCredential } from "./credentials.ts";
 import { forgeDeclarations } from "./declarations.ts";
 import { forgeEndpoint, type ForgeSettings } from "./forge-config.ts";
 import { repositoryIdentity } from "./repository-identity.ts";
@@ -42,7 +43,8 @@ import { forgeFileSources, syncForgeFiles } from "./generated-files.ts";
 import { githubClient } from "./github.ts";
 import { forgeApply, forgePlan } from "./plan.ts";
 import { maintainerCli, type MaintainerCli } from "./maintainer-cli.ts";
-import type { ForgeCredential, ForgeEndpoint } from "./port.ts";
+import type { ForgeClient, ForgeCredential, ForgeEndpoint } from "./port.ts";
+import { runForgeObservationOnce } from "./observation-cli.ts";
 
 /**
  * What every `harness forge` verb reaches: the forge section, the endpoint
@@ -56,6 +58,9 @@ import type { ForgeCredential, ForgeEndpoint } from "./port.ts";
  */
 export type ForgeCliWiring = Readonly<{
   settings: () => ForgeSettings;
+  /** The same configured client factory and local provenance; optional for existing verbs' test wiring. */
+  client?: (credential: ForgeCredential) => ForgeClient;
+  observationContext?: typeof configuredForgeObservationContext;
   endpoint: (settings: ForgeSettings) => ForgeEndpoint;
   keyHome: () => AdmittedKeyHome;
   maintainerCli: (settings: ForgeSettings) => MaintainerCli;
@@ -65,13 +70,15 @@ export type ForgeCliWiring = Readonly<{
 
 const CONFIGURED: ForgeCliWiring = Object.freeze({
   settings: configuredForge,
+  client: configuredForgeClient,
+  observationContext: configuredForgeObservationContext,
   endpoint: forgeEndpoint,
   keyHome: () => admitHarnessKeyHome([]),
   maintainerCli: (settings: ForgeSettings) => maintainerCli(settings.webUrl, settings.maintainerCli),
   appsPage: serveAppsPage,
 });
 
-const USAGE = "harness forge takes: apps manifests [--check] | apps create | apps audit [--role <agent|verifier|door|publisher>]... | plan|audit (--token-env <VAR> | --token-stdin) | apply (--token-env <VAR> | --token-stdin) [--accept-loosening <kind:scope:key>]...";
+const USAGE = "harness forge takes: apps manifests [--check] | apps create | apps audit [--role <agent|verifier|door|publisher>]... | plan|audit (--token-env <VAR> | --token-stdin) | apply (--token-env <VAR> | --token-stdin) [--accept-loosening <kind:scope:key>]... | observe --once";
 
 function usage(): never {
   throw new ForgeError("forge_usage", USAGE, {});
@@ -143,6 +150,27 @@ async function settingsCredential(rest: readonly string[], onProgress: (line: st
   return usage();
 }
 
+/** One durable attempt with a permission-narrowed host App; credentials are lazy until after durable start. */
+async function observe(root: string, rest: readonly string[], wiring: ForgeCliWiring): Promise<CommandAnswer> {
+  if (rest.length !== 1 || rest[0] !== "--once") return usage();
+  const settings = wiring.settings();
+  const context = (wiring.observationContext ?? configuredForgeObservationContext)(root, settings);
+  const repository = repositoryIdentity(settings);
+  const endpoint = wiring.endpoint(settings);
+  const custody = keyHomeCustody(wiring.keyHome());
+  const permissions = Object.freeze({ contents: "read", metadata: "read" } as const);
+  const credential = appInstallationCredential(endpoint, custody, { role: "agent", owner: repository.owner, repository: repository.name,
+    permissions, renewBeforeMs: settings.tokenRenewBeforeMs });
+  const client = wiring.client === undefined ? githubClient(endpoint, credential) : wiring.client(credential);
+  if (canonicalHash(client.endpoint) !== canonicalHash(endpoint)) {
+    throw new ForgeError("forge_declaration_invalid", "The configured observation endpoint changed during local admission.", { field: "forge" });
+  }
+  return runForgeObservationOnce({ client, registry: context.registry, repository, maxPages: settings.request.maxPages,
+    now: () => new Date(), scope: { endpoint: client.endpoint.apiUrl, repository: repository.fullName,
+      branch: context.branch, principal: client.principal, permissions,
+      configurationHash: canonicalHash({ configuration: context.configurationHash, appClientId: custody.clientId("agent") }), sourceHash: context.sourceHash } });
+}
+
 /** `harness forge plan|apply|audit`. */
 async function settingsVerb(root: string, verb: "plan" | "apply" | "audit", rest: readonly string[], onProgress: (line: string) => void, wiring: ForgeCliWiring): Promise<CommandAnswer> {
   const settings = wiring.settings();
@@ -198,6 +226,7 @@ async function appsAudit(rest: readonly string[], wiring: ForgeCliWiring): Promi
 /** The `harness forge` dispatch. */
 export async function runForgeCli(root: string, argv: readonly string[], onProgress: (line: string) => void, wiring: ForgeCliWiring = CONFIGURED): Promise<CommandAnswer> {
   const [group, verb, ...rest] = argv;
+  if (group === "observe") return observe(root, argv.slice(1), wiring);
   if (group === "apps" && verb === "manifests") return appsManifests(root, rest, wiring);
   if (group === "apps" && verb === "create") return appsCreate(root, rest, onProgress, wiring);
   if (group === "apps" && verb === "audit") return appsAudit(rest, wiring);

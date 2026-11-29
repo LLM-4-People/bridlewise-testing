@@ -192,7 +192,7 @@ const completionSchema = z.strictObject({
 });
 
 function parseObservationSettings(value: unknown): ObservationSettings { return deepFreeze(settingsSchema.parse(value)); }
-function parseObservationScope(value: unknown): ObservationScope { return deepFreeze(scopeSchema.parse(value)); }
+export function parseObservationScope(value: unknown): ObservationScope { return deepFreeze(scopeSchema.parse(value)); }
 export function parseObservationLastGood(value: unknown): ObservationLastGood { return deepFreeze(lastGoodSchema.parse(value)); }
 export function parseObservationStart(value: unknown): ObservationStart { return deepFreeze(startSchema.parse(value)); }
 export function parseObservationCompletion(value: unknown): ObservationCompletion { return deepFreeze(completionSchema.parse(value)); }
@@ -234,7 +234,8 @@ function parseReadResult(value: unknown): ObservationReadResult {
 
 export type ObserveOnceOptions = Readonly<{
   scope: ObservationScope;
-  settings: ObservationSettings;
+  /** Legacy callers may validate their freshness/unit policy; a one-shot itself has no cadence. */
+  settings?: ObservationSettings;
   readers: Readonly<Partial<Record<ObservationSurface, (signal?: AbortSignal) => Promise<ObservationReadResult>>>>;
   journal: ObservationJournal;
   now: () => Date;
@@ -244,7 +245,8 @@ export type ObserveOnceOptions = Readonly<{
 /** One attempt; persistence failures propagate and are never converted into a pass. */
 export async function observeOnce(options: ObserveOnceOptions): Promise<ObservationCompletion> {
   const scope = parseObservationScope(options.scope);
-  parseObservationSettings(options.settings);
+  const settings = options.settings;
+  if (settings !== undefined) parseObservationSettings(settings);
   // Select every port before the first await. Replacing the caller's input
   // object cannot change an admitted attempt's readers, clock or signal.
   const now = options.now;

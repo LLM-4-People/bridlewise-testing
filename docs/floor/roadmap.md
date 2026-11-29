@@ -306,7 +306,7 @@ Every open tracker item outside the milestone plan appears here, by lane. An ite
 | Task | State | Owner | Evidence |
 |---|---|---|---|
 | **[Bring the supported suite under the calibrated\-work cap](../trackers/items/FLOOR-SUITE-CALIBRATED-CAP.md)** | blocked \(blocked by RISK\-NO\-CALIBRATED\-JUDGED\-RUN\) | — | — |
-| **[Observe GitHub through one durable read\-only workflow](../trackers/items/FORGE-READ-ONLY-OBSERVATION.md)** | planned | engine | — |
+| **[Observe GitHub through one durable read\-only workflow](../trackers/items/FORGE-READ-ONLY-OBSERVATION.md)** | planned | engine | [README](../trackers/records/native-observation-command/README.md) |
 | **[No clean judged run in calibrated\-work/v1 yet](../trackers/items/RISK-NO-CALIBRATED-JUDGED-RUN.md)** | planned | — | [evidence\: the\-supported\-suite\-on\-one\-host](evidence.md#the-supported-suite-on-one-host) |
 
 #### Flaky burn-down owners

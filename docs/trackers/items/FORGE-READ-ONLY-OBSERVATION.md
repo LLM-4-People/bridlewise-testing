@@ -9,14 +9,15 @@ lane: floor
 owner-role: engine
 area: [forge]
 opened: 2026-11-15
+evidence: docs/trackers/records/native-observation-command/README.md
 ---
 
 Implement one native Forge observation command for current pull requests,
 issues, merge queue, Pages and the default branch. Reuse the Forge client,
 credential broker, pagination, logging, private state and configuration owners.
-The requested initial cadence is five minutes, configured once and shared by
-the command and its generated user timer. This is a new current workflow; it
-does not claim to recover Claude's former recurring process.
+The current priority is a bounded native invocation on demand through the
+existing Forge CLI. The former five-minute deployment intent is historical.
+This milestone adds no recurring process, service, timer or scheduled workflow.
 
 The observer must enforce read-only repository operations with an explicitly
 narrowed read token. It reports incomplete populations, unavailable permissions,
@@ -32,19 +33,18 @@ fake clock and API controls must prove pagination, scope, freshness and failure
 behavior. Qualify the affected existing files, engine types and normal workspace
 gates, with independent review, before promotion.
 
-Generate one user service and timer from the qualified source and configuration.
-Install or start them only after the exact units, maintained runtime and normal
-source promotion are independently verified. Preserve the unrelated Gitea runner
-and coordinate the existing observer so there is one recurring owner.
+Preserve the existing pure unit renderer as preparation data. The current
+one-shot milestone does not activate it or add a deployment owner. Existing
+unrelated automation remains with its current owners.
 
 The same reconciliation retains the declared-versus-live governance drift:
 the recorded live rules omit `Rendered pages` and `Commit records` from the
 declared required contexts. Report it through the existing Forge plan/audit
 owner; do not apply rules automatically or treat an omitted check as waived.
 
-This Task stays open until the requested observation workflow, its mechanical
-controls and its reviewed recurring deployment are complete. The separate
-native ref-owner continuation remains open with its existing Git workflow owner.
+This Task stays open until the requested native observation workflow and its
+mechanical controls are complete. The separate native ref-owner continuation
+remains open with its existing Git workflow owner.
 
 ## Implementation progress
 
@@ -64,8 +64,27 @@ completeness and deployment are outside that library qualification. GraphQL
 package/lock changes were generated and remain preserved future client-gate
 work; this library milestone does not import or publish that unused dependency.
 
-Native API readers, the shared client's read-only gate, CLI/configuration wiring
-and the complete recurring deployment remain open. In particular, pagination
+The native `harness forge observe --once` route now composes the existing
+configured client, host App custody, registry and one-attempt coordinator.
+It reads the configured default branch through the existing repository and
+branch-tip readers. The other four surfaces remain explicitly unknown, so
+the overall observation is incomplete. The existing `workspaceGit.defaultBranch`
+selects the branch; this flow adds no cadence setting or global schema.
+
+The assembled command and library run passed 50 tests with no skips. After a
+fixture-only static registration correction, the nine command cases and both
+engine TypeScript programs passed again; the unchanged 41-case library was not
+rerun for that correction. Normal sync passed. The native CLI case exercises real App
+custody and token narrowing against the fake API, including immutable start
+before outbound installation lookup and token minting. Its local provenance inputs are
+controlled fixtures. The [verification record](../records/native-observation-command/README.md)
+retains the original missing-command, timestamp and registration failures, current scope
+and remaining limits. This establishes the bounded source implementation,
+not live inventory visibility or a full-suite result.
+
+The remaining API readers, visibility proof and shared client's separate
+read-only operation gate remain open. The existing branch reader also
+refuses slash-containing branch names at its URL boundary. In particular, pagination
 exhaustion proves only that the selected principal saw no next page. The
 observed read App returned 69 pull-request resources and no issue resources,
 while the same public testing repository declared 538 open combined resources
