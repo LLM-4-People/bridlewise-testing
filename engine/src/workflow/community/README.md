@@ -91,7 +91,7 @@ folder owns what they are told and who may do what.
 
 - `welcome.ts` — THE WELCOME AND THE THANK-YOU: a newcomer's first issue
   (`welcomeIssue`, on the `issues: opened` event) or open pull request
-  (`welcomeOpenPullRequests`, a scheduled pass, since a fork's own run cannot
+  (`welcomeOpenPullRequests`, an on-demand pass, since a fork's own run cannot
   comment) gets one welcome, and a first landed pull request one thank-you
   (`thankFirstLanding`), each under its marker. "First" is GitHub's search
   count; `author_association` only picks the greeting; a bot is never greeted.
@@ -111,7 +111,7 @@ folder owns what they are told and who may do what.
   a closed issue) and `applyInteractionLimit` (the maintainer's action).
 - `welcome.ts` — THE WELCOME AND THE THANK-YOU: a newcomer's first issue
   (`welcomeIssue`, on `issues: opened`) or open pull request
-  (`welcomeOpenPullRequests`, a scheduled pass, since a fork's run cannot
+  (`welcomeOpenPullRequests`, an on-demand pass, since a fork's run cannot
   comment) gets one welcome, and a first landed pull request one thank-you
   (`thankLandedRange`: every pull request a push to the trunk landed, from
   its `before` to its `after`; `thankFirstLanding`), each
