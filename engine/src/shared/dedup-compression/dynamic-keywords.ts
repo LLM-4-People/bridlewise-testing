@@ -29,8 +29,11 @@
  */
 
 import { parse } from "@babel/parser";
+import { InputError } from "../../kernel/errors.ts";
+import { bestEffort } from "../best-effort.ts";
 import type { DedupCompressionConfig, KeywordStrategy } from "./config.ts";
 import { stripMarkdownFences } from "./shared-helpers.ts";
+import { parseTreeSitterWasm } from "../../quality/languages/shared/tree-sitter-loader.ts";
 
 /** A normalized token: either a category tag ("ID","STR","NUM") or the
  * verbatim keyword/punctuation string. */
@@ -120,43 +123,19 @@ export function normalizeBabelTokens(block: string): NormalizeResult {
 
 // ===== tree-sitter strategy (multi-language) =====
 
-let tsPromise: Promise<any> | null = null;
-let tsLoaded: boolean = false;
-const tsLangCache = new Map<string, unknown>();
-
-async function loadTreeSitter(): Promise<any> {
-  if (tsLoaded && tsPromise) return await tsPromise;
-  tsPromise = import("web-tree-sitter");
-  const mod: any = await tsPromise;
-  await mod.default?.init?.();
-  tsLoaded = true;
-  return mod;
-}
-
 /** Normalize a block using tree-sitter. identifier nodes → ID; keywords are
  * syntactic (not nodes) so they're implicitly kept via the parser structure.
- * Falls back to frequency-learned if the language WASM isn't available. */
+ * Parser failures remain refusals; they cannot become frequency-derived tokens. */
 export async function normalizeTreeSitter(
   block: string,
   langWasm: string,
 ): Promise<NormalizeResult> {
+  const parsed = await parseTreeSitterWasm(block, langWasm);
+  let failed = false;
   try {
-    const mod: any = await loadTreeSitter();
-    let lang = tsLangCache.get(langWasm);
-    if (!lang) {
-      const wasmPath = (await import("node:path")).resolve(
-        process.cwd(), "node_modules", "tree-sitter-wasms", "out", langWasm,
-      );
-      lang = await mod.Language.load(wasmPath);
-      tsLangCache.set(langWasm, lang);
-    }
-    const parser = new mod.Parser();
-    parser.setLanguage(lang as never);
-    const tree = parser.parse(block);
-    if (!tree) return fallbackFrequency(block, "tree-sitter", "null tree");
     const out = new Set<NormToken>();
     let kw = 0, id = 0;
-    walkTree(tree.rootNode, (node: any) => {
+    walkTree(parsed.root, (node: any) => {
       const t = node.type;
       if (t === "identifier" || t === "property_identifier" || t === "type_identifier" || t === "shorthand_property_identifier") {
         out.add("ID");
@@ -171,10 +150,13 @@ export async function normalizeTreeSitter(
         kw++;
       }
     });
-    parser.delete();
     return { tokens: out, strategy: "tree-sitter", keywordCount: kw, identifierCount: id, parseError: null };
-  } catch (e) {
-    return fallbackFrequency(block, "tree-sitter", String(e).slice(0, 200));
+  } catch (error) {
+    failed = true;
+    throw error;
+  } finally {
+    if (failed) bestEffort(() => parsed.done());
+    else parsed.done();
   }
 }
 
@@ -231,6 +213,7 @@ export function normalizeWithLearnedKeywords(
 export function normalizeBlock(block: string, cfg: DedupCompressionConfig): NormalizeResult {
   const strategy = chooseStrategy(block, cfg);
   if (strategy === "babel-tokens") return normalizeBabelTokens(block);
+  if (cfg.keywordStrategy === "tree-sitter") throw new InputError("tree-sitter normalization requires normalizeBlockAsync", "tree_sitter_async_required");
   // frequency-learned or auto-fallback: learn from the single block (degraded
   // but still dynamic — no hardcoded list). The caller should pre-learn if
   // it has a corpus.
@@ -249,7 +232,7 @@ export async function normalizeBlockAsync(
     const ext = detectExtension(block);
     const wasm = cfg.treeSitterLanguages[ext] ?? defaultWasmForExt(ext);
     if (wasm) return normalizeTreeSitter(block, wasm);
-    return fallbackFrequency(block, "tree-sitter", "no wasm for " + ext);
+    throw new InputError("tree-sitter normalization has no grammar for " + ext, "tree_sitter_grammar_missing", { extension: ext });
   }
   // frequency-learned
   const kw = learnedKeywords ?? learnKeywordsFromCorpus([block], cfg.keywordFrequencyThreshold);
@@ -259,14 +242,13 @@ export async function normalizeBlockAsync(
 /** Built-in default tree-sitter WASM filename for a source extension.
  *
  * R49-V2: the prior comment claimed this mapping was "config-owned", which
- * was FALSE — it is a hardcoded built-in default (the `tree-sitter-wasms`
- * package naming convention is fixed, not user-tunable). The config field
+ * was FALSE — it is a built-in default grammar filename. The config field
  * `cfg.treeSitterLanguages` (config.ts) is the user OVERRIDABLE mapping;
  * this function is the FALLBACK when the config does not name a WASM for
  * an extension. No keyword list is hardcoded here — only the WASM
  * filename convention (structural, like `BABEL_EXTENSIONS` above). The
- * extension set is closed over the languages `tree-sitter-wasms` ships;
- * a new language needs a WASM shipped by that package + an entry here. */
+ * filename is resolved through the shared loader and language registry,
+ * including a language's separately declared package supplier. */
 function defaultWasmForExt(ext: string): string | null {
   const map: Record<string, string> = {
     ".py": "tree-sitter-python.wasm",

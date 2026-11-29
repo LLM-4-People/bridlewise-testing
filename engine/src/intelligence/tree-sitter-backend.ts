@@ -11,11 +11,9 @@
  * multi-language syntax checks. ONE backend serves both consumers
  * (DRY: single WASM-cache + single init lifecycle).
  *
- * WASM resolution walks up from the workspace root looking for
- * `node_modules/tree-sitter-wasms/out/`. The `tree-sitter-wasms` and
- * `web-tree-sitter` packages are already in the candidate's
- * `node_modules` (added by EXP402); this module does NOT add a new
- * runtime dependency, it consumes an existing one.
+ * Grammar suppliers and runtime initialization come from the shared loader.
+ * Every consumer uses the registered grammar package at this installation;
+ * resolving a grammar never searches another checkout.
  *
  * Memory: each loaded grammar costs ~1-3 MB of WASM/heap. Loading all
  * 21 tree-sitter languages in one process is fine (~50-75 MB RSS total
@@ -25,12 +23,10 @@
  */
 
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { extractErrorMessage, HarnessError, InputError } from "../kernel/errors.ts";
 import { bestEffortAsync } from "../shared/best-effort.ts";
 import { getTreeSitterLanguages, LANGUAGE_SPECS as LANGUAGE_SPECS_INTERNAL } from "./language-registry.ts";
+import { initTreeSitterRuntime, loadTreeSitterLanguage, resolveTreeSitterWasm } from "../quality/languages/shared/tree-sitter-loader.ts";
 
 /** Typed blocker when a tree-sitter grammar is reachable but not loaded. */
 export const TREE_SITTER_LANGUAGE_NOT_INITIALIZED = "tree_sitter_language_not_initialized";
@@ -88,8 +84,7 @@ export type TreeSitterParseHandle = Readonly<{
   done(): void;
 }>;
 
-type ParserCtor = { new (): ParserInstance; init(): Promise<void>; Language: LanguageCtor };
-type LanguageCtor = { load(bytes: Uint8Array): Promise<LanguageInstance> };
+type ParserCtor = { new (): ParserInstance };
 type ParserInstance = {
   setLanguage(language: LanguageInstance | null): void;
   parse(source: string): TreeRoot | null;
@@ -103,74 +98,20 @@ type LanguageInstance = { types: readonly string[]; fields: readonly (string | n
 let _parserCtor: ParserCtor | null = null;
 let _parser: ParserInstance | null = null;
 const _languages = new Map<string, LanguageInstance>();
-let _wasmDir: string | null = null;
 const _initInflight = new Map<string, Promise<void>>();
 const _initDone = new Set<string>();
 
-async function resolveWasmDir(): Promise<string> {
-  if (_wasmDir !== null) return _wasmDir;
-  const candidates: string[] = [];
-  let cwd = process.cwd();
-  for (let i = 0; i < 25; i += 1) {
-    candidates.push(path.join(cwd, "node_modules", "tree-sitter-wasms", "out"));
-    const parent = path.dirname(cwd);
-    if (parent === cwd) break;
-    cwd = parent;
-  }
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  let dir = here;
-  for (let i = 0; i < 25; i += 1) {
-    candidates.push(path.join(dir, "node_modules", "tree-sitter-wasms", "out"));
-    candidates.push(path.join(dir, "..", "node_modules", "tree-sitter-wasms", "out"));
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  // (The package's own `package.json` is not an export: resolving it threw
-  // on every call — another "no" reported as a failure. The two ancestor
-  // walks above are where node itself looks.)
-  // "Is the wasm there?" is a QUESTION whose "no" is an answer, never a
-  // failure: probed as a failed best-effort operation, every absent candidate
-  // (dozens per resolve, one resolve per farm child) printed the debug
-  // system's terminal fallback in the unconfigured extract workers — 156
-  // "[debug] diagnostic unavailable" lines per project registration
-  // (wf1b-correctness §1f).
-  const found = candidates.find((candidate) => existsSync(path.join(candidate, "tree-sitter-python.wasm")));
-  if (found !== undefined) {
-    _wasmDir = found;
-    return found;
-  }
-  throw new InputError(
-    "tree-sitter-wasms/out not found. Install `tree-sitter-wasms` or set the wasm directory.",
-    "tree_sitter_wasm_dir_not_found",
-  );
-}
-
 async function ensureParserCtor(): Promise<ParserCtor> {
   if (_parserCtor !== null) return _parserCtor;
-  const mod = await import("web-tree-sitter");
-  const ctor = (mod as unknown as { default?: ParserCtor }).default;
-  if (ctor === undefined || typeof ctor.init !== "function") {
-    throw new InputError("web-tree-sitter: Parser constructor not found", "tree_sitter_parser_missing");
-  }
-  await ctor.init();
-  _parserCtor = ctor;
-  return ctor;
+  _parserCtor = await initTreeSitterRuntime() as unknown as ParserCtor;
+  return _parserCtor;
 }
 
 async function ensureLanguage(languageId: string, wasmFile: string): Promise<LanguageInstance> {
   const cached = _languages.get(languageId);
   if (cached !== undefined) return cached;
-  const ctor = await ensureParserCtor();
-  const LanguageCtor = ctor.Language;
-  if (LanguageCtor === undefined || typeof LanguageCtor.load !== "function") {
-    throw new InputError("web-tree-sitter: Language constructor not found", "tree_sitter_language_missing");
-  }
-  const dir = await resolveWasmDir();
-  const bytes = await readFile(path.join(dir, wasmFile));
-  const language = await LanguageCtor.load(bytes);
+  const language = await loadTreeSitterLanguage(wasmFile) as LanguageInstance;
   _languages.set(languageId, language);
-  void ctor;
   return language;
 }
 
@@ -179,7 +120,6 @@ async function ensureLanguage(languageId: string, wasmFile: string): Promise<Lan
  * sync `parseSync` call for those languages. Idempotent per language.
  */
 export async function initTreeSitterBackend(languageIds: readonly string[]): Promise<void> {
-  const dir = await resolveWasmDir();
   for (const id of languageIds) {
     if (_initDone.has(id) && _languages.has(id)) continue;
     const inflight = _initInflight.get(id);
@@ -191,7 +131,7 @@ export async function initTreeSitterBackend(languageIds: readonly string[]): Pro
     if (spec === undefined) continue;
     // A language whose wasm is not shipped is simply not available (an
     // answer); only a PRESENT wasm that fails to load is a failure.
-    if (!existsSync(path.join(dir, spec))) continue;
+    if (!existsSync(resolveTreeSitterWasm(spec))) continue;
     const pending = (async () => {
       await bestEffortAsync(async () => {
         await ensureLanguage(id, spec);

@@ -30,3 +30,11 @@ The intelligence domain: the repository map, dependency graph, symbol search, an
 ## Where it lives
 
 The folder lives at `engine/src/intelligence/`.
+
+## Grammar suppliers and tree lifetime
+
+The language registry declares each grammar supplier. Bash uses the WASM shipped by `tree-sitter-bash` 0.23.3; the other declarations use `tree-sitter-wasms` 0.1.13. The runtime remains pinned to `web-tree-sitter` 0.22.6. A newer runtime alone does not establish compatibility: its JavaScript exports and the prebuilt grammars both need qualification. The [runtime documentation](https://github.com/tree-sitter/tree-sitter/blob/v0.27.2/lib/binding_web/README.md) distinguishes parser ABI support from compatibility with older dynamic-linking formats; the [Bash package](https://github.com/tree-sitter/tree-sitter-bash/blob/v0.23.3/package.json) ships its WASM alongside optional native bindings. These sources were retrieved on 2026-11-29. Parsing here loads the WASM.
+
+The shared quality loader owns runtime initialization, grammar resolution and grammar caching. Rejected initialization or load attempts are not retained as successful cache entries; a later explicit call can attempt the corrected operation. No automatic retry or alternate grammar is selected. The existing short-name language loader remains the quality-pack entry point.
+
+Await `initTreeSitterForExtract` before using the synchronous backend and close each returned parse handle after walking its tree. The quality pack borrows its root until the next quality parse. Consumers that need independent lifetimes use the shared owned-tree operation; dedup normalization closes that tree after its walk, so concurrent work cannot invalidate a sibling tree. Recoverable syntax errors retain `hasError`; parser failures remain typed refusals with their original cause. Explicit tree-sitter normalization requires an available grammar and the asynchronous normalization API.
