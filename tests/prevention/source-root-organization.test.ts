@@ -34,7 +34,7 @@
  * differs from the folder's real file set is RED in both directions.
  */
 import { describe, expect, test } from "vitest";
-import { existsSync, readdirSync, lstatSync } from "node:fs";
+import { existsSync, readdirSync, lstatSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { codeStructureOnly, read } from "../helpers/source-scan.ts";
 import { lexSpans } from "../../engine/scripts/verification/source-view.ts";
@@ -42,6 +42,7 @@ import { modulePath, modulePathMatching } from "../helpers/module-resolver.ts";
 import { presentTrackedFiles } from "../../engine/src/git/repository-ownership.ts";
 import { promotionView } from "../helpers/promotion-view.ts";
 import { parseProse, type InlineNode, type MdBlock } from "../../shared/markdown.ts";
+import { createTempDir } from "../helpers/temp-dir.ts";
 
 const REPO = process.cwd();
 
@@ -143,7 +144,7 @@ function sourceExtsFor(_root: string): RegExp {
  * because both read the one answer.
  */
 function censusRoots(): readonly RootSpec[] {
-  const productRoots = PRODUCT_ROOTS.map(({ root, sourceExts }) => ({ root, sourceExts }));
+  const productRoots = PRODUCT_ROOTS.map(({ root }) => ({ root, sourceExts: sourceExtsFor(root) }));
   const productRootSet = new Set(productRoots.map((r) => r.root));
   // The freshness census roots are the product roots PLUS the dev-documented
   // roots — the SAME dev-documented derivation the has-a-README subject census
@@ -732,6 +733,35 @@ describe("source-root organization — README freshness (deny-by-default)", () =
     { name: "a blockquoted filename bullet is an example rather than a file claim", text: declared(sources) + "\n\n> - `quoted-example.ts` — an example.\n", files: sources, expected: noDrift },
   ])("$name", ({ text, files, expected }) => {
     expect(readmeFileDrift(text, files)).toEqual(expected);
+  });
+
+  test("the README census retains declaration and module fixtures in every source root", () => {
+    const fixtureSources = ["e2e-runner.d.mts", "ordinary.mjs"];
+    const fixtureDir = createTempDir("readme-census-source-shapes");
+    for (const file of fixtureSources) {
+      writeFileSync(join(fixtureDir, file), "export {};\n", { mode: 0o600 });
+    }
+    writeFileSync(join(fixtureDir, "ignored.json"), "{}\n", { mode: 0o600 });
+    const fixturePath = relative(REPO, fixtureDir).split(sep).join("/");
+    const complete = declared(fixtureSources);
+    const incomplete = declared(fixtureSources.slice(0, 1));
+    const roots = censusRootsMemo();
+    expect(roots.length, "the README census must exercise a real source-root population").toBeGreaterThan(0);
+    expect(roots.map(({ root }) => root), "the README census must retain every product root")
+      .toEqual(expect.arrayContaining(PRODUCT_ROOTS.map(({ root }) => root)));
+
+    for (const { root, sourceExts } of roots) {
+      const files = folderSourceFilesForDir(fixturePath, sourceExts);
+      expect({
+        files,
+        complete: readmeFileDrift(complete, files),
+        incomplete: readmeFileDrift(incomplete, files),
+      }, `${root}/ census filtering must agree with its README file claims`).toEqual({
+        files: fixtureSources,
+        complete: noDrift,
+        incomplete: { stale: [], missing: fixtureSources.slice(1) },
+      });
+    }
   });
 
   // The freshness census is the DERIVED root set — the product roots plus the
