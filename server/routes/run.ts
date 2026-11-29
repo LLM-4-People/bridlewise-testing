@@ -1,9 +1,9 @@
 /**
  * RUN CONTROL — start, cancel, steer. Every route here is a POST.
  *
- * The run's OUTPUT is not served from this file. `routes/run-stream.ts` owns
+ * The run's OUTPUT is not served from this file. `server/routes/run-stream.ts` owns
  * `GET /api/run/:runId/stream`, which subscribes to what a run published and
- * can start nothing; `routes/run-status.ts` owns the run's one plain read,
+ * can start nothing; `server/routes/run-status.ts` owns the run's one plain read,
  * `GET /api/run/:runId/status`. Both are GETs, both live outside this file,
  * and that is the shape that makes "a GET cannot execute a run" a fact about
  * the modules rather than a hope about the code — this file reaches the
@@ -22,7 +22,7 @@
  * `MutationWarrant` — which only a state-changing verb is handed, which a GET
  * handler cannot declare, and which is revoked when its request ends. The
  * type system refuses the ordinary route and the warrant registry refuses the
- * cast; `server/router.ts` states exactly which is which. Neither depends on
+ * cast; `server/router/router.ts` states exactly which is which. Neither depends on
  * this file staying correct, which is the point of both.
  *
  * A DISCONNECT DOES NOT STOP A RUN. `POST /api/run/:runId/cancel` does, and it
@@ -237,7 +237,7 @@ export function registerRunRoutes(router: Router, db: AsyncDbClient): void {
     // the registry, no orphan user message in a chat, no stream that opens
     // and immediately errors. The refusal a user reads here is the same
     // sentence `GET /api/models` hands the setup surface, because both come
-    // from `server/providers.ts` and there is only one of it.
+    // from `server/llm/providers.ts` and there is only one of it.
     const credential = resolveProviderCredential(
       await loadProviderStore(db, user.userId),
       await resolveRunModelId(db, input, user.userId),

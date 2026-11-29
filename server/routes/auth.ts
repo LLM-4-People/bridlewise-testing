@@ -64,7 +64,7 @@ async function currentUser(
 }
 
 /** Create a session for a user + set the cookie. Shared by register + login.
- * The Set-Cookie is owned by the auth owner (`server/auth.ts::setAuthCookie`)
+ * The Set-Cookie is owned by the auth owner (`server/auth/auth.ts::setAuthCookie`)
  * the route never builds a Set-Cookie value itself (SPO: response
  * headers have one owner per domain). */
 async function establishSession(
@@ -226,8 +226,8 @@ export function registerAuthRoutes(router: Router, db: AsyncDbClient): void {
 }
 
 // The 409 ConflictError (HTTP 409 — username collision) is now owned by
-// server/errors.ts (the single typed-error hierarchy). The local
+// server/kernel/errors.ts (the single typed-error hierarchy). The local
 // class was removed; the import above wires the canonical one.
 
 // The login-timing-equality dummy hash is owned by the auth owner
-// (server/auth.ts::DUMMY_PASSWORD_HASH) — imported above, not redefined here.
+// (server/auth/auth.ts::DUMMY_PASSWORD_HASH) — imported above, not redefined here.
