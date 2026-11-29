@@ -19,7 +19,7 @@ There is no new cadence setting or timer activation.
 
 The native test door ran exactly the two affected files:
 
-```sh
+```bash
 node --experimental-strip-types scripts/tooling/test-guards.ts test/forge/observation.test.ts test/forge/observation-cli.test.ts
 ```
 
@@ -79,7 +79,7 @@ objects in the normal evidence store. Raw copies are kept out of git.
 
 Retrieve an object on a machine holding the store through the normal command:
 
-```sh
+```bash
 cd engine
 node src/cli.ts harness evidence materialize docs/trackers/records/native-observation-command/evidence/native-observation-final-v5.log
 ```
