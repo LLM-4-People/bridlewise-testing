@@ -19,7 +19,8 @@
 
 import { InputError } from "../kernel/errors.ts";
 import { deepFreeze } from "../kernel/integrity.ts";
-import { handleError } from "../shared/debug/debug-system.ts";
+import { parseJsonExact } from "../kernel/json-integrity.ts";
+import { isPlainObject } from "../shared/type-guards.ts";
 
 /** Tool names supported by the tool-result store. */
 const TOOL_RESULT_TOOL_NAMES = deepFreeze([
@@ -138,7 +139,8 @@ export function summarizeSearchResult(
   for (const line of lines) {
     let entry: { path?: unknown; line?: unknown; symbol?: unknown; kind?: unknown } | null = null;
     if (line.startsWith("{")) {
-      try { entry = JSON.parse(line) as { path?: unknown; line?: unknown; symbol?: unknown; kind?: unknown }; } catch (e) {handleError(e, { module: "memory-tool-result-summary", operation: "catch" }); entry = null; }
+      const parsed = parseJsonExact(line);
+      if (parsed !== undefined && isPlainObject(parsed.value)) entry = parsed.value;
     } else {
       const m = /^([^:]+):(\d+):(.*)$/u.exec(line);
       if (m) {
