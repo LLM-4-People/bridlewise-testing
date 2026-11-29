@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -8,6 +8,8 @@ import { sha256 } from "../../src/kernel/integrity.ts";
 import { ROOT_POLICY } from "../../src/kernel/root-policy.ts";
 import { computeGuardianBuildStamp } from "../../src/filesystem/self-protection/guardian-build-stamp.ts";
 import { DECISION_INDEX, EVIDENCE_IGNORE_BLOCK, GENERATED_BLOCKS, PIN_AUTHORITY_PATHS, VERIFICATION_PATHS } from "../../src/kernel/verification-paths.ts";
+import { TEMPLATED_FILES } from "../../src/workflow/community/health-files.ts";
+import { TEMPLATED_FILES as SHARED_TEMPLATED_FILES } from "../../src/kernel/generated-community-paths.ts";
 import { pinAuthorities } from "../../scripts/pin-authority-regeneration.ts";
 import { createTempDir } from "../support/temp-dir.ts";
 import { engineModuleSourceRelative } from "../support/module-resolver.ts";
@@ -547,6 +549,69 @@ test("the root ignore file's evidence block is a registered generated block and 
   const regenerated = `/node_modules/\n${EVIDENCE_IGNORE_BLOCK.begin}\n/a/evidence/\n/b/evidence/\n${EVIDENCE_IGNORE_BLOCK.end}\n`;
   assert.equal(isGenerationOnlyChange(EVIDENCE_IGNORE_BLOCK.path, before, regenerated), true, "a rewritten block alone is generation-only");
   assert.equal(isGenerationOnlyChange(EVIDENCE_IGNORE_BLOCK.path, before, `/dist/\n${before}`), false, "an authored rule outside it is a source edit");
+});
+
+test("every registered generated block belongs to generated outputs while its authored surroundings remain leased source", () => {
+  const outputs = generatedOutputPaths();
+  let foreignComparisons = 0;
+  for (const block of GENERATED_BLOCKS) {
+    assert.ok(outputs.has(block.path), `${block.path}: registry membership must imply generated-output membership`);
+    assert.equal(wholesaleGeneratedPaths().has(block.path), false, `${block.path}: a block does not own the whole file`);
+    const before = `authored before\n${block.begin}\nold generated body\n${block.end}\nauthored after\n`;
+    const regenerated = before.replace("old generated body", "current generated body");
+    assert.equal(isGenerationOnlyChange(block.path, before, regenerated), true, block.path);
+    assert.equal(isGenerationOnlyChange(block.path, before, `new instruction\n${regenerated}`), false, `${block.path}: authored edits require a lease`);
+    assert.equal(isGenerationOnlyChange(block.path, null, regenerated), false, `${block.path}: initial markers are authored`);
+    assert.equal(isGenerationOnlyChange(block.path, before, null), false, `${block.path}: deleting the file is authored`);
+    for (const foreign of GENERATED_BLOCKS.filter((entry) => entry.path !== block.path)) {
+      foreignComparisons++;
+      const example = `${foreign.begin}\nforeign example body\n${foreign.end}\n`;
+      const withExample = `${example}${before}`;
+      assert.equal(isGenerationOnlyChange(block.path, withExample, withExample.replace("foreign example body", "edited foreign example")), false,
+        `${block.path}: ${foreign.path}'s marker body here is authored, not that generator's output`);
+      assert.equal(isGenerationOnlyChange(block.path, withExample, `${example}${regenerated}`), true,
+        `${block.path}: its own registered block remains generated beside foreign examples`);
+    }
+  }
+  assert.ok(foreignComparisons > 0, "the ownership regression must compare distinct generated-block paths");
+});
+
+test("community template outputs are wholly generated while their templates and foreign marker examples remain authored", () => {
+  // A sync rewrites CONTRIBUTING.md without a source lease, just like each
+  // other whole-template output. Classify the real files, not marker spelling.
+  const outputs = generatedOutputPaths();
+  const wholesale = wholesaleGeneratedPaths();
+  assert.equal(TEMPLATED_FILES, SHARED_TEMPLATED_FILES, "the generator re-exports the one shared population");
+  assert.ok(TEMPLATED_FILES.length > 0, "the community generator must declare its outputs");
+  for (const path of TEMPLATED_FILES) {
+    const before = readFileSync(join(ROOT, "..", path), "utf8");
+    const regenerated = `${before}\nregenerated community text\n`;
+    assert.ok(outputs.has(path), `${path}: sync output must be registered`);
+    assert.ok(wholesale.has(path), `${path}: the template renders the whole file`);
+    assert.equal(isGenerationOnlyChange(path, before, regenerated), true, `${path}: whole-file regeneration`);
+    assert.equal(isGenerationOnlyChange(path, null, regenerated), true, `${path}: generated addition`);
+    assert.equal(isGenerationOnlyChange(path, before, null), true, `${path}: generated removal`);
+  }
+
+  const directory = "docs/community/templates";
+  const templates = readdirSync(join(ROOT, "..", directory)).filter((name) => name.endsWith(".tmpl"));
+  assert.ok(templates.length >= TEMPLATED_FILES.length, "the real authoritative templates must be covered");
+  assert.ok(GENERATED_BLOCKS.length > 0, "foreign-marker examples need a real registered block");
+  for (const name of templates) {
+    const path = `${directory}/${name}`;
+    const before = readFileSync(join(ROOT, "..", path), "utf8");
+    const authored = `${before}\nnew contributor instruction\n`;
+    assert.equal(outputs.has(path), false, `${path}: a template is source`);
+    assert.equal(wholesale.has(path), false, `${path}: a template is not its rendered output`);
+    assert.equal(isGenerationOnlyChange(path, before, authored), false, `${path}: template edit`);
+    assert.equal(isGenerationOnlyChange(path, null, before), false, `${path}: template addition`);
+    assert.equal(isGenerationOnlyChange(path, before, null), false, `${path}: template removal`);
+    for (const block of GENERATED_BLOCKS) {
+      const example = `${before}\n${block.begin}\nforeign example body\n${block.end}\n`;
+      assert.equal(isGenerationOnlyChange(path, example, example.replace("foreign example body", "edited foreign example")), false,
+        `${path}: an example of ${block.path}'s markers stays authored`);
+    }
+  }
 });
 
 test("every source-authority pin target and projection a sync pass re-derives is a generated output (a candidate copies it back)", () => {

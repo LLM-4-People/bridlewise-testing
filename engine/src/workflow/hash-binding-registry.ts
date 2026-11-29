@@ -13,6 +13,7 @@ import { DECISION_INDEX, EVIDENCE_IGNORE_BLOCK, GENERATED_BLOCKS, PIN_AUTHORITY_
 import { computeGuardianBuildStamp } from "../filesystem/self-protection/guardian-build-stamp.ts";
 import { ARCHITECTURE_EXTERNAL_COMMANDS } from "../kernel/architecture-external-commands.ts";
 import { ARCHITECTURE_MODULES_PATH } from "./architecture-module-entries.ts";
+import { TEMPLATED_FILES } from "../kernel/generated-community-paths.ts";
 import { bytePinSha256Ranges } from "./byte-pin-objects.ts";
 
 /**
@@ -456,6 +457,7 @@ export function wholesaleGeneratedPaths(): ReadonlySet<string> {
     GENERATED_SPEC_SCHEMA_ARTIFACT,
     GENERATED_ARTIFACT_MANIFEST,
     ...SHIPPED_HOOK_PATHS,
+    ...TEMPLATED_FILES,
   ]);
 }
 
@@ -509,6 +511,8 @@ export function generatedOutputPaths(): ReadonlySet<string> {
     // The shipped hooks a regenerate pass writes whole from their owners
     // (`SHIPPED_HOOK_FILES.generator`).
     ...SHIPPED_HOOK_PATHS,
+    // The community Markdown files rendered whole from their templates.
+    ...TEMPLATED_FILES,
     // The source-authority pins a regenerate pass re-derives
     // (`scripts/pin-authority-regeneration.ts`) and the projection beside one.
     ...Object.values(PIN_AUTHORITY_PATHS).map((path) => `engine/${path}`),
@@ -730,13 +734,13 @@ function blankBlocks(text: string, begin: string, end: string): string {
 /**
  * A generated output's text with its GENERATED parts blanked: the pin
  * literals of a pin-bearing file ({@link suiteRegeneratedPaths}, the
- * source-authority pins) and the body of every generated block
- * (`GENERATED_BLOCKS`: the decision index, the evidence ignore block). What
+ * source-authority pins) and the body of each generated block registered for
+ * this path (`GENERATED_BLOCKS`). Foreign markers in examples stay authored. What
  * is left is the file's AUTHORED part.
  */
 function stripGeneratedParts(path: string, text: string): string {
   const pinBearing = suiteRegeneratedPaths().has(path) || Object.values(PIN_AUTHORITY_PATHS).some((pinned) => `engine/${pinned}` === path);
-  return GENERATED_BLOCKS.reduce((current, block) => blankBlocks(current, block.begin, block.end), pinBearing ? stripRegeneratedPins(path, text) : text);
+  return GENERATED_BLOCKS.filter((block) => block.path === path).reduce((current, block) => blankBlocks(current, block.begin, block.end), pinBearing ? stripRegeneratedPins(path, text) : text);
 }
 
 /**
