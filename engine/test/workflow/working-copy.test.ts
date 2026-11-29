@@ -12,7 +12,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -25,7 +25,7 @@ import { ROOT_POLICY } from "../../src/kernel/root-policy.ts";
 import { InputError } from "../../src/kernel/errors.ts";
 import { createWorkingCopy, refreshWorkingCopy, snapshotWorkingTree, stageInCopy, workingCopyDifferences } from "../../src/git/working-copy.ts";
 import { STATE_DIRECTORY_NAME } from "../../src/kernel/product-identity.ts";
-import { checkoutCommandRunner, commandFailureClass, commandsRun, gateLogDirectory, owedSetup, prepareCheckout, rerunChangedSetup, runCheckoutCommand, runCheckoutPhase, unconsumedCommands, type CheckoutCommandRunner, type CommandRetryPolicy } from "../../src/workflow/checkout-setup.ts";
+import { assertCheckoutSetupPrerequisite, checkoutCommandRunner, commandFailureClass, commandsRun, gateLogDirectory, owedSetup, prepareCheckout, rerunChangedSetup, runCheckoutCommand, runCheckoutPhase, unconsumedCommands, type CheckoutCommandRunner, type CommandRetryPolicy } from "../../src/workflow/checkout-setup.ts";
 import { convergenceReport, convergeUntilStable } from "../../src/workflow/checkout-setup.ts";
 import { ensureTestProcessSupervisor } from "../../guardian/build.ts";
 import { createRepositoryWorkingCopy, removeRepositoryLocalTemporaryDirectory, TEST_REPOSITORY_ROOT } from "../support/repository-local-temporary.ts";
@@ -156,6 +156,165 @@ function gateRoot(prefix: string): string {
 function supervisedRunner(retries: CommandRetryPolicy = { retries: 0, backoffMs: 0 }): CheckoutCommandRunner {
   return { supervisor: ensureTestProcessSupervisor(), killGraceMs: 1_000, outputCharacters: 4_096, retries };
 }
+
+test("checkout prerequisite: a missing external first executable is refused before a checkout exists; the unchecked runner fails after allocation", async () => {
+  const root = createTempDir("checkout-prerequisite-missing-");
+  const source = join(root, "source");
+  const target = join(root, "checkout");
+  const tools = join(root, "tools");
+  mkdirSync(source);
+  mkdirSync(tools);
+  const executable = "fixture-external-command";
+  const isolation = {
+    commands: { deps: { cwd: ".", argv: [executable], timeoutMs: 60_000 } },
+    phases: { setup: ["deps"], validate: [], regenerate: [], merge: [] },
+  };
+  assert.throws(() => assertCheckoutSetupPrerequisite(target, source, isolation, { PATH: tools }), (error: unknown) =>
+    error instanceof InputError && error.code === "checkout_setup_executable_unavailable" &&
+    error.safeDetails["command"] === "deps" && error.safeDetails["executable"] === executable &&
+    error.safeDetails["phase"] === "setup");
+  assert.equal(existsSync(target), false, "the preflight creates no checkout");
+
+  // The defect arm bypasses only admission: the same configured command is
+  // handed to the real runner after allocation, reproducing the late 127.
+  mkdirSync(target);
+  trackGateLogs(target);
+  const run = checkoutCommandRunner(target, supervisedRunner());
+  const savedPath = process.env["PATH"];
+  try {
+    process.env["PATH"] = tools;
+    const [late] = await runCheckoutPhase(isolation, "setup", run);
+    assert.equal(late!.status, "fail");
+    assert.equal(late!.evidence!.terminal!.exitCode, 127);
+    assert.deepEqual(late!.evidence!.argv, [executable]);
+    assert.equal(late!.evidence!.attempts, 1);
+  } finally {
+    if (savedPath === undefined) delete process.env["PATH"];
+    else process.env["PATH"] = savedPath;
+  }
+});
+
+test("checkout prerequisite: PATH precedence and an explicit absolute launcher retain their native execution", async () => {
+  const root = createTempDir("checkout-prerequisite-selection-");
+  const source = join(root, "source");
+  const target = join(root, "checkout");
+  const first = join(root, "first");
+  const second = join(root, "second");
+  for (const directory of [source, first, second]) mkdirSync(directory);
+  for (const [directory, value] of [[first, "first"], [second, "second"]]) {
+    writeFileSync(join(directory!, "fixture-tool"), `#!/bin/sh\nprintf '%s' '${value}' > selection\n`, { mode: 0o700 });
+  }
+  const path = `${first}:${second}`;
+  const isolation = {
+    commands: { select: { cwd: ".", argv: ["fixture-tool"], timeoutMs: 60_000 } },
+    phases: { setup: ["select"], validate: [], regenerate: [], merge: [] },
+  };
+  assert.equal(assertCheckoutSetupPrerequisite(target, source, isolation, { PATH: path }), "available");
+  // This raw absolute spelling becomes valid only once checkout exists.
+  const futureExecutable = `${target}/../second/fixture-tool`;
+  const futureAbsolute = { ...isolation, commands: { select: { ...isolation.commands.select, argv: [futureExecutable] } } };
+  assert.equal(assertCheckoutSetupPrerequisite(target, source, futureAbsolute, { PATH: first }), "deferred");
+  mkdirSync(target);
+  trackGateLogs(target);
+  const run = checkoutCommandRunner(target, supervisedRunner());
+  const savedPath = process.env["PATH"];
+  try {
+    process.env["PATH"] = path;
+    const [selected] = await runCheckoutPhase(isolation, "setup", run);
+    assert.equal(selected!.status, "pass");
+    assert.equal(readFileSync(join(target, "selection"), "utf8"), "first");
+    assert.deepEqual(selected!.evidence!.argv, ["fixture-tool"]);
+    const absolute = { ...isolation, commands: { select: { ...isolation.commands.select, argv: [join(second, "fixture-tool")] } } };
+    assert.equal(assertCheckoutSetupPrerequisite(target, source, absolute, { PATH: first }), "available");
+    const [explicit] = await runCheckoutPhase(absolute, "setup", run);
+    assert.equal(explicit!.status, "pass");
+    assert.equal(readFileSync(join(target, "selection"), "utf8"), "second");
+    const [prepared] = await runCheckoutPhase(futureAbsolute, "setup", run);
+    assert.equal(prepared!.status, "pass");
+    assert.deepEqual(prepared!.evidence!.argv, [futureExecutable]);
+    assert.equal(readFileSync(join(target, "selection"), "utf8"), "second");
+
+    // Native path traversal resolves the link before '..'. Lexically
+    // joining the PATH entry would instead search root/lexical/tools.
+    const lexical = join(root, "lexical");
+    const physical = join(root, "physical");
+    mkdirSync(lexical);
+    mkdirSync(join(physical, "sub"), { recursive: true });
+    mkdirSync(join(physical, "tools"));
+    symlinkSync(join(physical, "sub"), join(lexical, "link"));
+    writeFileSync(join(physical, "tools", "fixture-tool"), "#!/bin/sh\nprintf linked > selection\n", { mode: 0o700 });
+    const nativePath = `${lexical}/link/../tools`;
+    assert.equal(assertCheckoutSetupPrerequisite(target, source, isolation, { PATH: nativePath }), "deferred");
+    process.env["PATH"] = nativePath;
+    const [linked] = await runCheckoutPhase(isolation, "setup", run);
+    assert.equal(linked!.status, "pass");
+    assert.equal(readFileSync(join(target, "selection"), "utf8"), "linked");
+  } finally {
+    if (savedPath === undefined) delete process.env["PATH"];
+    else process.env["PATH"] = savedPath;
+  }
+});
+
+test("checkout prerequisite: setup-produced executables and paths whose future meaning is unknown stay with the runner", async () => {
+  const root = createTempDir("checkout-prerequisite-produced-");
+  const source = join(root, "source");
+  const target = join(root, "checkout");
+  mkdirSync(source);
+  const isolation = {
+    commands: {
+      produce: { cwd: ".", argv: [process.execPath, "-e", "require('node:fs').writeFileSync('generated-tool', '#!/bin/sh\\nprintf produced > result\\n', {mode:0o700})"], timeoutMs: 60_000 },
+      consume: { cwd: ".", argv: ["./generated-tool"], timeoutMs: 60_000 },
+    },
+    phases: { setup: ["produce", "consume"], validate: [], regenerate: [], merge: [] },
+  };
+  assert.equal(assertCheckoutSetupPrerequisite(target, source, isolation, {}), "available");
+  assert.equal(existsSync(target), false);
+  mkdirSync(target);
+  trackGateLogs(target);
+  const steps = await runCheckoutPhase(isolation, "setup", checkoutCommandRunner(target, supervisedRunner()));
+  assert.deepEqual(steps.map(({ status }) => status), ["pass", "pass"]);
+  assert.equal(readFileSync(join(target, "result"), "utf8"), "produced");
+
+  // The typed sequencer also supports a producer named by `requires`.
+  // Check its actual first executable, rather than the consuming command.
+  const tools = join(root, "produced-tools");
+  mkdirSync(tools);
+  const producedTool = join(tools, "fixture-produced-tool");
+  const requiring = {
+    commands: {
+      produce: { cwd: ".", argv: [process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(producedTool)}, '#!/bin/sh\\nprintf required > result\\n', {mode:0o700})`], timeoutMs: 60_000 },
+      consume: { cwd: ".", argv: ["fixture-produced-tool"], timeoutMs: 60_000, requires: ["produce"] },
+    },
+    phases: { setup: ["consume"], validate: [], regenerate: [], merge: [] },
+  };
+  assert.equal(assertCheckoutSetupPrerequisite(target, source, requiring, { PATH: tools }), "available");
+  const run = checkoutCommandRunner(target, supervisedRunner());
+  const savedPath = process.env["PATH"];
+  try {
+    process.env["PATH"] = tools;
+    const produced = await runCheckoutPhase(requiring, "setup", run);
+    assert.deepEqual(produced.map(({ step, status }) => [step, status]), [["produce", "pass"], ["consume", "pass"]]);
+    assert.equal(readFileSync(join(target, "result"), "utf8"), "required");
+  } finally {
+    if (savedPath === undefined) delete process.env["PATH"];
+    else process.env["PATH"] = savedPath;
+  }
+
+  const unknown = { ...isolation, phases: { ...isolation.phases, setup: ["consume"] } };
+  assert.equal(assertCheckoutSetupPrerequisite(target, source, unknown, {}), "deferred");
+  const bare = { ...unknown, commands: { ...unknown.commands, consume: { ...unknown.commands.consume, argv: ["future-tool"] } } };
+  for (const environment of [{}, { PATH: "" }, { PATH: "relative-tools" }]) {
+    assert.equal(assertCheckoutSetupPrerequisite(target, source, bare, environment), "deferred");
+  }
+  const future = join(root, "future-checkout");
+  const linkedTools = join(root, "linked-tools");
+  symlinkSync(future, linkedTools);
+  assert.equal(assertCheckoutSetupPrerequisite(future, source, bare, { PATH: linkedTools }), "deferred", "a dangling tool-directory link may be populated by checkout preparation");
+  assert.equal(assertCheckoutSetupPrerequisite(target, source, bare, { PATH: target }), "deferred");
+  assert.throws(() => assertCheckoutSetupPrerequisite(target, source, {
+    ...bare, commands: { ...bare.commands, consume: { ...bare.commands.consume, argv: [root] } },
+  }, {}), (error: unknown) => error instanceof InputError && error.code === "checkout_setup_executable_unavailable", "a searchable directory is not a regular executable file");
+});
 
 test("checkout setup: links, the config mode, then the declared commands in order; after the first failure the rest are skipped", async () => {
   const source = plantDirtySource();

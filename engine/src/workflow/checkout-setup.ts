@@ -40,9 +40,9 @@
  * mount (`safe_path_root_ancestor_mountpoint`), and a tmpfs loses it.
  */
 
-import { appendFileSync, closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readlinkSync, realpathSync, statSync, symlinkSync } from "node:fs";
+import { accessSync, appendFileSync, closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readlinkSync, realpathSync, statSync, symlinkSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 import { generateId, sha256 } from "../kernel/integrity.ts";
@@ -198,6 +198,76 @@ export function checkoutCommandEnvironment(environment: NodeJS.ProcessEnv, invoc
     ...Object.fromEntries(forwarded),
     ...(invocationId === undefined ? {} : { [QUALIFICATION_INVOCATION_ENV]: invocationId }),
   });
+}
+
+/** The physical location a path would name, without creating its missing suffix. */
+function prospectivePhysicalPath(path: string): string {
+  const ancestor = nearestExisting(path);
+  return resolve(realpathSync(ancestor), relative(ancestor, path));
+}
+
+/** An availability observation, not an executable selection or a promise that exec will succeed. */
+function externalExecutableAvailable(path: string, unpreparedRoots: readonly string[]): boolean | undefined {
+  try {
+    const physical = prospectivePhysicalPath(path);
+    if (unpreparedRoots.some((root) => physical === root || physical.startsWith(root + sep))) return undefined;
+    const entry = statSync(path, { throwIfNoEntry: false });
+    if (entry === undefined || !entry.isFile()) return false;
+    accessSync(path, fsConstants.X_OK);
+    return true;
+  } catch {
+    // A dangling link, unreadable path or permission-model difference is not
+    // proof of absence. The normal runner retains the actual launch result.
+    return undefined;
+  }
+}
+
+/**
+ * Refuse a provably unavailable EXTERNAL executable before allocating a
+ * checkout. Only the first executable in setup's declared sequence is
+ * checked: later commands may be produced by setup. Source/checkout paths,
+ * unknown PATH defaults and ambiguous search entries are deferred to the
+ * unchanged native launcher.
+ * The projected environment is the runner's own; no argv or PATH is changed.
+ */
+export function assertCheckoutSetupPrerequisite(
+  checkoutRoot: string,
+  sourceRoot: string,
+  isolation: IsolationPhases,
+  environment: NodeJS.ProcessEnv = process.env,
+): "available" | "deferred" | "empty" {
+  const name = commandsRun(isolation.commands, isolation.phases.setup)[0];
+  if (name === undefined) return "empty";
+  const executable = declaredCommand(isolation, name).argv[0]!;
+  // Traversal through a not-yet-created checkout can become valid after
+  // allocation even when the normalized destination is external.
+  if (executable.split(sep).includes("..")) return "deferred";
+  let roots: readonly string[];
+  try {
+    roots = [checkoutRoot, sourceRoot].map(prospectivePhysicalPath);
+  } catch {
+    return "deferred";
+  }
+  let candidates: readonly string[];
+  if (isAbsolute(executable)) candidates = [executable];
+  else {
+    const path = checkoutCommandEnvironment(environment)["PATH"];
+    if (executable.includes(sep) || path === undefined) return "deferred";
+    const directories = path.split(delimiter);
+    // Their meaning depends on a checkout that does not exist yet. Do not
+    // invent execvp's platform default, or resolve these in the caller's cwd.
+    // '..' after a symlink follows native traversal semantics; join() would
+    // normalize it before the OS sees it, potentially searching elsewhere.
+    if (directories.some((directory) => !isAbsolute(directory) || directory.split(sep).includes(".."))) return "deferred";
+    candidates = directories.map((directory) => join(directory, executable));
+  }
+  for (const candidate of candidates) {
+    const available = externalExecutableAvailable(candidate, roots);
+    if (available === undefined) return "deferred";
+    if (available) return "available";
+  }
+  throw new InputError(`setup command ${name} cannot find external executable ${executable}; make it available in the command environment before creating a checkout`,
+    "checkout_setup_executable_unavailable", { command: name, executable, phase: "setup" });
 }
 
 /**
