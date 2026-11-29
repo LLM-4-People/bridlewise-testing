@@ -48,6 +48,7 @@ import { defineBreakerBlocks } from "../blocks/breaker.ts";
 import { defineSpectrumBlocks } from "../blocks/spectrum.ts";
 import { defineArmBlocks } from "../blocks/arm.ts";
 import { defineCustodyBlocks } from "../blocks/custody.ts";
+import { defineChatsBlocks } from "../blocks/chats.ts";
 import { defineEditorBlocks } from "../blocks/editor.ts";
 import { defineAnatomyBlocks } from "../blocks/anatomy.ts";
 // CLIENT TELEMETRY — the browser's back-channel into the ledger (the one
@@ -204,6 +205,7 @@ export function registerAllRoutes(router: Router, db: AsyncDbClient): void {
   // join, the keep/undo verbs (real commit / real restore, recorded), and
   // the saved-work history join.
   defineCustodyBlocks(db);
+  defineChatsBlocks(db);
   // The edit tool's read/action surface (preview, history, rollback) — the
   // model-facing tool stays a tool; these are the block-shaped reads around it.
   defineEditorBlocks(db);

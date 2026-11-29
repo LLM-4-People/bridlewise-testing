@@ -21,10 +21,16 @@ import { createTempDir } from "../helpers/temp-dir.ts";
 import { preBindingCrypto } from "../helpers/data-loss-helpers.ts";
 import { DbClient } from "../../server/db/client.ts";
 import { createDbCrypto, ENCRYPTED_COLUMNS, fieldBinding, UNBOUND, type EncryptedColumn, type EncryptedTable } from "../../server/db/db-crypto.ts";
-import { runMigrations, v20Binding } from "../../server/db/migrations.ts";
-import { BOUND_FIELDS_SCHEMA_VERSION } from "../../server/db/schema.ts";
+import { readSchemaVersion, runMigrations, v20Binding } from "../../server/db/migrations.ts";
+import { BOUND_FIELDS_SCHEMA_VERSION, SCHEMA_VERSION_LATEST } from "../../server/db/schema.ts";
 
 const OWNER = "v20-owner";
+
+function markBindingMigrationPending(raw: DatabaseSync): void {
+  // The highest recorded version determines which migrations run on reopen.
+  raw.prepare("DELETE FROM schema_version WHERE version >= ?").run(BOUND_FIELDS_SCHEMA_VERSION);
+  expect(readSchemaVersion(raw)).toBe(BOUND_FIELDS_SCHEMA_VERSION - 1);
+}
 
 describe("migration 20's frozen binding", () => {
   test("the golden bytes are pinned and equal the live binding for every live encrypted column", () => {
@@ -90,11 +96,11 @@ describe("migration 20 is idempotent and refuses to re-bind", () => {
     const { path, messageId } = upgradedDatabase("v20-idempotent-");
     const before = (new DatabaseSync(path, { readOnly: true })).prepare("SELECT content FROM messages WHERE id = ?").get(messageId) as { content: string };
     const raw = new DatabaseSync(path);
-    raw.prepare("DELETE FROM schema_version WHERE version = ?").run(BOUND_FIELDS_SCHEMA_VERSION);
+    markBindingMigrationPending(raw);
     raw.close();
     const db = new DbClient({ path });
     try {
-      expect(db.schemaVersion).toBe(BOUND_FIELDS_SCHEMA_VERSION);
+      expect(db.schemaVersion).toBe(SCHEMA_VERSION_LATEST);
       expect(db.getMessage(messageId, OWNER)!.content).toBe("mine");
     } finally { db.close(); }
     const after = (new DatabaseSync(path, { readOnly: true })).prepare("SELECT content FROM messages WHERE id = ?").get(messageId) as { content: string };
@@ -111,7 +117,7 @@ describe("migration 20 is idempotent and refuses to re-bind", () => {
     const alicesOld = (new DatabaseSync(copy, { readOnly: true })).prepare("SELECT content FROM messages WHERE id = ?").get(messageId) as { content: string };
     const raw = new DatabaseSync(path);
     raw.prepare("UPDATE messages SET content = ? WHERE id = ?").run(alicesOld.content, bobMessage.id);
-    raw.prepare("DELETE FROM schema_version WHERE version = ?").run(BOUND_FIELDS_SCHEMA_VERSION);
+    markBindingMigrationPending(raw);
     raw.close();
     expect(() => new DbClient({ path })).toThrow(expect.objectContaining({ code: "db_migration_rebinding_refused" }));
     const unchanged = new DatabaseSync(path, { readOnly: true });
@@ -158,7 +164,7 @@ describe("the per-row proof lives outside the database (secd-security SECD-C1)",
       raw.exec(`UPDATE ${table} SET ${columns.map((column) => `${column} = 'x'`).join(", ")}`);
     }
     raw.prepare("UPDATE messages SET content = ? WHERE id = ?").run(alicesOld, bobMessage);
-    raw.prepare("DELETE FROM schema_version WHERE version = ?").run(BOUND_FIELDS_SCHEMA_VERSION);
+    markBindingMigrationPending(raw);
     raw.close();
     expect(() => new DbClient({ path })).toThrow(expect.objectContaining({ code: "db_migration_rebinding_refused" }));
     const unchanged = new DatabaseSync(path, { readOnly: true });
@@ -174,7 +180,7 @@ describe("the per-row proof lives outside the database (secd-security SECD-C1)",
     raw.exec("UPDATE projects SET user_id = 'zz-' || user_id");
     raw.exec("UPDATE users SET id = 'zz-' || id");
     raw.prepare("UPDATE messages SET content = ? WHERE id = ?").run(alicesOld, bobMessage);
-    raw.prepare("DELETE FROM schema_version WHERE version = ?").run(BOUND_FIELDS_SCHEMA_VERSION);
+    markBindingMigrationPending(raw);
     raw.close();
     expect(() => new DbClient({ path })).toThrow(expect.objectContaining({ code: "db_migration_rebinding_refused" }));
   });
