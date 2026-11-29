@@ -88,6 +88,12 @@ export function installIssues(fake: FakeGithub, repository: string, options: Fak
   const PERSON = "a-person";
   const author = (request: FakeRequest): string => fake.principalOf(request) ?? "unknown";
 
+  /** GitHub resolves names without case and creates an unknown label on assignment. */
+  function assignedLabels(names: readonly string[]): { name: string }[] {
+    for (const name of names) if (!labels.has(name.toLowerCase())) labels.set(name.toLowerCase(), { name, color: "ededed", description: null });
+    return [...new Set(names.map((name) => name.toLowerCase()))].map((name) => ({ name: labels.get(name)!.name }));
+  }
+
   function create(input: Readonly<{ title: string; body: string | null; login: string }>): FakeIssue {
     const issue: FakeIssue = {
       id: nextId++, node_id: `I_${String(nextId)}`, number: nextNumber++, title: input.title, body: input.body,
@@ -107,8 +113,7 @@ export function installIssues(fake: FakeGithub, repository: string, options: Fak
     if ("body" in body) issue.body = body.body === null ? null : String(body.body);
     if ("labels" in body) {
       const names = body.labels as string[];
-      for (const name of names) if (!labels.has(name.toLowerCase())) labels.set(name.toLowerCase(), { name, color: "ededed", description: null });
-      issue.labels = names.map((name) => ({ name: labels.get(name.toLowerCase())!.name }));
+      if (!dropped("issue.labels")) issue.labels = assignedLabels(names);
     }
     if ("milestone" in body) {
       if (body.milestone !== null && !milestones.has(Number(body.milestone))) return json(422, { message: "Validation Failed", errors: [{ resource: "Issue", field: "milestone", code: "invalid" }] });
@@ -156,6 +161,24 @@ export function installIssues(fake: FakeGithub, repository: string, options: Fak
     const issue = issues.get(Number(match[1]));
     if (issue === undefined) return json(404, { message: "Not Found" });
     return apply(issue, request.body as Record<string, unknown>) ?? json(200, restIssue(issue));
+  });
+  fake.route("GET", escaped("/issues/(\\d+)/labels"), (request, match) => {
+    const issue = issues.get(Number(match[1]));
+    return issue === undefined ? json(404, { message: "Not Found" }) : page(request, issue.labels);
+  });
+  fake.route("POST", escaped("/issues/(\\d+)/labels"), (request, match) => {
+    const issue = issues.get(Number(match[1]));
+    if (issue === undefined) return json(404, { message: "Not Found" });
+    const body = request.body as { labels: string[] };
+    if (!dropped("issue.labels")) issue.labels = assignedLabels([...issue.labels.map((label) => label.name), ...body.labels]);
+    return json(200, issue.labels);
+  });
+  fake.route("DELETE", escaped("/issues/(\\d+)/labels/([^/]+)"), (_request, match) => {
+    const issue = issues.get(Number(match[1]));
+    const name = decodeURIComponent(match[2]!).toLowerCase();
+    if (issue === undefined || !issue.labels.some((label) => label.name.toLowerCase() === name)) return json(404, { message: "Not Found" });
+    if (!dropped("issue.labels")) issue.labels = issue.labels.filter((label) => label.name.toLowerCase() !== name);
+    return json(200, issue.labels);
   });
   fake.route("POST", escaped("/issues/(\\d+)/comments"), (request, match) => {
     const issue = issues.get(Number(match[1]));

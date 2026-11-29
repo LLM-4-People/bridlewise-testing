@@ -21,7 +21,7 @@ A write, a read of the harness or of `/proc`, or a connect is refused by the ker
 What is projected today (no label: every label, the lanes' included, is declared once in `docs/community/labels.json` and applied by `harness forge apply`; an issue carries its lane's label only once it exists, `projection_label_missing` otherwise, never created on the way):
 - one milestone per Milestone item: `<id> · <title>`, with its computed state and the reason in the description, closed once shipped;
 - one issue per tracker item, Milestones included. A record that names its face (`gh: issue-<n>`, the IssueOps record writer's) ADOPTS that issue instead of opening one: it is trusted because the record at S says so, the reporter's text is kept exactly above the projector's region (found structurally, never by parsing the reporter's text; an edit of that text since adoption holds the region and is reported, never written over), and it closes with the record; a number that names no issue, a pull request, an issue two records name, or an item that also has the projector's own issue is refused typed (`projection_store_adopt_*`), and a record naming a discussion is refused at S (`projection_adopt_unsupported`). Each issue carries:
-  - title, type and lane label;
+  - an explicit record title (or the id for an issue it creates), type and tracker lane label. An adopted issue without an explicit record title keeps its reporter's title, including later retitles;
   - its milestone;
   - its sub-issue parent: the item's parent, else its Milestone's issue, so the hierarchy reads milestone → workstream → task;
   - `blocked_by` links;
@@ -29,6 +29,8 @@ What is projected today (no label: every label, the lanes' included, is declared
   - a generated block. The marker carrying the item's id and digest comes first, every relative link becomes a permalink at S, and a footer gives the computed roadmap state with its evidence.
 
 - MAIN-RED (not live yet: nothing appends main's runs to the ledger, and the GitHub store has not run against GitHub, #164): one issue per workflow judged on `main` in the ledger, keyed `MAIN-RED/<workflow>` and of type Bug. Its workflow's run is the one at the newest commit on main by ancestry, never the last appended. It is open and pinned while that run failed; its body names every failing test and the open records that own it, or UNOWNED, each through the markup owner's GitHub escape (no code span to break out of, no Markdown or HTML, no `@mention`), and stays under GitHub's 65,536-character body limit with a stable count of the tests it does not show. It closes as completed and unpins once main is green again. The failure-issue workflow stays until MAIN-RED is live.
+
+Only the lane assignments derived from `TRACKER_LANES` belong to the projector. Other labels, including writer lanes such as `lane:gh-1`, remain GitHub-owned. The store reads only its tracker lane labels and changes them through named removals and additive assignments; it never replaces an existing issue's complete label array, so independent label additions and removals during apply survive.
 
 Every other field of a GitHub object is GitHub-owned and never written.
 

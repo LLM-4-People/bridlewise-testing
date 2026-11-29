@@ -33,7 +33,7 @@ import { githubClient } from "../../src/workflow/forge/github.ts";
 import { applyProjection, projectionFailure, type ProjectionReceipt } from "../../src/workflow/forge/projector/apply.ts";
 import { configuredConfinement, type ProjectorConfinement } from "../../src/workflow/forge/projector/confined.ts";
 import { githubProjectionStore } from "../../src/workflow/forge/projector/github-store.ts";
-import { PROJECTION_CLASSES, PROJECTION_INPUT_SCHEMA, type Projection, type ProjectionInput } from "../../src/workflow/forge/projector/model.ts";
+import { PROJECTION_CLASSES, PROJECTION_INPUT_SCHEMA, type Json, type Projection, type ProjectionInput } from "../../src/workflow/forge/projector/model.ts";
 import { computeProjection } from "../../src/workflow/forge/projector/projection.ts";
 import { emptyKeepOutFacts } from "../support/keep-out-facts.ts";
 import { fakeGithub } from "./fake-github.ts";
@@ -227,6 +227,91 @@ test("a record's gh names its face: the person's issue is adopted, its text kept
   assert.equal(closed.verified, true, JSON.stringify(closed.refusals));
   assert.deepEqual([reported.state, reported.state_reason], ["closed", "completed"]);
   assert.ok(reported.body!.startsWith("Steps:\n1. Save.\n2. It breaks.\n\n<!-- bridlewise:item=ISSUE-7 "), "a rewrite keeps the reporter's text once");
+});
+
+test("an adopted face without a record title keeps the reporter's exact title, including later retitles; managed faces retain their default and explicit titles remain authoritative", async () => {
+  const { issues, store } = github();
+  const title = "Flake: the reporter's original title";
+  const body = "The original report.\n\nSteps: save, then inspect.";
+  const reported = issues.open({ title, body });
+  const record = item("ISSUE-746", { title: null, gh: `issue-${String(reported.number)}`, state: "closed", resolution: "completed" });
+  const desired = project([record]);
+  assert.equal(Object.hasOwn(desired.objects.find((object) => object.key === record.id)!.fields, "title"), false);
+  const first = await run(desired, store);
+  assert.equal(first.verified, true, JSON.stringify(first.refusals));
+  assert.deepEqual([reported.title, reported.state, reported.state_reason], [title, "closed", "completed"]);
+  assert.ok(reported.body!.startsWith(`${body}\n\n<!-- bridlewise:item=ISSUE-746 `));
+  reported.title = "A reporter's later retitle: still their field";
+  const second = await run(desired, store, first);
+  assert.deepEqual([second.writes, second.foreignEdits, second.verified], [[], [], true]);
+  assert.equal(reported.title, "A reporter's later retitle: still their field");
+  const explicit = await run(project([{ ...record, title: "The record now owns this title" }]), store, second);
+  assert.equal(explicit.verified, true, JSON.stringify(explicit.refusals));
+  assert.equal(reported.title, "The record now owns this title");
+  const managed = github();
+  const created = await run(project([item("UNTITLED", { title: null })]), managed.store);
+  assert.equal(created.verified, true, JSON.stringify(created.refusals));
+  assert.equal(managed.issue("UNTITLED").title, "UNTITLED");
+});
+
+test("tracker label reconciliation preserves independent assignments and concurrent additions/removals in every foreign-edit mode", async () => {
+  for (const mode of ["approval", "auto", "manual"] as const) {
+    let duringAdd = () => {};
+    const { fake, issues, store } = github({}, 10, (server) => server.route("POST", /^\/repos\/owner\/repo\/issues\/\d+\/labels$/u, () => { duringAdd(); return undefined; }));
+    for (const name of ["ci-failure", "help wanted", "lane:gh-1", "lane:roadmap"]) issues.labels.set(name, { name, color: "ffffff", description: "An existing assignment" });
+    const reported = issues.open({ title: "Their title", body: "Their report" });
+    reported.labels = [{ name: "lane:floor" }, { name: "ci-failure" }, { name: "lane:gh-1" }];
+    const record = item("ISSUE-7", { title: null, gh: `issue-${String(reported.number)}` });
+    const first = await run(project([record]), store, null, mode);
+    assert.equal(first.verified, true, JSON.stringify(first.refusals));
+    let edits = 0;
+    duringAdd = () => {
+      edits += 1;
+      reported.labels = reported.labels.filter((label) => label.name !== "ci-failure");
+      reported.labels.push({ name: "help wanted" });
+    };
+    const changed = project([{ ...record, lane: "roadmap" }]);
+    const second = await run(changed, store, first, mode);
+    assert.equal(second.verified, true, JSON.stringify({ refusals: second.refusals, unverified: second.unverified }));
+    assert.equal(edits, 1);
+    assert.deepEqual(reported.labels.map((label) => label.name).sort(), ["help wanted", "lane:gh-1", "lane:roadmap"]);
+    assert.deepEqual(second.foreignEdits, [], "independent labels are no projected field, in any mode");
+    assert.equal(fake.requests.some((request) => request.method === "PATCH" && request.body !== null && typeof request.body === "object" && Object.hasOwn(request.body, "labels")), false, "no update can replace the issue's complete label array");
+    duringAdd = () => { throw new Error("an unchanged projection must make no label write"); };
+    const third = await run(changed, store, second, mode);
+    assert.deepEqual([third.writes, third.verified], [[], true]);
+    // No tracker lane is desired for a Milestone issue; independent assignments still survive.
+    await store.write({ phase: "create", kind: "update", class: "issue", key: record.id, fields: { labels: [] } });
+    assert.deepEqual(reported.labels.map((label) => label.name).sort(), ["help wanted", "lane:gh-1"]);
+  }
+});
+
+test("invalid or non-owned label requests refuse before any mutation, and a partial lane change remains unverified and resumes", async () => {
+  let denyAdd = false;
+  const { fake, issues, store } = github({}, 10, (server) => server.route("POST", /^\/repos\/owner\/repo\/issues\/\d+\/labels$/u, () => denyAdd ? { status: 403, body: { message: "Resource not accessible by integration" } } : undefined));
+  issues.labels.set("lane:roadmap", { name: "Lane:Roadmap", color: "ffffff", description: "Existing spelling" });
+  issues.labels.set("ci-failure", { name: "ci-failure", color: "ffffff", description: "An independent assignment" });
+  const reported = issues.open({ title: "Their title", body: "Their report" });
+  reported.labels = [{ name: "lane:floor" }, { name: "ci-failure" }];
+  const record = item("ISSUE-7", { title: null, gh: `issue-${String(reported.number)}` });
+  const first = await run(project([record]), store);
+  assert.equal(first.verified, true, JSON.stringify(first.refusals));
+  const sent = fake.requests.length;
+  const invalid: readonly Json[] = [null, "lane:floor", [1], ["help wanted"], ["lane:floor", "help wanted"]];
+  for (const labels of invalid) await assert.rejects(store.write({ phase: "create", kind: "update", class: "issue", key: record.id, fields: { title: "Must never be written", labels } }), (error: HarnessError) => error.code === "projection_label_invalid" || error.code === "projection_label_unowned");
+  assert.equal(fake.requests.length, sent, "every invalid request was rejected before any API effect");
+  assert.equal(reported.title, "Their title");
+  denyAdd = true;
+  const changed = project([{ ...record, lane: "roadmap" }]);
+  const refused = await run(changed, store, first);
+  assert.equal(refused.verified, false);
+  assert.equal(refused.refusals.length, 1);
+  assert.ok(refused.pending.includes(`issue/${record.id}`));
+  assert.deepEqual(reported.labels.map((label) => label.name), ["ci-failure"], "only the obsolete owned lane was removed before the refusal");
+  denyAdd = false;
+  const resumed = await run(changed, store, refused);
+  assert.equal(resumed.verified, true, JSON.stringify(resumed.refusals));
+  assert.deepEqual(reported.labels.map((label) => label.name), ["ci-failure", "Lane:Roadmap"]);
 });
 
 test("the reporter's text is never parsed for markers: a planted marker of another key, of the same key, or a fake end marker leaves it intact, the region is appended, and a second run writes nothing", async () => {
