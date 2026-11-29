@@ -5,7 +5,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { readSourceView } from "../../scripts/verification/source-view.ts";
 
 import { HarnessError, InputError } from "../../src/kernel/errors.ts";
 import { extractSymbols } from "../../src/intelligence/symbol-extractor.ts";
@@ -86,9 +87,10 @@ test("generateRepositoryMap does not skip unready tree-sitter files", () => {
 });
 
 test("farm-child registers IPC before extract init (no top-level await)", () => {
-  const src = readFileSync(new URL("../../src/intelligence/farm-child.ts", import.meta.url), "utf8");
-  const listener = src.indexOf('process.on("message"');
-  const initAwait = src.indexOf("await initTreeSitterForExtract");
+  const view = readSourceView(fileURLToPath(new URL("../../src/intelligence/farm-child.ts", import.meta.url)));
+  const code = view.codeWithStrings();
+  const listener = code.indexOf('process.on("message"');
+  const initAwait = code.indexOf("await initTreeSitterForExtract");
   assert.ok(listener >= 0, "farm-child must listen for IPC");
   assert.ok(initAwait > listener, "init must run on the init message, not at import");
 });
