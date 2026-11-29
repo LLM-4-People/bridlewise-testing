@@ -34,6 +34,7 @@ import { dirname, join } from "node:path";
 
 import { atomicWriteFile } from "../../filesystem/atomic-write.ts";
 import { HarnessError, InputError } from "../../kernel/errors.ts";
+import { TEMPLATED_FILES } from "../../kernel/generated-community-paths.ts";
 import { emitYaml, type YamlValue } from "../../text/yaml-emit.ts";
 import { commandRegistryViolations, commandTable } from "./commands.ts";
 import { readLabels } from "./labels.ts";
@@ -61,15 +62,7 @@ const ISSUE_FORMS_DIRECTORY = ".github/ISSUE_TEMPLATE";
 const DISCUSSION_FORMS_DIRECTORY = ".github/DISCUSSION_TEMPLATE";
 const TEMPLATE_SUFFIX = ".tmpl";
 
-/** The Markdown files rendered from a template of the same name, repository-relative. */
-export const TEMPLATED_FILES = Object.freeze([
-  "CONTRIBUTING.md",
-  "CODE_OF_CONDUCT.md",
-  "SECURITY.md",
-  "SUPPORT.md",
-  "GOVERNANCE.md",
-  ".github/PULL_REQUEST_TEMPLATE.md",
-] as const);
+export { TEMPLATED_FILES };
 
 /**
  * Every repository path the community-files arm reads or writes: its sources

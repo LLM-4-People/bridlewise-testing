@@ -25,3 +25,23 @@ The shared classifier filters registered blocks by their owning path before
 blanking their bodies. The regression iterates real registry entries, keeps
 own-block regeneration eligible, and requires foreign example edits to remain
 authored. Its dynamic non-vacuity guard requires a real cross-owner comparison.
+
+## Whole-template outputs
+
+A generated exemption also has to cover the whole population its generator
+owns. Community sync writes each declared Markdown template output in full,
+including `CONTRIBUTING.md`; omitting that population from the generated-output
+and wholly-generated sets made a normal workspace draft refuse regeneration
+as an edit outside its source lease.
+
+Both sets consume the exact existing `TEMPLATED_FILES` population through the
+neutral path authority in `kernel/generated-community-paths.ts`; the community
+generator imports and re-exports that same frozen tuple. A direct registry
+import from the generator crossed the domain-to-infrastructure boundary and
+was refused by the architecture guard. Moving the shared data to its lower
+owner preserves both the generator's API and the dependency direction.
+
+The regression proves the generator and classifier share one population,
+classifies the real outputs' edits, additions and removals as generation-only,
+and keeps the authoritative templates and foreign generated-marker examples
+authored source.

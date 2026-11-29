@@ -13,6 +13,7 @@ import { DECISION_INDEX, EVIDENCE_IGNORE_BLOCK, GENERATED_BLOCKS, PIN_AUTHORITY_
 import { computeGuardianBuildStamp } from "../filesystem/self-protection/guardian-build-stamp.ts";
 import { ARCHITECTURE_EXTERNAL_COMMANDS } from "../kernel/architecture-external-commands.ts";
 import { ARCHITECTURE_MODULES_PATH } from "./architecture-module-entries.ts";
+import { TEMPLATED_FILES } from "../kernel/generated-community-paths.ts";
 import { bytePinSha256Ranges } from "./byte-pin-objects.ts";
 
 /**
@@ -456,6 +457,7 @@ export function wholesaleGeneratedPaths(): ReadonlySet<string> {
     GENERATED_SPEC_SCHEMA_ARTIFACT,
     GENERATED_ARTIFACT_MANIFEST,
     ...SHIPPED_HOOK_PATHS,
+    ...TEMPLATED_FILES,
   ]);
 }
 
@@ -509,6 +511,8 @@ export function generatedOutputPaths(): ReadonlySet<string> {
     // The shipped hooks a regenerate pass writes whole from their owners
     // (`SHIPPED_HOOK_FILES.generator`).
     ...SHIPPED_HOOK_PATHS,
+    // The community Markdown files rendered whole from their templates.
+    ...TEMPLATED_FILES,
     // The source-authority pins a regenerate pass re-derives
     // (`scripts/pin-authority-regeneration.ts`) and the projection beside one.
     ...Object.values(PIN_AUTHORITY_PATHS).map((path) => `engine/${path}`),
