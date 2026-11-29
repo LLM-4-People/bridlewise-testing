@@ -10,13 +10,14 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { commitTreeReader, gitOutput, nativeObjectRepository, rawDiffEntries, treeDiff, workingTreeReader, writeBlob, writeTree, type GitRepository } from "../../src/git/tree-reader.ts";
+import { directoryGitEnvironment } from "../../src/git/repository-ownership.ts";
 import { configuredGitRepository } from "../../src/git/worktree-port.ts";
 import { createTempDir } from "../support/temp-dir.ts";
 import { testGitIdentityEnvironment } from "../support/test-git-identity.ts";
 
 function repository(objectView: "configured" | "ordinary" = "configured"): Readonly<{ root: string; repo: GitRepository; git: (...args: string[]) => string }> {
   const root = createTempDir("tree-reader-");
-  const git = (...args: string[]): string => execFileSync("git", args, { cwd: root, encoding: "utf8", env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", ...testGitIdentityEnvironment() } }).trim();
+  const git = (...args: string[]): string => execFileSync("git", args, { cwd: root, encoding: "utf8", env: { ...directoryGitEnvironment(), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", ...testGitIdentityEnvironment() } }).trim();
   git("init", "-q", "-b", "main");
   writeFileSync(join(root, ".gitignore"), "ignored.txt\n");
   writeFileSync(join(root, "text.ts"), "export const é = 'ünïcode';\n");
@@ -44,6 +45,43 @@ test("a commit reader lists every file with git's mode and object id, and reads 
   assert.equal(reader.text("text.ts"), "export const é = 'ünïcode';\n", "multi-byte text after a binary blob in the same batch");
   assert.equal(reader.text("link.ts"), "text.ts", "a symlink's bytes are its target");
   assert.equal(reader.text("absent.ts"), null);
+});
+
+test("a commit reader preserves raw bytes in its batch cache and callers cannot mutate another read", () => {
+  const { root, repo, git } = repository();
+  const binary = readFileSync(join(root, "binary.bin"));
+  git("update-index", "--add", "--cacheinfo", `160000,${git("rev-parse", "HEAD")},nested`);
+  git("commit", "-q", "-m", "gitlink");
+  const reader = commitTreeReader(repo, "HEAD");
+  reader.prefetch(reader.paths());
+  assert.deepEqual(reader.bytes("binary.bin"), binary, "NUL and invalid UTF-8 remain exact bytes");
+  const held = reader.bytes("binary.bin")!;
+  held.fill(0);
+  assert.deepEqual(reader.bytes("binary.bin"), binary, "the returned buffer does not expose the cache");
+  assert.equal(reader.text("binary.bin"), binary.toString("utf8"), "the text view derives from the same original bytes");
+  assert.deepEqual(reader.bytes("link.ts"), Buffer.from("text.ts"));
+  assert.equal(reader.bytes("nested"), null, "a gitlink has no blob bytes in this repository");
+  assert.equal(reader.bytes("absent"), null);
+});
+
+test("a commit reader refuses a batch with a foreign object, truncated blob, wrong delimiter or trailing bytes", () => {
+  const { root, repo, git } = repository();
+  const oid = git("rev-parse", "HEAD:binary.bin");
+  const bytes = readFileSync(join(root, "binary.bin"));
+  const correct = Buffer.concat([Buffer.from(`${oid} blob ${String(bytes.length)}\n`), bytes, Buffer.from("\n")]);
+  const malformed = [
+    Buffer.concat([Buffer.from(`${"0".repeat(oid.length)} blob ${String(bytes.length)}\n`), bytes, Buffer.from("\n")]),
+    correct.subarray(0, correct.length - 2),
+    Buffer.concat([correct.subarray(0, correct.length - 1), Buffer.from("x")]),
+    Buffer.concat([correct, Buffer.from("unexpected\n")]),
+  ];
+  const fake = join(createTempDir("tree-reader-malformed-batch-"), "git");
+  for (const output of malformed) {
+    writeFileSync(fake, `#!/usr/bin/env node\nconst { spawnSync } = require("node:child_process");\nconst args = process.argv.slice(2);\nif (args.includes("cat-file")) process.stdout.write(Buffer.from(${JSON.stringify(output.toString("base64"))}, "base64"));\nelse { const result = spawnSync(${JSON.stringify(repo.executable)}, args, { stdio: "inherit" }); process.exit(result.status ?? 1); }\n`);
+    chmodSync(fake, 0o755);
+    const reader = commitTreeReader({ ...repo, executable: fake }, "HEAD");
+    assert.throws(() => reader.prefetch(["binary.bin"]), { code: "tree_reader_git_failed" });
+  }
 });
 
 test("a working-tree reader holds what `git add -A` would commit: untracked and unignored in, ignored and deleted out", () => {
