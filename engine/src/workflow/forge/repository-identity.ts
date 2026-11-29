@@ -12,6 +12,7 @@
  * regenerated from it.
  */
 
+import { extractMarkdown } from "../../../../shared/markdown.ts";
 import { REPOSITORY_IDENTITY_BLOCKS } from "./repository-identity-protocol.ts";
 import { workingTreeReader } from "../../git/tree-reader.ts";
 import { deepFreeze } from "../../kernel/integrity.ts";
@@ -62,6 +63,8 @@ export type RepositoryIdentity = Readonly<{
   product: OrganisationRepository;
   /** The public preview repository (declared `preview: true`), if any: the product as published before the rename. */
   preview: OrganisationRepository | undefined;
+  /** The sole private notes repository's protected branch root, if the topology declares that authority unambiguously. */
+  notesEntryUrl: string | undefined;
 }>;
 
 /** The trunk repository's identity under `settings`. */
@@ -71,6 +74,11 @@ export function repositoryIdentity(settings: ForgeSettings): RepositoryIdentity 
   const trunk = organisationRepository(settings, name);
   const webUrl = trunk.webUrl;
   const declared = (flag: "product" | "preview") => settings.repositories.find((repository) => repository[flag] === true);
+  const notes = settings.repositories.filter((repository) => repository.kind === "notes");
+  const notesRepository = notes.length === 1 ? notes[0] : undefined;
+  const notesEntryUrl = notesRepository?.visibility === "private" && notesRepository.protectedBranch !== undefined
+    ? `${organisationRepository(settings, notesRepository.name).webUrl}/tree/${encodeURIComponent(notesRepository.protectedBranch)}`
+    : undefined;
   return deepFreeze({
     owner,
     name,
@@ -84,6 +92,7 @@ export function repositoryIdentity(settings: ForgeSettings): RepositoryIdentity 
     organisationRepositories: settings.repositories.map((repository) => repository.name),
     product: organisationRepository(settings, declared("product")!.name),
     preview: declared("preview") === undefined ? undefined : organisationRepository(settings, declared("preview")!.name),
+    notesEntryUrl,
   });
 }
 
@@ -146,35 +155,34 @@ export function configuredRepositoryIdentity(): RepositoryIdentity {
  * repository on GitHub), `[text][site:<path>]` (its Pages site),
  * `[text][docs:<path>]` (its documentation), `[text][product:<path>]` (the
  * product's repository), `[text][preview:<path>]` (the preview repository,
- * with its releases). There is no product-site label: after P1.10 the
+ * with its releases), and `[text][notes:]` (the private notes repository's
+ * protected branch root). There is no product-site label: after P1.10 the
  * product repository is the trunk, and its site is `site:`/`docs:`.
  */
-const IDENTITY_LABEL = /\]\[((?:repo|site|docs|product|preview):[^\]\s<>`]*)\]/gu;
+const IDENTITY_LABEL = /\]\[((?:repo|site|docs|product|preview|notes):[^\]\s<>`]*)\]/gu;
 
-/** `text` with its code (fenced blocks and inline spans) blanked: a label quoted in code is an example, never a use. */
-function proseOf(text: string): string {
-  let prose = "";
-  let fence: string | undefined;
-  for (const line of text.split("\n")) {
-    const marker = /^\s*(`{3,}|~{3,})/u.exec(line)?.[1];
-    if (fence !== undefined) {
-      if (marker !== undefined && marker[0] === fence[0] && marker.length >= fence.length) fence = undefined;
-      prose += "\n";
-      continue;
-    }
-    if (marker !== undefined) { fence = marker; prose += "\n"; continue; }
-    let kept = "";
-    let open: number | undefined;
-    for (let at = 0; at < line.length; at += 1) {
-      if (line[at] !== "`") { if (open === undefined) kept += line[at]; continue; }
-      let run = 1;
-      while (line[at + run] === "`") run += 1;
-      if (open === undefined) { open = run; } else if (run === open) { open = undefined; }
-      at += run - 1;
-    }
-    prose += `${kept}\n`;
-  }
-  return prose;
+/**
+ * Identity references through the one Markdown grammar. Temporary inline
+ * destinations expose uses before their definitions exist; the original
+ * text and its link targets cannot collide with a marker, and no marker is
+ * ever written to the document. Code and escapes follow the renderer.
+ */
+function identityLabelsOf(text: string): readonly string[] {
+  if (text.search(IDENTITY_LABEL) === -1) return [];
+  const originalLinks = extractMarkdown(text).links;
+  // A collector target without a bare-URL autolink form: escaped link text must stay text.
+  let prefix = "identity-label-marker:";
+  while (text.includes(prefix) || originalLinks.some(({ target }) => target.startsWith(prefix))) prefix += "_/";
+  const labels = new Map<string, string>();
+  const projected = text.replace(IDENTITY_LABEL, (_match: string, label: string) => {
+    const target = `${prefix}${String(labels.size)}`;
+    labels.set(target, label);
+    return `](${target})`;
+  });
+  return [...new Set(extractMarkdown(projected).links.flatMap(({ target }) => {
+    const label = labels.get(target);
+    return label === undefined ? [] : [label];
+  }))].sort();
 }
 
 /** `text` with every block between `begin` and `end` holding `content` (a block without its end marker is refused). */
@@ -200,6 +208,9 @@ function identityLinkTarget(label: string, identity: RepositoryIdentity): string
     case "preview":
       if (identity.preview === undefined) throw new ForgeError("forge_identity_copy_invalid", `The label [${label}] names the preview repository, and the forge section declares none (preview: true).`, { field: "preview" });
       return under(identity.preview.webUrl);
+    case "notes":
+      if (path !== "" || identity.notesEntryUrl === undefined) throw new ForgeError("forge_identity_copy_invalid", `The label [${label}] requires exactly one private notes repository with a protectedBranch and names only its branch root.`, { field: "notes" });
+      return identity.notesEntryUrl;
     default: return repositoryReferenceUrl(label, identity.webUrl)!;
   }
 }
@@ -225,7 +236,7 @@ export function withIdentityLinks(text: string, identity: RepositoryIdentity): s
   body = withBlockContent(body, REPOSITORY_IDENTITY_BLOCKS.heading.begin, REPOSITORY_IDENTITY_BLOCKS.heading.end, `# ${identity.name}`, "repository name heading");
   // Commands in code (where no reference label reaches) name the repository through this variable: `--repo "$REPO"`.
   body = withBlockContent(body, REPOSITORY_IDENTITY_BLOCKS.variable.begin, REPOSITORY_IDENTITY_BLOCKS.variable.end, ["```bash", `REPO=${identity.fullName}`, "```"].join("\n"), "repository variable");
-  const labels = [...new Set([...proseOf(body).matchAll(IDENTITY_LABEL)].map((match) => match[1]!))].sort();
+  const labels = identityLabelsOf(body);
   if (labels.length === 0) return body;
   const definitions = labels.map((label) => `[${label}]: ${identityLinkTarget(label, identity)}`);
   return `${body.replace(/\n*$/u, "\n")}\n${REPOSITORY_IDENTITY_BLOCKS.links.begin}\n${definitions.join("\n")}\n${REPOSITORY_IDENTITY_BLOCKS.links.end}\n`;
