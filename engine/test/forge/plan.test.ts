@@ -18,7 +18,7 @@ import { isForgeError } from "../../src/workflow/forge/codes.ts";
 import { memoryCredential } from "../../src/workflow/forge/credentials.ts";
 import { rulesetWithGithubDefaults, type ForgeObject } from "../../src/workflow/forge/forge-state.ts";
 import { classifyGithubAnswer, githubClient } from "../../src/workflow/forge/github.ts";
-import { KIND_ADAPTERS } from "../../src/workflow/forge/live-state.ts";
+import { KIND_ADAPTERS, readProjectItems, type ProjectItemsRead } from "../../src/workflow/forge/live-state.ts";
 import { maintainerCli } from "../../src/workflow/forge/maintainer-cli.ts";
 import { forgeApply, forgePlan } from "../../src/workflow/forge/plan.ts";
 import { looseningOf, movedPremisesUnmet } from "../../src/workflow/forge/strictness.ts";
@@ -237,10 +237,10 @@ test("a security configuration's two features read back as GitHub answers them (
 
 type ProjectOptionFixture = { id?: string; name: string; color: string; description: string };
 type ProjectFieldFixture = { id: string; name: string; dataType: string; options?: ProjectOptionFixture[] };
-type ProjectItemFixture = { id: string; values: Record<string, string | null>; note: string; isArchived?: boolean };
+type ProjectItemFixture = { id: string; values: Record<string, string | null>; note: string; isArchived?: boolean; type?: string; content?: Record<string, unknown> | null; fieldValues?: (Record<string, unknown> | null)[] };
 type ProjectStateFixture = { id: string; title: string; public: boolean; created: boolean; fields: ProjectFieldFixture[]; items: ProjectItemFixture[]; views: { id: string; name: string }[] };
 type ProjectReadFixture = {
-  kind: "discovery" | "fields"; first: number; after: string | null; projectId?: string;
+  kind: "discovery" | "fields" | "items" | "values"; first: number; after: string | null; projectId?: string; itemId?: string;
   query: string; variables: Record<string, unknown>; connection: Record<string, unknown>; data: Record<string, unknown>;
 };
 
@@ -267,9 +267,9 @@ function projectGithub(fake: FakeGithub, initial: "missing" | "populated" | "emp
   const controls: {
     ignoreExistingOptionIds: boolean; changeIdentityAfterFirstRead: boolean; omitItemCount: boolean;
     itemCountOverride?: unknown; hideCreatedProject: boolean; createResponseId?: string;
-    discoveryPageSize: number; fieldsPageSize: number;
+    discoveryPageSize: number; fieldsPageSize: number; itemsPageSize: number; valuesPageSize: number;
     afterCreate?: (created: ProjectStateFixture) => void; onRead?: (read: ProjectReadFixture) => void;
-  } = { ignoreExistingOptionIds: false, changeIdentityAfterFirstRead: false, omitItemCount: false, hideCreatedProject: false, discoveryPageSize: 100, fieldsPageSize: 100 };
+  } = { ignoreExistingOptionIds: false, changeIdentityAfterFirstRead: false, omitItemCount: false, hideCreatedProject: false, discoveryPageSize: 100, fieldsPageSize: 100, itemsPageSize: 100, valuesPageSize: 100 };
   let nextOption = 0, discoveryReads = 0, nodeReads = 0;
   const itemScopes: { archivedStates: string[]; query: string }[] = [];
   const reads: ProjectReadFixture[] = [];
@@ -279,7 +279,7 @@ function projectGithub(fake: FakeGithub, initial: "missing" | "populated" | "emp
     const invalid = (message: string) => ({ status: 200, body: { errors: [{ type: "UNPROCESSABLE", message }] } });
     if (/^\s*query\b/u.test(query)) {
       const argumentsOf = (name: string) => new RegExp(`\\b${name}\\s*\\(([^)]*)\\)`, "u").exec(query)?.[1];
-      // Only the literal/variable argument syntax used by these two owned queries is supported; this is not a GraphQL parser.
+      // Only the literal/variable argument syntax used by the owned Project queries is supported; this is not a GraphQL parser.
       const unsupportedArgument = Symbol("unsupported Project argument");
       const scalarSelected = (selection: string | undefined, key: string) => new RegExp(`\\b${key}\\b`, "u").test(selection ?? "");
       const argument = (args: string, name: string): unknown => {
@@ -346,6 +346,94 @@ function projectGithub(fake: FakeGithub, initial: "missing" | "populated" | "emp
           } }),
         };
       };
+      // Project observer selections only: nested braces are sliced, not parsed as a second GraphQL implementation.
+      const block = (pattern: RegExp, source = query): string | undefined => {
+        const match = pattern.exec(source);
+        if (match === null) return undefined;
+        const start = match.index + match[0].lastIndexOf("{") + 1;
+        let depth = 1;
+        for (let index = start; index < source.length; index++) {
+          if (source[index] === "{") depth++;
+          if (source[index] === "}" && --depth === 0) return source.slice(start, index);
+        }
+        return undefined;
+      };
+      const child = (name: string, source: string | undefined) => source === undefined ? undefined : block(new RegExp(`\\b${name}\\s*(?:\\([^)]*\\))?\\s*\\{`, "u"), source);
+      const fragment = (name: string, source: string | undefined) => source === undefined ? undefined : block(new RegExp(`\\.\\.\\.\\s+on\\s+${name}\\s*\\{`, "u"), source);
+      const direct = (source: string | undefined) => {
+        let depth = 0, selected = "";
+        for (const character of source ?? "") {
+          if (character === "{") depth++;
+          else if (character === "}") depth--;
+          else if (depth === 0) selected += character;
+        }
+        return selected;
+      };
+      const selectedScalars = (raw: Record<string, unknown>, selection: string | undefined) => Object.fromEntries(Object.entries(raw)
+        .filter(([key, value]) => (value === null || typeof value !== "object") && scalarSelected(direct(selection), key)));
+      const observerProject = (candidate: ProjectStateFixture, selection: string | undefined) => ({
+        ...selectedScalars({ __typename: "ProjectV2", id: candidate.id, title: candidate.title, public: candidate.public }, selection),
+        ...(child("owner", selection) === undefined ? {} : { owner: selectedScalars({ id: "O_1" }, child("owner", selection)) }),
+      });
+      const observerContent = (raw: Record<string, unknown> | null, selection: string | undefined): Record<string, unknown> | null => {
+        if (raw === null) return null;
+        const selected = `${direct(selection)} ${fragment(String(raw.__typename), selection) ?? ""}`;
+        const repository = raw.repository as Record<string, unknown> | undefined;
+        return { ...selectedScalars(raw, selected), ...(repository === undefined || child("repository", selected) === undefined ? {} : { repository: selectedScalars(repository, child("repository", selected)) }) };
+      };
+      const observerItem = (item: ProjectItemFixture, selection: string | undefined) => ({
+        ...selectedScalars({ __typename: "ProjectV2Item", id: item.id, type: item.type ?? "ISSUE", isArchived: item.isArchived === true }, selection),
+        ...(child("content", selection) === undefined ? {} : { content: observerContent(item.content ?? null, child("content", selection)) }),
+      });
+      const observerValue = (raw: Record<string, unknown> | null, selection: string | undefined) => {
+        if (raw === null) return null;
+        const common = ["ProjectV2ItemFieldTextValue", "ProjectV2ItemFieldNumberValue", "ProjectV2ItemFieldDateValue", "ProjectV2ItemFieldSingleSelectValue", "ProjectV2ItemFieldIterationValue", "ProjectV2ItemFieldMultiSelectValue"].includes(String(raw.__typename))
+          ? fragment("ProjectV2ItemFieldValueCommon", selection) : undefined;
+        const selected = `${direct(selection)} ${common ?? ""} ${fragment(String(raw.__typename), selection) ?? ""}`;
+        const field = raw.field as Record<string, unknown> | undefined;
+        const fieldSelection = child("field", selected);
+        return { ...selectedScalars(raw, selected), ...(field === undefined || fieldSelection === undefined ? {} : { field: selectedScalars(field, `${direct(fieldSelection)} ${fragment("ProjectV2FieldCommon", fieldSelection) ?? ""}`) }) };
+      };
+      if (/\bquery\s+ProjectItems\b/u.test(query)) {
+        const projectId = variables.projectId;
+        if (typeof projectId !== "string") return invalid("Project items require a native Project ID");
+        const candidate = visible.find((item) => item.id === projectId);
+        const selectedStates = new Set(archivedStates);
+        const selection = fragment("ProjectV2", child("node", query));
+        const itemSelection = child("nodes", child("items", selection));
+        const nodes = (candidate?.items ?? []).filter((item) => selectedStates.has(item.isArchived === true ? "ARCHIVED" : "NOT_ARCHIVED"))
+          .map((item) => observerItem(item, itemSelection));
+        const found = page("items", `items:${projectId}:`, nodes, controls.itemsPageSize);
+        if (found === undefined) return invalid("Unsupported Project items arguments or cursor");
+        if (itemSelection === undefined) delete found.connection.nodes;
+        const data: Record<string, unknown> = { organization, node: candidate === undefined ? null : {
+          ...observerProject(candidate, `${direct(child("node", query))} ${selection ?? ""}`),
+          ...(child("items", selection) === undefined ? {} : { items: found.connection }),
+        } };
+        const read: ProjectReadFixture = { kind: "items", ...found, projectId, query, variables: structuredClone(variables), data };
+        reads.push(read); controls.onRead?.(read);
+        return { status: 200, body: { data } };
+      }
+      if (/\bquery\s+ProjectItemValues\b/u.test(query)) {
+        const itemId = variables.itemId;
+        if (typeof itemId !== "string") return invalid("Project values require a native item ID");
+        const candidate = visible.find((item) => item.items.some((entry) => entry.id === itemId));
+        const item = candidate?.items.find((entry) => entry.id === itemId);
+        const projectId = candidate?.id;
+        const selection = fragment("ProjectV2Item", child("node", query));
+        const valueSelection = child("nodes", child("fieldValues", selection));
+        const found = page("fieldValues", `values:${projectId ?? "missing"}:${itemId}:`, (item?.fieldValues ?? []).map((value) => observerValue(value, valueSelection)), controls.valuesPageSize);
+        if (found === undefined) return invalid("Unsupported Project field-values arguments or cursor");
+        if (valueSelection === undefined) delete found.connection.nodes;
+        const data: Record<string, unknown> = { organization, node: item === undefined || candidate === undefined ? null : {
+          ...observerItem(item, `${direct(child("node", query))} ${selection ?? ""}`),
+          ...(child("project", selection) === undefined ? {} : { project: observerProject(candidate, child("project", selection)) }),
+          ...(child("fieldValues", selection) === undefined ? {} : { fieldValues: found.connection }),
+        } };
+        const read: ProjectReadFixture = { kind: "values", ...found, ...(projectId === undefined ? {} : { projectId }), itemId, query, variables: structuredClone(variables), data };
+        reads.push(read); controls.onRead?.(read);
+        return { status: 200, body: { data } };
+      }
       const discoveryArguments = argumentsOf("projectsV2");
       if (discoveryArguments !== undefined) {
         discoveryReads += 1;
@@ -1055,6 +1143,527 @@ test("native creation initializes only its returned node even if a same-title de
   assert.deepEqual(fixture.project.fields.find((field) => field.name === "Status")!.options!.map((option) => option.name), ["Intake", "Ready"]);
   assert.ok(fixture.itemScopes.length > 0);
   assert.ok(fixture.itemScopes.every((scope) => scope.query === "" && [...new Set(scope.archivedStates)].sort().join(",") === "ARCHIVED,NOT_ARCHIVED"));
+});
+
+/** Arrange observations in the existing stateful Project provider, retaining its mutation oracle. */
+function projectItemsFixture(itemCount = 3, valuesPerItem = 1) {
+  const fake = fakeGithub();
+  const fixture = projectGithub(fake, "populated");
+  fixture.project.items = Array.from({ length: itemCount }, (_, index) => ({
+    id: `PVTI_read_${String(index)}`, type: "ISSUE", isArchived: index % 2 === 1, note: "Retained history", values: {},
+    content: { __typename: "Issue", id: `I_read_${String(index)}`, number: index + 1, title: `Issue ${String(index)}`,
+      url: `https://github.com/${ORG}/${REPO}/issues/${String(index + 1)}`, repository: { id: "R_read", nameWithOwner: `${ORG}/${REPO}` } },
+    fieldValues: Array.from({ length: valuesPerItem }, (_, value) => ({
+      __typename: "ProjectV2ItemFieldTextValue", id: `PVTFV_read_${String(index)}_${String(value)}`,
+      field: { id: `F_read_${String(value)}`, name: `Field ${String(value)}`, dataType: "TEXT" }, text: `Value ${String(index)}:${String(value)}`,
+    })),
+  }));
+  const read = async (maxPages = 10): Promise<ProjectItemsRead> => {
+    const before = structuredClone(fixture.projects);
+    try { return await readProjectItems({ ...contextOf(fake), maxPages }, fixture.project.id, fixture.project.title); }
+    finally {
+      assert.deepEqual(fixture.projects, before, "an observation cannot change board state, options, item history or views");
+      assert.deepEqual(fixture.writes, [], "GraphQL mutations are writes");
+      assert.ok(fake.requests.every((request) => request.path === "/graphql" && /^\s*query\b/u.test((request.body as { query: string }).query)));
+    }
+  };
+  return { fake, fixture, read };
+}
+
+test("Project item and per-item value populations beyond one hundred advance independent native cursors", async () => {
+  const { fixture, read } = projectItemsFixture(103, 0);
+  fixture.controls.itemsPageSize = 43;
+  fixture.controls.valuesPageSize = 31;
+  for (const item of fixture.project.items.slice(0, 2)) item.fieldValues = Array.from({ length: 103 }, (_, index) => ({
+    __typename: "ProjectV2ItemFieldTextValue", id: `PVTFV_${item.id}_${String(index)}`,
+    field: { id: `F_large_${String(index)}`, name: `Native field ${String(index)}`, dataType: "TEXT" }, text: `Native value ${String(index)}`,
+  }));
+  const report = await read(4);
+  assert.equal(report.semanticComplete, true);
+  assert.equal(report.items.nodes.length, 103);
+  assert.equal(report.items.pageCount, 3);
+  assert.equal(report.items.exhausted, true);
+  assert.equal(report.items.failureCode, null);
+  assert.equal(report.items.nodes.filter((item) => item.isArchived).length, 51);
+  for (const item of report.items.nodes.slice(0, 2)) {
+    assert.equal(item.fieldValues.nodes.length, 103);
+    assert.equal(item.fieldValues.pageCount, 4, "maxPages belongs to each connection, not the sum of independent scopes");
+    assert.equal(item.fieldValues.exhausted, true);
+    assert.equal(item.fieldValues.nodes[102]!.value, "Native value 102");
+  }
+  assert.ok(fixture.reads.filter((page) => page.kind === "items").every((page) => page.after === null || page.after.startsWith("items:PVT_1:")));
+  assert.ok(fixture.reads.filter((page) => page.kind === "values").every((page) => page.after === null || page.after.startsWith(`values:PVT_1:${page.itemId!}:`)));
+  assert.ok(fixture.itemScopes.length > 0 && fixture.itemScopes.every((scope) => scope.query === "" && [...new Set(scope.archivedStates)].sort().join(",") === "ARCHIVED,NOT_ARCHIVED"));
+});
+
+test("Project observation bounds retain only validated prefixes and do not start later value scopes", async () => {
+  for (const kind of ["items", "values"] as const) {
+    const { fixture, read } = projectItemsFixture(3, 3);
+    fixture.controls.itemsPageSize = kind === "items" ? 1 : 100;
+    fixture.controls.valuesPageSize = kind === "values" ? 1 : 100;
+    const report = await read(1);
+    assert.equal(report.semanticComplete, false);
+    const partial = kind === "items" ? report.items : report.items.nodes[0]!.fieldValues;
+    assert.equal(partial.nodes.length, 1);
+    assert.equal(partial.pageCount, 1);
+    assert.equal(partial.endCursor, kind === "items" ? "items:PVT_1:1" : "values:PVT_1:PVTI_read_0:1");
+    assert.equal(partial.exhausted, false);
+    assert.equal(partial.failureCode, "forge_list_oversized");
+    assert.equal(fixture.reads.filter((page) => page.kind === kind).length, 1);
+    const unread = kind === "items" ? report.items.nodes : report.items.nodes.slice(1);
+    assert.ok(unread.length > 0 && unread.every((item) => item.fieldValues.notRead && item.fieldValues.pageCount === 0 && item.fieldValues.endCursor === null && item.fieldValues.failureCode === "forge_list_oversized"));
+    assert.equal(fixture.reads.filter((page) => page.kind === "values").length, kind === "items" ? 0 : 1);
+  }
+});
+
+test("later Project observation budget and permission refusals preserve earlier scopes without retries", async () => {
+  const failures: readonly Readonly<{ message: string; headers: Record<string, string> }>[] = [
+    { message: "API rate limit exceeded", headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + 600) } },
+    { message: "Resource not accessible by integration", headers: {} },
+  ];
+  for (const kind of ["items", "values"] as const) for (const failure of failures) {
+    const { fake, fixture, read } = projectItemsFixture(3, 2);
+    fixture.controls.itemsPageSize = kind === "items" ? 1 : 100;
+    fixture.controls.valuesPageSize = 1;
+    const expected = classifyGithubAnswer(403, new Headers(failure.headers), JSON.stringify({ message: failure.message }), "POST", "/graphql").forgeCode;
+    let armed = true;
+    fixture.controls.onRead = (page) => {
+      if (armed && page.kind === kind && page.after === null && (kind === "items" || page.itemId === "PVTI_read_1")) {
+        armed = false;
+        fake.refuseNext({ method: "POST", path: /^\/graphql$/u }, { status: 403, message: failure.message, headers: failure.headers });
+      }
+    };
+    const report = await read();
+    assert.equal(armed, false);
+    assert.equal(report.semanticComplete, false);
+    const partial = kind === "items" ? report.items : report.items.nodes[1]!.fieldValues;
+    assert.equal(partial.nodes.length, 1);
+    assert.equal(partial.pageCount, 1);
+    assert.equal(partial.exhausted, false);
+    assert.equal(partial.failureCode, expected);
+    if (kind === "values") {
+      assert.equal(report.items.nodes[0]!.fieldValues.exhausted, true, "an earlier completed item retains its independent truth");
+      assert.equal(report.items.nodes[0]!.fieldValues.nodes.length, 2);
+      assert.equal(report.items.nodes[2]!.fieldValues.notRead, true);
+      assert.equal(report.items.nodes[2]!.fieldValues.failureCode, expected);
+      assert.ok(!fixture.reads.some((page) => page.kind === "values" && page.itemId === "PVTI_read_2"));
+    } else assert.ok(report.items.nodes.every((item) => item.fieldValues.notRead));
+    const requests = fake.requests.filter((request) => (request.body as { query: string }).query.includes(kind === "items" ? "query ProjectItems(" : "query ProjectItemValues(")
+      && (kind === "items" || (request.body as { variables: { itemId: string } }).variables.itemId === "PVTI_read_1"));
+    assert.equal(requests.length, 2, "a refused later page is neither retried nor treated as completed");
+  }
+});
+
+test("malformed, repeated and cyclic observer cursors exclude the entire invalid page", async () => {
+  const corruptions: ((page: ProjectReadFixture) => void)[] = [
+    (page) => { delete page.connection.pageInfo; },
+    (page) => { page.connection.pageInfo = null; },
+    (page) => { (page.connection.pageInfo as Record<string, unknown>).hasNextPage = "true"; },
+    (page) => { delete (page.connection.pageInfo as Record<string, unknown>).endCursor; },
+    (page) => { (page.connection.pageInfo as Record<string, unknown>).endCursor = ""; },
+    (page) => { (page.connection.pageInfo as Record<string, unknown>).endCursor = 7; },
+    (page) => { (page.connection.pageInfo as Record<string, unknown>).endCursor = page.after; },
+    (page) => { page.connection.nodes = []; },
+    (page) => { page.connection.nodes = null; },
+  ];
+  for (const kind of ["items", "values"] as const) for (const corrupt of corruptions) {
+    const { fixture, read } = projectItemsFixture(3, 3);
+    fixture.controls.itemsPageSize = kind === "items" ? 1 : 100;
+    fixture.controls.valuesPageSize = kind === "values" ? 1 : 100;
+    fixture.controls.onRead = (page) => { if (page.kind === kind && page.after !== null) corrupt(page); };
+    const report = await read();
+    const partial = kind === "items" ? report.items : report.items.nodes[0]!.fieldValues;
+    assert.equal(partial.failureCode, "github_response_invalid");
+    assert.equal(partial.pageCount, 1);
+    assert.equal(partial.nodes.length, 1);
+    assert.equal(partial.exhausted, false);
+    assert.equal(partial.endCursor, kind === "items" ? "items:PVT_1:1" : "values:PVT_1:PVTI_read_0:1");
+  }
+  for (const kind of ["items", "values"] as const) {
+    const { fixture, read } = projectItemsFixture(4, 4);
+    fixture.controls.itemsPageSize = kind === "items" ? 1 : 100;
+    fixture.controls.valuesPageSize = kind === "values" ? 1 : 100;
+    fixture.controls.onRead = (page) => { if (page.kind === kind && page.after?.endsWith(":2")) (page.connection.pageInfo as Record<string, unknown>).endCursor = kind === "items" ? "items:PVT_1:1" : "values:PVT_1:PVTI_read_0:1"; };
+    const report = await read();
+    const partial = kind === "items" ? report.items : report.items.nodes[0]!.fieldValues;
+    assert.equal(partial.failureCode, "github_response_invalid");
+    assert.equal(partial.pageCount, 2);
+    assert.equal(partial.nodes.length, 2);
+  }
+});
+
+test("Project item IDs, field IDs and actual value Node IDs have distinct duplicate refusals", async () => {
+  for (const duplicate of ["item", "field", "value"] as const) {
+    const { fixture, read } = projectItemsFixture(3, 3);
+    fixture.controls.itemsPageSize = duplicate === "item" ? 1 : 100;
+    fixture.controls.valuesPageSize = duplicate === "item" ? 100 : 1;
+    if (duplicate === "item") fixture.project.items[1]!.id = fixture.project.items[0]!.id;
+    else {
+      const values = fixture.project.items[0]!.fieldValues!;
+      if (duplicate === "field") values[1]!.field = structuredClone(values[0]!.field);
+      else values[1]!.id = values[0]!.id;
+    }
+    const report = await read();
+    const partial = duplicate === "item" ? report.items : report.items.nodes[0]!.fieldValues;
+    assert.equal(partial.failureCode, "github_response_invalid");
+    assert.equal(partial.pageCount, 1);
+    assert.equal(partial.nodes.length, 1);
+  }
+  const { fixture, read } = projectItemsFixture(2, 0);
+  fixture.project.items[1]!.id = fixture.project.items[0]!.id;
+  const report = await read();
+  assert.equal(report.items.failureCode, "github_response_invalid");
+  assert.deepEqual(report.items.nodes, []);
+  assert.equal(report.items.pageCount, 0);
+  assert.equal(report.items.endCursor, null);
+});
+
+test("native Project and item identity must remain exact on every observer page", async () => {
+  const corruptions: ((page: ProjectReadFixture, project: Record<string, unknown>) => void)[] = [
+    (page) => { page.data.node = null; },
+    (page) => { (page.data.node as Record<string, unknown>).__typename = "ForeignNode"; },
+    (page) => { page.data.organization = null; },
+    (page) => { (page.data.organization as Record<string, unknown>).id = "O_foreign"; },
+    (_page, project) => { project.id = "PVT_other"; },
+    (_page, project) => { project.title = "A different board"; },
+    (_page, project) => { project.public = "true"; },
+    (_page, project) => { project.owner = null; },
+    (_page, project) => { project.owner = { id: "O_foreign" }; },
+  ];
+  for (const kind of ["items", "values"] as const) for (const later of [false, true]) for (const corrupt of corruptions) {
+    const { fixture, read } = projectItemsFixture(3, 3);
+    fixture.controls.itemsPageSize = kind === "items" ? 1 : 100;
+    fixture.controls.valuesPageSize = kind === "values" ? 1 : 100;
+    fixture.controls.onRead = (page) => {
+      if (page.kind !== kind || (page.after !== null) !== later) return;
+      const node = page.data.node as Record<string, unknown>;
+      corrupt(page, kind === "items" ? node : node.project as Record<string, unknown>);
+    };
+    const report = await read();
+    const partial = kind === "items" ? report.items : report.items.nodes[0]!.fieldValues;
+    assert.equal(partial.failureCode, "github_response_invalid");
+    assert.equal(partial.pageCount, later ? 1 : 0);
+    assert.equal(partial.nodes.length, later ? 1 : 0);
+    assert.equal(report.semanticComplete, false);
+  }
+  const itemCorruptions: ((node: Record<string, unknown>) => void)[] = [
+    (node) => { node.__typename = "Issue"; },
+    (node) => { node.id = "PVTI_foreign"; },
+    (node) => { node.isArchived = true; },
+    (node) => { (node.content as Record<string, unknown>).id = "I_replaced"; },
+  ];
+  for (const corrupt of itemCorruptions) {
+    const { fixture, read } = projectItemsFixture(2, 2);
+    fixture.controls.onRead = (page) => { if (page.kind === "values") corrupt(page.data.node as Record<string, unknown>); };
+    const report = await read();
+    assert.equal(report.items.nodes[0]!.fieldValues.failureCode, "github_response_invalid");
+    assert.equal(report.items.nodes[0]!.fieldValues.pageCount, 0);
+    assert.equal(report.items.nodes[1]!.fieldValues.notRead, true);
+  }
+  for (const kind of ["items", "values"] as const) {
+    const { fixture, read } = projectItemsFixture(3, 3);
+    fixture.controls.itemsPageSize = kind === "items" ? 1 : 100;
+    fixture.controls.onRead = (page) => {
+      if (page.kind !== kind || (kind === "items" && page.after === null)) return;
+      const node = page.data.node as Record<string, unknown>;
+      (kind === "items" ? node : node.project as Record<string, unknown>).public = false;
+    };
+    const report = await read();
+    assert.equal((kind === "items" ? report.items : report.items.nodes[0]!.fieldValues).failureCode, "github_response_invalid");
+  }
+});
+
+test("Project scalar values and content variants preserve their actual identities and typed values", async () => {
+  const { fixture, read } = projectItemsFixture(3, 0);
+  fixture.project.items[1]!.type = "PULL_REQUEST";
+  fixture.project.items[1]!.content!.__typename = "PullRequest";
+  fixture.project.items[2]!.type = "DRAFT_ISSUE";
+  fixture.project.items[2]!.content = { __typename: "DraftIssue", id: "DI_native", title: "Native draft" };
+  const scalars: readonly (readonly [string, string, Record<string, unknown>, unknown])[] = [
+    ["Text", "TEXT", { text: "Retained text" }, "Retained text"],
+    ["Number", "NUMBER", { number: 3.5 }, 3.5],
+    ["Date", "DATE", { date: "2026-11-29" }, "2026-11-29"],
+    ["SingleSelect", "SINGLE_SELECT", { optionId: "O_native", name: "Doing", color: "BLUE", description: "Keep presentation" }, { optionId: "O_native", name: "Doing", color: "BLUE", description: "Keep presentation" }],
+    ["Iteration", "ITERATION", { iterationId: "IT_native", title: "Current cycle", startDate: "2026-11-29", duration: 14 }, { iterationId: "IT_native", title: "Current cycle", startDate: "2026-11-29", duration: 14 }],
+  ];
+  fixture.project.items[0]!.fieldValues = scalars.map(([type, dataType, payload], index) => ({
+    __typename: `ProjectV2ItemField${type}Value`, id: `PVTFV_scalar_${String(index)}`,
+    field: { id: `F_scalar_${String(index)}`, name: `Scalar ${String(index)}`, dataType }, ...payload,
+  }));
+  const report = await read();
+  assert.equal(report.semanticComplete, true);
+  assert.deepEqual(report.items.nodes.map((item) => item.content.kind), ["issue", "pull-request", "draft"]);
+  assert.deepEqual(report.items.nodes[2]!.content, { kind: "draft", id: "DI_native", title: "Native draft" });
+  assert.deepEqual(report.items.nodes[0]!.fieldValues.nodes.map((value) => value.value), scalars.map(([, , , expected]) => expected));
+  assert.deepEqual(report.items.nodes[0]!.fieldValues.nodes.map((value) => value.valueId), scalars.map((_, index) => `PVTFV_scalar_${String(index)}`));
+});
+
+test("non-Node collections, future field values and unavailable content stay explicitly unknown", async () => {
+  const { fixture, read } = projectItemsFixture(3, 0);
+  const nested = ["Label", "Milestone", "PullRequest", "Repository", "Reviewer", "User"];
+  fixture.project.items[0]!.fieldValues = [
+    ...nested.map((type, index) => ({ __typename: `ProjectV2ItemField${type}Value`, id: "not-a-Node-identity",
+      field: { id: `F_collection_${String(index)}`, name: type, dataType: type.toUpperCase() }, labels: { nodes: [{ id: "L_partial" }], pageInfo: { hasNextPage: true, endCursor: "not-read" } } })),
+    { __typename: "FutureProjectValue", id: "not-selected", field: { id: "not-selected", name: "Future", dataType: "FUTURE" } },
+    { __typename: "FutureProjectValue" }, null,
+    { __typename: "ProjectV2ItemFieldMultiSelectValue", id: "PVTFV_multi_native",
+      field: { id: "F_multi_native", name: "Native multi-select", dataType: "MULTI_SELECT" } },
+  ];
+  fixture.project.items[1]!.type = "REDACTED";
+  fixture.project.items[1]!.content = null;
+  fixture.project.items[2]!.type = "FUTURE";
+  fixture.project.items[2]!.content = { __typename: "FutureContent", id: "not-selected" };
+  const report = await read();
+  assert.equal(report.items.exhausted, true);
+  assert.equal(report.semanticComplete, false);
+  const values = report.items.nodes[0]!.fieldValues;
+  assert.equal(values.exhausted, true, "connection exhaustion is separate from understanding nested values");
+  assert.equal(values.nodes.length, 10, "native and unknown values retain their separate identity domains");
+  assert.ok(values.nodes.slice(0, 9).every((value) => value.kind === "unknown" && value.valueId === null && value.value === null && value.reason !== null));
+  assert.ok(values.nodes.slice(0, 6).every((value, index) => value.field?.id === `F_collection_${String(index)}`));
+  assert.ok(values.nodes.slice(6, 9).every((value) => value.field === null));
+  assert.deepEqual(values.nodes[9], { kind: "unknown", nativeType: "ProjectV2ItemFieldMultiSelectValue", valueId: "PVTFV_multi_native",
+    field: { id: "F_multi_native", name: "Native multi-select", dataType: "MULTI_SELECT" }, value: null, reason: "unsupported-value-type" });
+  assert.equal(report.items.nodes[1]!.content.kind, "redacted");
+  assert.equal(report.items.nodes[2]!.content.kind, "unknown");
+  assert.ok(fixture.reads.filter((page) => page.kind === "values").every((page) => !/\b(?:labels|users|reviewers|pullRequests)\s*\(/u.test(page.query)), "this milestone never requests a nested collection prefix");
+});
+
+test("invalid Project observation arguments refuse before any provider request", async () => {
+  for (const maxPages of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    const { fake, read } = projectItemsFixture();
+    await assert.rejects(read(maxPages), (error: unknown) => isForgeError(error, "forge_request_invalid"));
+    assert.deepEqual(fake.requests, []);
+  }
+  for (const [id, title] of [["", "Bridlewise"], [" PVT_1", "Bridlewise"], ["PVT_1 ", "Bridlewise"], ["PVT_1", ""]]) {
+    const { fake } = projectItemsFixture();
+    await assert.rejects(readProjectItems(contextOf(fake), id!, title!), (error: unknown) => isForgeError(error, "forge_request_invalid"));
+    assert.deepEqual(fake.requests, []);
+  }
+});
+
+test("an unavailable native Project cannot be substituted by a visible same-title board", async () => {
+  const { fake, fixture, read } = projectItemsFixture(1, 1);
+  const decoy = addProjectCandidates(fixture, 1)[0]!;
+  decoy.title = fixture.project.title;
+  fixture.controls.hideCreatedProject = true;
+  const report = await read();
+  assert.equal(report.project, null);
+  assert.equal(report.items.failureCode, "github_response_invalid");
+  assert.deepEqual(report.items.nodes, []);
+  assert.equal(report.items.pageCount, 0);
+  assert.equal(report.semanticComplete, false);
+  assert.equal(fixture.reads.length, 1);
+  assert.ok(fake.requests.every((request) => (request.body as { variables: { projectId: string } }).variables.projectId === fixture.project.id));
+});
+
+test("malformed known values refuse atomically while unavailable scalar values remain explicit", async () => {
+  const malformed: ((value: Record<string, unknown>) => void)[] = [
+    (value) => { value.id = ""; },
+    (value) => { value.field = null; },
+    (value) => { (value.field as Record<string, unknown>).id = ""; },
+    (value) => { (value.field as Record<string, unknown>).name = ""; },
+    (value) => { (value.field as Record<string, unknown>).dataType = "NUMBER"; },
+    (value) => { value.text = 17; },
+  ];
+  for (const corrupt of malformed) {
+    const { fixture, read } = projectItemsFixture(2, 1);
+    fixture.controls.onRead = (page) => { if (page.kind === "values") corrupt((page.connection.nodes as Record<string, unknown>[])[0]!); };
+    const report = await read();
+    assert.equal(report.items.nodes[0]!.fieldValues.failureCode, "github_response_invalid");
+    assert.equal(report.items.nodes[0]!.fieldValues.pageCount, 0);
+    assert.deepEqual(report.items.nodes[0]!.fieldValues.nodes, []);
+    assert.equal(report.items.nodes[1]!.fieldValues.notRead, true);
+  }
+  for (const missing of ["optionId", "name"] as const) {
+    const { fixture, read } = projectItemsFixture(1, 0);
+    fixture.project.items[0]!.fieldValues = [{ __typename: "ProjectV2ItemFieldSingleSelectValue", id: "PVTFV_unavailable",
+      field: { id: "F_unavailable", name: "Status", dataType: "SINGLE_SELECT" }, optionId: "O_native", name: "Doing", color: "BLUE", description: "Keep", [missing]: null }];
+    const report = await read();
+    assert.equal(report.items.nodes[0]!.fieldValues.exhausted, true);
+    assert.equal(report.items.nodes[0]!.fieldValues.failureCode, null);
+    assert.equal(report.items.nodes[0]!.fieldValues.nodes[0]!.kind, "unknown");
+    assert.equal(report.items.nodes[0]!.fieldValues.nodes[0]!.reason, "value-unavailable");
+    assert.equal(report.semanticComplete, false);
+  }
+});
+
+test("Project single-select reads refuse an empty nonnull native option ID", async () => {
+  const empty = projectItemsFixture(1, 0);
+  empty.fixture.project.items[0]!.fieldValues = [{ __typename: "ProjectV2ItemFieldSingleSelectValue", id: "PVTFV_empty_option",
+    field: { id: "F_empty_option", name: "Status", dataType: "SINGLE_SELECT" }, optionId: "", name: "Doing", color: "BLUE", description: "Keep" }];
+  const emptyReport = await empty.read();
+  assert.equal(emptyReport.items.nodes[0]!.fieldValues.failureCode, "github_response_invalid");
+  assert.equal(emptyReport.items.nodes[0]!.fieldValues.pageCount, 0);
+  assert.deepEqual(emptyReport.items.nodes[0]!.fieldValues.nodes, []);
+  assert.equal(emptyReport.semanticComplete, false);
+});
+
+test("malformed native item content cannot contribute a validated membership page", async () => {
+  const corruptions: ((item: Record<string, unknown>) => void)[] = [
+    (item) => { item.id = ""; },
+    (item) => { item.type = ""; },
+    (item) => { item.isArchived = "false"; },
+    (item) => { delete item.content; },
+    (item) => { (item.content as Record<string, unknown>).id = ""; },
+    (item) => { (item.content as Record<string, unknown>).number = "1"; },
+    (item) => { ((item.content as Record<string, unknown>).repository as Record<string, unknown>).id = ""; },
+    (item) => { item.type = "REDACTED"; },
+  ];
+  for (const corrupt of corruptions) {
+    const { fixture, read } = projectItemsFixture(2, 0);
+    fixture.controls.onRead = (page) => { if (page.kind === "items") corrupt((page.connection.nodes as Record<string, unknown>[])[0]!); };
+    const report = await read();
+    assert.equal(report.items.failureCode, "github_response_invalid");
+    assert.equal(report.items.pageCount, 0);
+    assert.deepEqual(report.items.nodes, []);
+    assert.equal(report.semanticComplete, false);
+  }
+});
+
+test("the Project observer fixture never manufactures unselected native safety fields", async () => {
+  const { fake, fixture, read } = projectItemsFixture(1, 1);
+  fixture.project.items[0]!.fieldValues!.push({ __typename: "ProjectV2ItemFieldMultiSelectValue", id: "PVTFV_multi_selected",
+    field: { id: "F_multi_selected", name: "Selected multi-select", dataType: "MULTI_SELECT" } });
+  const report = await read();
+  assert.equal(report.semanticComplete, false, "a genuine Node identity does not imply supported multi-select semantics");
+  assert.equal(report.items.nodes[0]!.fieldValues.nodes[1]!.valueId, "PVTFV_multi_selected");
+  assert.equal(report.items.nodes[0]!.fieldValues.nodes[1]!.field?.id, "F_multi_selected");
+  assert.equal(report.items.nodes[0]!.fieldValues.nodes[1]!.reason, "unsupported-value-type");
+  const items = fixture.reads.find((page) => page.kind === "items")!;
+  const values = fixture.reads.find((page) => page.kind === "values")!;
+  const without = async (page: ProjectReadFixture, expression: RegExp) => {
+    const query = page.query.replace(expression, "$1");
+    assert.notEqual(query, page.query, "the control must remove the actual selected field");
+    return contextOf(fake).client.graphql<{ node: Record<string, unknown> }>(query, page.variables);
+  };
+  const itemIdentity = await without(items, /(\bnodes\s*\{)\s*id\b/u);
+  assert.equal(Object.hasOwn(((itemIdentity.node.items as { nodes: Record<string, unknown>[] }).nodes)[0]!, "id"), false);
+  const contentIdentity = await without(items, /(\.\.\.\s+on\s+Issue\s*\{)\s*id\b/u);
+  assert.equal(Object.hasOwn(((contentIdentity.node.items as { nodes: { content: Record<string, unknown> }[] }).nodes)[0]!.content, "id"), false);
+  const valueIdentity = await without(values, /(\.\.\.\s+on\s+ProjectV2ItemFieldValueCommon\s*\{)\s*id\b/u);
+  assert.equal(Object.hasOwn((valueIdentity.node.fieldValues as { nodes: Record<string, unknown>[] }).nodes[0]!, "id"), false);
+  assert.equal(Object.hasOwn((valueIdentity.node.fieldValues as { nodes: Record<string, unknown>[] }).nodes[1]!, "id"), false);
+  const fieldIdentity = await without(values, /(\.\.\.\s+on\s+ProjectV2FieldCommon\s*\{)\s*id\b/u);
+  assert.equal(Object.hasOwn((fieldIdentity.node.fieldValues as { nodes: { field: Record<string, unknown> }[] }).nodes[0]!.field, "id"), false);
+  assert.equal(Object.hasOwn((fieldIdentity.node.fieldValues as { nodes: { field: Record<string, unknown> }[] }).nodes[1]!.field, "id"), false);
+  const projectIdentity = await without(values, /(\bproject\s*\{)\s*id\b/u);
+  assert.equal(Object.hasOwn(projectIdentity.node.project as Record<string, unknown>, "id"), false);
+  const boardIdentity = await without(items, /(\.\.\.\s+on\s+ProjectV2\s*\{)\s*id\b/u);
+  assert.equal(Object.hasOwn(boardIdentity.node, "id"), false);
+  const repositoryIdentity = await without(items, /(\brepository\s*\{)\s*id\b/u);
+  assert.equal(Object.hasOwn((repositoryIdentity.node.items as { nodes: { content: { repository: Record<string, unknown> } }[] }).nodes[0]!.content.repository, "id"), false);
+  assert.deepEqual(fixture.writes, []);
+});
+
+function projectItemsCli(fake: FakeGithub, maxPages = SETTINGS.request.maxPages) {
+  const progress: string[] = [];
+  const top = createTempDir("forge-project-items-cli-");
+  const wiring = {
+    settings: () => ({ ...SETTINGS, request: { ...SETTINGS.request, maxPages } }), endpoint: () => fake.endpoint(),
+    keyHome: () => assert.fail("Project item reads do not need App keys"),
+    maintainerCli: () => assert.fail("Project item reads do not run gh"),
+    appsPage: () => assert.fail("Project item reads serve no page"),
+  };
+  return { progress, run: (...argv: string[]) => runForgeCli(top, argv, (line) => progress.push(line), wiring) };
+}
+
+test("Project items CLI rejects malformed requests before queries and marks partial or unknown reads failed", async () => {
+  const { fake, fixture } = projectItemsFixture(3, 1);
+  const { run, progress } = projectItemsCli(fake, 1);
+  const variable = "FORGE_PROJECT_ITEMS_ARGS_TOKEN";
+  const previous = process.env[variable];
+  process.env[variable] = fake.userToken("maintainer");
+  try {
+    const invalid = [
+      ["project", "items"], ["project", "items", "--id"], ["project", "items", "--id", "", "--token-env", variable],
+      ["project", "items", "--id", " PVT_1", "--token-env", variable], ["project", "items", "--id", "PVT_1"],
+      ["project", "items", "--id", "PVT_1", "--id", "PVT_1", "--token-env", variable],
+      ["project", "items", "--id", "PVT_1", "--token-env", "lower-case"],
+      ["project", "items", "--id", "PVT_1", "--token-env", variable, "--token-stdin"],
+      ["project", "items", "--id", "PVT_1", "--token-env", variable, "--accept-loosening", "project:x:y"],
+      ["project", "write", "--id", "PVT_1", "--token-env", variable],
+    ];
+    for (const argv of invalid) await assert.rejects(run(...argv), (error: unknown) => isForgeError(error, "forge_usage"), argv.join(" "));
+    assert.deepEqual(fake.requests, []);
+    assert.equal(progress.length, 0);
+    const before = structuredClone(fixture.projects);
+    fixture.controls.itemsPageSize = 1;
+    const partial = await run("project", "items", "--id", "PVT_1", "--token-env", variable);
+    assert.equal(partial.result.status, "fail");
+    assert.equal((partial.result.result as ProjectItemsRead).items.failureCode, "forge_list_oversized");
+    assert.deepEqual(fixture.projects, before);
+    fixture.controls.itemsPageSize = 100;
+    fixture.project.items[0]!.fieldValues = [{ __typename: "FutureProjectValue" }];
+    const unknownBefore = structuredClone(fixture.projects);
+    const unknown = await run("project", "items", "--id", "PVT_1", "--token-env", variable);
+    assert.equal(unknown.result.status, "fail");
+    assert.equal((unknown.result.result as ProjectItemsRead).items.exhausted, true);
+    assert.equal((unknown.result.result as ProjectItemsRead).semanticComplete, false);
+    assert.deepEqual(fixture.writes, []);
+    assert.deepEqual(fixture.projects, unknownBefore);
+    assert.ok(progress.every((line) => !line.includes(process.env[variable]!)));
+  } finally {
+    if (previous === undefined) delete process.env[variable]; else process.env[variable] = previous;
+  }
+});
+
+test("Project items CLI reads native content and field values without mutating the board", async () => {
+  const fake = fakeGithub();
+  const fixture = projectGithub(fake, "populated");
+  fixture.project.items = [false, true].map((isArchived, index) => ({
+    id: `PVTI_observed_${String(index)}`, type: "ISSUE", isArchived, note: "Retained item history",
+    values: { F_manual: "Actual native field value" },
+    content: { __typename: "Issue", id: `I_observed_${String(index)}`, number: 830 + index,
+      title: `Observed native issue ${String(index)}`, url: `https://github.com/${ORG}/${REPO}/issues/${String(830 + index)}`,
+      repository: { id: "R_observed", nameWithOwner: `${ORG}/${REPO}` } },
+    fieldValues: [{ __typename: "ProjectV2ItemFieldTextValue", id: `PVTFV_observed_${String(index)}`,
+      field: { id: "F_manual", name: "Historical notes", dataType: "TEXT" }, text: "Actual native field value" }],
+  }));
+  const before = structuredClone(fixture.projects);
+  const { run, progress } = projectItemsCli(fake);
+  const variable = "FORGE_PROJECT_ITEMS_TEST_TOKEN";
+  const previous = process.env[variable];
+  process.env[variable] = fake.userToken("maintainer");
+  try {
+    const answer = await run("project", "items", "--id", fixture.project.id, "--token-env", variable);
+    assert.equal(answer.result.status, "pass");
+    const report = answer.result.result as {
+      verb: string; project: { id: string; title: string }; semanticComplete: boolean;
+      items: { nodes: { id: string; isArchived: boolean; content: { kind: string; id: string; repository: { id: string; nameWithOwner: string } };
+        fieldValues: { nodes: { kind: string; valueId: string; field: { id: string }; value: unknown }[]; exhausted: boolean; failureCode: string | null; notRead: boolean } }[];
+        pageCount: number; exhausted: boolean; failureCode: string | null };
+    };
+    assert.equal(report.verb, "project items");
+    assert.equal(report.project.id, fixture.project.id);
+    assert.equal(report.project.title, fixture.project.title);
+    assert.equal(report.semanticComplete, true);
+    assert.equal(report.items.pageCount, 1);
+    assert.equal(report.items.exhausted, true);
+    assert.equal(report.items.failureCode, null);
+    assert.deepEqual(report.items.nodes.map((item) => [item.id, item.isArchived]), [["PVTI_observed_0", false], ["PVTI_observed_1", true]]);
+    for (const [index, item] of report.items.nodes.entries()) {
+      assert.equal(item.content.kind, "issue");
+      assert.equal(item.content.id, `I_observed_${String(index)}`);
+      assert.deepEqual(item.content.repository, { id: "R_observed", nameWithOwner: `${ORG}/${REPO}` });
+      assert.equal(item.fieldValues.exhausted, true);
+      assert.equal(item.fieldValues.failureCode, null);
+      assert.equal(item.fieldValues.notRead, false);
+      assert.equal(item.fieldValues.nodes[0]!.kind, "text");
+      assert.equal(item.fieldValues.nodes[0]!.valueId, `PVTFV_observed_${String(index)}`);
+      assert.equal(item.fieldValues.nodes[0]!.field.id, "F_manual");
+      assert.equal(item.fieldValues.nodes[0]!.value, "Actual native field value", "the value survives the real CLI boundary");
+    }
+    assert.deepEqual(fixture.writes, [], "GraphQL mutations count as writes too");
+    assert.deepEqual(fixture.projects, before);
+    assert.ok(fixture.reads.some((read) => read.kind === "items"));
+    assert.equal(fixture.reads.filter((read) => read.kind === "values").length, 2);
+    assert.ok(fixture.itemScopes.every((scope) => scope.query === "" && [...new Set(scope.archivedStates)].sort().join(",") === "ARCHIVED,NOT_ARCHIVED"));
+    assert.ok(fake.requests.every((request) => request.path === "/graphql" && /^\s*query\b/u.test((request.body as { query: string }).query)));
+    assert.ok(progress.every((line) => !line.includes(process.env[variable]!)), "credentials stay out of progress output");
+  } finally {
+    if (previous === undefined) delete process.env[variable]; else process.env[variable] = previous;
+  }
 });
 
 /** A fake GitHub that answers every kind the declarations use, statefully. */

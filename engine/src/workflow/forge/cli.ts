@@ -9,6 +9,8 @@
  *   harness forge apply (--token-env <VAR> | --token-stdin) [--accept-loosening <kind:scope:key>]…
  *                                                             send the whole plan, tighten first, then verify it
  *   harness forge audit (--token-env <VAR> | --token-stdin)   the plan judged: any drift fails
+ *   harness forge project items --id <nativeID> (--token-env <VAR> | --token-stdin)
+ *                                                             observe membership and values, with explicit unknowns
  *
  * The credential of plan, apply and audit is never an argument or a file:
  * `--token-env` names the environment variable a workflow set (the
@@ -41,6 +43,7 @@ import { repositoryIdentity } from "./repository-identity.ts";
 import { forgeFileSources, syncForgeFiles } from "./generated-files.ts";
 import { githubClient } from "./github.ts";
 import { forgeApply, forgePlan } from "./plan.ts";
+import { readProjectItems } from "./live-state.ts";
 import { maintainerCli, type MaintainerCli } from "./maintainer-cli.ts";
 import type { ForgeCredential, ForgeEndpoint } from "./port.ts";
 
@@ -71,7 +74,7 @@ const CONFIGURED: ForgeCliWiring = Object.freeze({
   appsPage: serveAppsPage,
 });
 
-const USAGE = "harness forge takes: apps manifests [--check] | apps create | apps audit [--role <agent|verifier|door|publisher>]... | plan|audit (--token-env <VAR> | --token-stdin) | apply (--token-env <VAR> | --token-stdin) [--accept-loosening <kind:scope:key>]...";
+const USAGE = "harness forge takes: apps manifests [--check] | apps create | apps audit [--role <agent|verifier|door|publisher>]... | plan|audit (--token-env <VAR> | --token-stdin) | apply (--token-env <VAR> | --token-stdin) [--accept-loosening <kind:scope:key>]... | project items --id <nativeID> (--token-env <VAR> | --token-stdin)";
 
 function usage(): never {
   throw new ForgeError("forge_usage", USAGE, {});
@@ -143,6 +146,17 @@ async function settingsCredential(rest: readonly string[], onProgress: (line: st
   return usage();
 }
 
+/** One explicit existing Project, with the same credential/client/settings owner as the other reads. */
+async function projectItems(rest: readonly string[], onProgress: (line: string) => void, wiring: ForgeCliWiring): Promise<CommandAnswer> {
+  const id = rest[1];
+  if (rest[0] !== "--id" || id === undefined || id.length === 0 || id.trim() !== id) return usage();
+  const credential = await settingsCredential(rest.slice(2), onProgress);
+  const settings = wiring.settings();
+  const context = { client: githubClient(wiring.endpoint(settings), credential), organization: settings.organization, maxPages: settings.request.maxPages };
+  const report = await readProjectItems(context, id, settings.project.title);
+  return { result: wrapResult("forge", deepFreeze({ verb: "project items", ...report }), { status: report.semanticComplete ? "pass" : "fail" }) };
+}
+
 /** `harness forge plan|apply|audit`. */
 async function settingsVerb(root: string, verb: "plan" | "apply" | "audit", rest: readonly string[], onProgress: (line: string) => void, wiring: ForgeCliWiring): Promise<CommandAnswer> {
   const settings = wiring.settings();
@@ -201,6 +215,7 @@ export async function runForgeCli(root: string, argv: readonly string[], onProgr
   if (group === "apps" && verb === "manifests") return appsManifests(root, rest, wiring);
   if (group === "apps" && verb === "create") return appsCreate(root, rest, onProgress, wiring);
   if (group === "apps" && verb === "audit") return appsAudit(rest, wiring);
+  if (group === "project" && verb === "items") return projectItems(rest, onProgress, wiring);
   if (group === "plan" || group === "apply" || group === "audit") return settingsVerb(root, group, argv.slice(1), onProgress, wiring);
   return usage();
 }
