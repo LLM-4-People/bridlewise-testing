@@ -28,13 +28,12 @@ npm --version
 
 ## Prefer a prepared workspace?
 
-[Open in GitHub Codespaces](https://codespaces.new/{{ site.product_repository }}?quickstart=1)
+[Run your own prompt in a private Codespace]({{ '/codespaces/' | relative_url }})
 
 The dev container installs both lockfiles, builds the guardian's native
 dependencies, forwards ports `5173` and `5174`, and still runs the cockpit on
 loopback. It does **not** include a model credential or the development-floor
-corpus. See [Open it in a Codespace]({{ '/codespaces/' | relative_url }}) for
-what it configures and what it deliberately leaves to you. A Codespace consumes
+corpus. A Codespace consumes
 your GitHub plan's included quota; it is not a free hosted deployment.
 
 ## Install
