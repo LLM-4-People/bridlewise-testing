@@ -7,6 +7,10 @@ single call.
 
 ## What each file does
 
+- `agents.ts` — agent orchestration controls, including concurrency, alignment monitoring and conflicting-edit detection.
+- `harness-commands.ts` — maintenance subprocess, retry, lock and evaluation timing bounds.
+- `test-execution.ts` — test runner bounds and read-only suite-budget signals.
+- `workspace-git.ts` — Git operation bounds, its executable signal and the installed checkout-state source.
 - `awareness.ts`, `artifacts.ts`, `bias.ts`, `context.ts`, `dedup.ts`, `editor.ts`,
   `graph.ts`, `hallucination.ts`, `intelligence.ts`, `learning.ts`, `mcp.ts`,
   `memory.ts`, `privacy.ts`, `quality.ts`, `safety.ts`, `search.ts`, `tools.ts`

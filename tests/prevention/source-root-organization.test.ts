@@ -34,13 +34,15 @@
  * differs from the folder's real file set is RED in both directions.
  */
 import { describe, expect, test } from "vitest";
-import { existsSync, readdirSync, lstatSync } from "node:fs";
+import { existsSync, readdirSync, lstatSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { codeStructureOnly, read } from "../helpers/source-scan.ts";
 import { lexSpans } from "../../engine/scripts/verification/source-view.ts";
 import { modulePath, modulePathMatching } from "../helpers/module-resolver.ts";
 import { presentTrackedFiles } from "../../engine/src/git/repository-ownership.ts";
 import { promotionView } from "../helpers/promotion-view.ts";
+import { parseProse, type InlineNode, type MdBlock } from "../../shared/markdown.ts";
+import { createTempDir } from "../helpers/temp-dir.ts";
 
 const REPO = process.cwd();
 
@@ -142,7 +144,7 @@ function sourceExtsFor(_root: string): RegExp {
  * because both read the one answer.
  */
 function censusRoots(): readonly RootSpec[] {
-  const productRoots = PRODUCT_ROOTS.map(({ root, sourceExts }) => ({ root, sourceExts }));
+  const productRoots = PRODUCT_ROOTS.map(({ root }) => ({ root, sourceExts: sourceExtsFor(root) }));
   const productRootSet = new Set(productRoots.map((r) => r.root));
   // The freshness census roots are the product roots PLUS the dev-documented
   // roots — the SAME dev-documented derivation the has-a-README subject census
@@ -441,16 +443,61 @@ function folderSourceFilesForDir(dir: string, sourceExts: RegExp): string[] {
     .sort();
 }
 
-/** The file names a README documents, parsed from its `- \`name.ts\`` entries. */
-function readmeNamedFiles(readmeAbs: string): string[] {
-  // The shared single-owner reader, not a local readFileSync, so the read goes
-  // through the one utility the suite sanctions for reading source bytes.
-  const text = read(relative(REPO, readmeAbs).split(sep).join("/"));
+/** The leading filename labels of real Markdown list items, including wrapped groups. */
+function readmeNamedFiles(blocks: readonly MdBlock[]): string[] {
   const names = new Set<string>();
-  for (const m of text.matchAll(/^\s*-\s+`([^`]+\.(?:ts|mts|cts|mjs|d\.ts|svelte))`/gm)) {
-    names.add(m[1]!);
-  }
+  // A comma-separated label may wrap onto the item's paragraph continuation.
+  // Description text closes the label permanently: a later inline citation
+  // does not claim another file belongs to this folder.
+  const takeLabel = (nodes: readonly InlineNode[], continuing: boolean): boolean => {
+    let named = continuing;
+    let wrapped = false;
+    for (const node of nodes) {
+      if (node.type === "code" && README_SOURCE_EXTS.test(node.code)) {
+        names.add(node.code);
+        named = true;
+        wrapped = false;
+      } else if (node.type === "text" && named && /^[\s,]*(?:and[\s,]*)?$/u.test(node.text)) {
+        wrapped = /,|\band\b/u.test(node.text);
+      } else return false;
+    }
+    return wrapped;
+  };
+  const visit = (parts: readonly MdBlock[]): void => {
+    for (const block of parts) {
+      if (block.type !== "list") continue;
+      for (const item of block.items) {
+        let wrapped = takeLabel(item.children, false);
+        for (const part of item.subBlocks) {
+          if (!wrapped || part.type !== "paragraph") break;
+          wrapped = takeLabel(part.children, true);
+        }
+        visit(item.subBlocks);
+      }
+    }
+  };
+  visit(blocks);
   return [...names].sort();
+}
+
+/** One README/file verdict, shared by the real census and its planted controls. */
+function readmeFileDrift(text: string, files: readonly string[]): Readonly<{ stale: readonly string[]; missing: readonly string[] }> {
+  const blocks = parseProse(text);
+  const named = new Set(readmeNamedFiles(blocks));
+  const real = new Set(files);
+  // This existing section title declares a maintained complete list. Ask the
+  // shared Markdown grammar: a heading quoted inside a fence is an example,
+  // not a declaration that changes a narrative README's intent.
+  const completeList = blocks.some((block) => block.type === "heading" && block.level === 2 &&
+    block.children.length === 1 && block.children[0]?.type === "text" && block.children[0].text.trim() === "What each file does");
+  const stale = [...named].filter((file) => !real.has(file));
+  // Preserve the existing completeness rule for unmarked lists. An explicit
+  // complete list also stays complete when additions outnumber its old names,
+  // or when all its names disappear; its declaration cannot shrink with a
+  // denominator computed from the very omissions the guard must catch.
+  const missing = real.size > 0 && (completeList || named.size * 2 >= real.size)
+    ? [...real].filter((file) => !named.has(file)) : [];
+  return { stale, missing };
 }
 
 /** The subsystem folders that actually exist under a root on THIS branch's
@@ -664,6 +711,59 @@ describe("source-root organization — every domain folder has a README", () => 
 });
 
 describe("source-root organization — README freshness (deny-by-default)", () => {
+  const sources = Array.from({ length: 7 }, (_, index) => `module-${index + 1}.ts`);
+  const entries = (files: readonly string[]): string => files.map((file) => "- `" + file + "` — a source module.").join("\n");
+  const declared = (files: readonly string[]): string => "# A documented domain\n\nIts files share one purpose.\n\n## What each file does\n\n" + entries(files);
+  const narrative = (files: readonly string[]): string => "# A narrative contract\n\nOnly the key modules are named here.\n\n" + entries(files);
+  const noDrift = { stale: [], missing: [] };
+  test.each([
+    { name: "a declared 3-of-7 list cannot become prose after four additions", text: declared(sources.slice(0, 3)), files: sources, expected: { stale: [], missing: sources.slice(3) } },
+    { name: "a declared complete 7-of-7 list passes", text: declared(sources), files: sources, expected: noDrift },
+    { name: "a declared empty list cannot hide all seven real files", text: declared([]), files: sources, expected: { stale: [], missing: sources } },
+    { name: "a narrative README may name only its three key modules", text: narrative(sources.slice(0, 3)), files: sources, expected: noDrift },
+    { name: "a narrative README still refuses a named deleted module", text: narrative([sources[0]!, "deleted.ts"]), files: sources, expected: { stale: ["deleted.ts"], missing: [] } },
+    { name: "a declared list still refuses a named deleted module", text: declared([...sources, "deleted.ts"]), files: sources, expected: { stale: ["deleted.ts"], missing: [] } },
+    { name: "a fenced heading example cannot declare narrative completeness", text: narrative(sources.slice(0, 3)) + "\n\n```md\n## What each file does\n```\n", files: sources, expected: noDrift },
+    { name: "an inline heading example cannot declare narrative completeness", text: narrative(sources.slice(0, 3)) + "\n\nUse `## What each file does` for a maintained file list.\n", files: sources, expected: noDrift },
+    { name: "an unmarked half-populated list retains the existing completeness refusal", text: narrative(sources.slice(0, 3)), files: sources.slice(0, 6), expected: { stale: [], missing: sources.slice(3, 6) } },
+    { name: "a comma-separated filename group names every file", text: declared([]) + "- " + sources.map((file) => "`" + file + "`").join(", ") + " — the grouped sources.\n", files: sources, expected: noDrift },
+    { name: "a filename group retains its labels across wrapped lines", text: declared([]) + "- " + sources.slice(0, 2).map((file) => "`" + file + "`").join(", ") + ",\n  " + sources.slice(2, 5).map((file) => "`" + file + "`").join(", ") + ",\n  " + sources.slice(5).map((file) => "`" + file + "`").join(", ") + " — the grouped sources.\n", files: sources, expected: noDrift },
+    { name: "description and later paragraph citations cannot restart a closed filename label", text: declared(sources).replace(" — a source module.", " — compares with `inline-example.ts`.\n\n  `later-example.ts` is only a citation."), files: sources, expected: noDrift },
+    { name: "a fenced filename bullet is an example rather than a file claim", text: declared(sources) + "\n\n```md\n- `deleted.ts` — an example.\n```\n", files: sources, expected: noDrift },
+    { name: "a blockquoted filename bullet is an example rather than a file claim", text: declared(sources) + "\n\n> - `quoted-example.ts` — an example.\n", files: sources, expected: noDrift },
+  ])("$name", ({ text, files, expected }) => {
+    expect(readmeFileDrift(text, files)).toEqual(expected);
+  });
+
+  test("the README census retains declaration and module fixtures in every source root", () => {
+    const fixtureSources = ["e2e-runner.d.mts", "ordinary.mjs"];
+    const fixtureDir = createTempDir("readme-census-source-shapes");
+    for (const file of fixtureSources) {
+      writeFileSync(join(fixtureDir, file), "export {};\n", { mode: 0o600 });
+    }
+    writeFileSync(join(fixtureDir, "ignored.json"), "{}\n", { mode: 0o600 });
+    const fixturePath = relative(REPO, fixtureDir).split(sep).join("/");
+    const complete = declared(fixtureSources);
+    const incomplete = declared(fixtureSources.slice(0, 1));
+    const roots = censusRootsMemo();
+    expect(roots.length, "the README census must exercise a real source-root population").toBeGreaterThan(0);
+    expect(roots.map(({ root }) => root), "the README census must retain every product root")
+      .toEqual(expect.arrayContaining(PRODUCT_ROOTS.map(({ root }) => root)));
+
+    for (const { root, sourceExts } of roots) {
+      const files = folderSourceFilesForDir(fixturePath, sourceExts);
+      expect({
+        files,
+        complete: readmeFileDrift(complete, files),
+        incomplete: readmeFileDrift(incomplete, files),
+      }, `${root}/ census filtering must agree with its README file claims`).toEqual({
+        files: fixtureSources,
+        complete: noDrift,
+        incomplete: { stale: [], missing: fixtureSources.slice(1) },
+      });
+    }
+  });
+
   // The freshness census is the DERIVED root set — the product roots plus the
   // documented development (test) trees — so a folder the has-a-README census
   // requires a README for is held to the freshness rule here by construction.
@@ -680,27 +780,12 @@ describe("source-root organization — README freshness (deny-by-default)", () =
       for (const dir of covered) {
         const readmeAbs = join(REPO, dir, "README.md");
         if (!existsSync(readmeAbs)) continue; // the has-a-README arm reports this
-        const named = new Set(readmeNamedFiles(readmeAbs));
-        const real = new Set(folderSourceFilesForDir(dir, sourceExts));
-        // Staleness binds EVERY README: a file a README names must exist, or
-        // the README points at a deleted file — a lie in both a file-list and
-        // a prose-contract README.
-        for (const f of named) if (!real.has(f)) stale.push(`${dir}/${f}`);
-        // Completeness (every real file must be named) binds only a README
-        // that IS a per-file list — one that already enumerates the bulk of
-        // the folder's source files. A README whose bullets name a small
-        // minority of the files is a prose contract that mentions its key
-        // sources inline (the verification/evidence trees describe the
-        // contract, not the file set); forcing it to enumerate every file is
-        // not its job and would manufacture red on a contract that is honest.
-        // The signature: when the named set covers at least half the real
-        // files, the README is a file list and must be complete; below that it
-        // is prose, and only staleness (above) binds it. A folder with no
-        // source files at all is a container (its README documents subfolders)
-        // and is exempt either way.
-        if (real.size > 0 && named.size * 2 >= real.size) {
-          for (const f of real) if (!named.has(f)) missing.push(`${dir}/${f}`);
-        }
+        // Read through the shared source reader once; the pure verdict below
+        // is the same owner exercised by the declared-list regression cases.
+        const text = read(relative(REPO, readmeAbs).split(sep).join("/"));
+        const drift = readmeFileDrift(text, folderSourceFilesForDir(dir, sourceExts));
+        stale.push(...drift.stale.map((file) => `${dir}/${file}`));
+        missing.push(...drift.missing.map((file) => `${dir}/${file}`));
       }
       expect(
         { stale, missing },
