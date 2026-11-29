@@ -27,6 +27,7 @@ import { createOwnedTemporaryDirectory, PRIVATE_STATE_FILE_MODE, privateStateDir
 import { floorKeepOutVerdict } from "./self-protection/keep-out.ts";
 import { configuredTemporaryDirectories, userCacheFolder } from "./user-folders.ts";
 import { sqliteCompanionPaths } from "./database-files.ts";
+import { hasSecondName } from "./link-containment.ts";
 
 export type TemporaryRootHeadroom = Readonly<{
   root: string;
@@ -170,7 +171,7 @@ export function admitPrivateStorageFile(path: string, create: boolean = false): 
       }
     }
     const stat = lstatSync(child, { throwIfNoEntry: false });
-    if (stat !== undefined && (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o077) !== 0 || (process.getuid !== undefined && stat.uid !== process.getuid()))) {
+    if (stat !== undefined && (!stat.isFile() || hasSecondName(stat.nlink) || (stat.mode & 0o077) !== 0 || (process.getuid !== undefined && stat.uid !== process.getuid()))) {
       throw new SecurityError("Private storage must be a private regular file with one link, owned by this user.", "private_storage_file_unsafe");
     }
     return resolveLocation(child);
