@@ -15,7 +15,7 @@ const REPOSITORY_URL_INPUT = "{{ site.repository_url }}";
 // This binds the documentation's declared URL input to an owned local source.
 // It tests the actual documented commands with native Git, not Liquid/Jekyll
 // rendering. No installation or later command in the code block is executed.
-for (const sourceName of ["bridlewise-testing.git", "renamed-harness.git", "bridlewise.git"]) {
+for (const sourceName of ["example-source.git", "renamed-harness.git", "bridlewise.git"]) {
   test(`the quickstart clone and cd reach the cloned commit from ${sourceName}`, () => {
     const blocks = parseProse(readFileSync(join(ROOT, "docs/quickstart.md"), "utf8"));
     const installs = blocks.filter((block) => block.type === "code" && shellCommands(block.code).some((command) => {
