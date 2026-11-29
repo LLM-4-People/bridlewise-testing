@@ -16,7 +16,7 @@ This is a gap register, not a roadmap promise. Every item below is known, stated
 | [Pre-admission](#1-pre-admission) | The readiness receipt says no; interactive capabilities are denied by the root policy | Open, by design for the preview |
 | [No security audit](#2-no-security-audit) | No independent assurance; unknown vulnerabilities may remain | Open |
 | [Full corpus not published](#3-full-corpus-not-published) | The complete engine suite is not reproducible from a fresh clone | By design for now |
-| [Dependency alerts can return](#4-dependency-alerts-can-return) | New advisories can reopen the queue at any time | Closed for the current lockfiles |
+| [Dependency alerts can return](#4-dependency-alerts-can-return) | New advisories can reopen the queue at any time | Review the current lockfiles |
 | [CodeQL findings](#5-codeql-findings) | Static-analysis findings need review; test-only and false positives must not hide a real one | Closed for the current analysis |
 | [Linux-only confinement](#6-linux-only-confinement) | No OS-level filesystem boundary on macOS or Windows | By design |
 | [Provider coverage](#7-provider-coverage) | Only OpenAI-style protocols are verified; native Anthropic and Gemini adapters are not | Partial |
@@ -68,7 +68,7 @@ Read the capability decisions, not just the boolean. Use a disposable copy. Trea
 
 **Mitigation.** Re-run `npm audit` and `npm --prefix engine audit` after installing. Inspect the [Dependabot queue]({{ site.repository_url }}/security). Do not deploy the preview. If you build on it, update and test the dependency yourself, and record what you changed.
 
-**Status:** Closed for the current lockfiles. The Dependabot queue reported **0 open alerts**, and every audit tree reports 0 vulnerabilities. New advisories can reopen the queue; this is not a permanent clean bill.
+**Status:** The October audit recorded zero findings for that snapshot. The [dependency triage issue][repo:issues/937] tracks current lockfiles and outstanding work.
 
 ## 5. CodeQL findings
 
@@ -132,16 +132,14 @@ Read the capability decisions, not just the boolean. Use a disposable copy. Trea
 
 ## Tracked work
 
-The public queue is part of the record. These issues are scoped, labeled, and open for contribution:
+- [Document every typed refusal with a reproduction][repo:issues/933]. The catalog should connect each code to its trigger, remedy and a reproducible example.
+- [Check heading anchors in the preview’s docs gate][preview:issues/11]. The development checker already validates heading fragments. The preview still skips them.
+- [Exercise a second provider through the Chat Completions adapter][repo:issues/936]. The existing stream fixtures cover text and tool calls. The issue also asks for adapter-level failure behavior and contributor documentation.
+- [Triage dependency alerts and record each disposition][repo:issues/937]. Record production and development findings against the affected lockfile and verify each update.
+- [Restore or explicitly refuse the missing inventory-test-run fixture][repo:issues/9].
+- [Give the development docs link checker a failure fixture][repo:issues/10]. This issue tracks the command’s exit status and the location it reports.
 
-- [Document every typed refusal with a reproduction]({{ site.repository_url }}/issues/10) — the refusal surface needs a single table.
-- [Add anchor and external-link checks to the docs gate]({{ site.repository_url }}/issues/11) — the current checker resolves files, not headings.
-- [Add a Chat Completions conformance fixture]({{ site.repository_url }}/issues/12) — provider coverage is narrow.
-- [Triage the dependency alerts and record each disposition]({{ site.repository_url }}/issues/13) — audited trees are clean; the queue needs a durable account.
-- [Restore or explicitly refuse the missing inventory-test-run fixture]({{ site.repository_url }}/issues/9) — a public test should not fail with `ERR_MODULE_NOT_FOUND`.
-- [Give the docs link checker a failure fixture]({{ site.repository_url }}/issues/10) — a gate that has never failed is not evidence.
-
-An issue is a finding with an owner-shaped next step, not a promise. The [milestone]({{ site.repository_url }}/milestone/1) is `v0.0.3-preview`.
+The historical preview issues belong to the [v0.0.2-preview milestone][preview:milestone/1].
 
 ## What is not on this list
 
@@ -150,3 +148,13 @@ This register does not include private vulnerability reports, undisclosed findin
 If you find a gap that is not here, open a reproducible issue with the revision, environment, command, and typed error — after removing secrets and private code. Use the [issue list]({{ site.repository_url }}/issues) and the [bug template]({{ site.repository_url }}/issues/new/choose). Security reports belong in the private channel described in [SECURITY.md](../SECURITY.md), not in a public issue.
 
 The honest summary: the machinery is real, the record is real, and the assurance is incomplete. Treat the preview accordingly.
+
+<!-- BEGIN GENERATED: repository links, from the repository identity (harness sync; engine/src/workflow/forge/repository-identity.ts) -->
+[preview:issues/11]: https://github.com/LLM-4-People/bridlewise/issues/11
+[preview:milestone/1]: https://github.com/LLM-4-People/bridlewise/milestone/1
+[repo:issues/10]: https://github.com/LLM-4-People/bridlewise-testing/issues/10
+[repo:issues/9]: https://github.com/LLM-4-People/bridlewise-testing/issues/9
+[repo:issues/933]: https://github.com/LLM-4-People/bridlewise-testing/issues/933
+[repo:issues/936]: https://github.com/LLM-4-People/bridlewise-testing/issues/936
+[repo:issues/937]: https://github.com/LLM-4-People/bridlewise-testing/issues/937
+<!-- END GENERATED: repository links -->
