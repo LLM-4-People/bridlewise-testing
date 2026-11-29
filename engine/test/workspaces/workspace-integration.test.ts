@@ -9,6 +9,7 @@ import test from "node:test";
 import { HarnessError } from "../../src/kernel/errors.ts";
 import { sha256 } from "../../src/kernel/integrity.ts";
 import { ROOT_POLICY } from "../../src/kernel/root-policy.ts";
+import { indexFilePath } from "../../src/git/repository-ownership.ts";
 import { landCommit } from "../../src/workflow/tree-landing.ts";
 import { WEB_RUN_HISTORY_PATH, suiteLedgerPaths, type SuiteLedgerName } from "../../src/shared/run-history.ts";
 import { DECISION_INDEX } from "../../src/kernel/verification-paths.ts";
@@ -1687,3 +1688,32 @@ test("the land's TORN completion keeps the config's 0600: the holder's disk alre
   assert.equal(rawGit(root, ["rev-parse", "HEAD"]), commit);
   assert.equal(statSync(join(root, configFile)).mode & 0o777, 0o600, "the completion settles the config's mode");
 });
+
+
+for (const mode of ["feature", "overlay", "read-only"] as const) {
+  test(`timeline-sensitive create ${mode} is refused before reservation, snapshot, worktree or setup`, async () => {
+    const { root } = initTempRepo(`ws-timeline-admit-${mode}`);
+    const workspaceRoot = mkWorkspaceTempDir(`ws-timeline-admit-${mode}-wt`);
+    writeFile(root, "src/pending.ts", "export const pending = true;\n");
+    const commands = makeFakeCommands();
+    const timeline = createWorkspaceTimelineHooks(registryOf(root));
+    const config = makeTestConfig(workspaceRoot, { phases: { setup: ["unit"], validate: ["unit"], regenerate: ["regen"], merge: ["suite"] } });
+    const { manager } = makeManager(root, { config, commands, timeline });
+    const before = {
+      refs: rawGit(root, ["for-each-ref", "--format=%(refname):%(objectname)"]),
+      worktrees: rawGit(root, ["worktree", "list", "--porcelain"]),
+      index: readFileSync(indexFilePath(root, "directory")),
+      pending: readFileSync(join(root, "src/pending.ts")),
+      records: manager.list(),
+    };
+    // Synthetic known-format credential, never a real credential or a name exemption.
+    const agentName = "agent-gh" + "p_" + "Ab1".repeat(12);
+    await assert.rejects(() => manager.create({ agentName, mode, writeSet: mode === "read-only" ? [] : ["src"] }), throwsCode("timeline_sensitive_identifier"));
+    const observedEffects = { states: manager.list().map((record) => record.state), commands: commands.calls.map((command) => command.name) };
+    assert.deepEqual(observedEffects, { states: [], commands: [] }, "timeline-create-effects " + JSON.stringify(observedEffects));
+    assert.equal(rawGit(root, ["for-each-ref", "--format=%(refname):%(objectname)"]), before.refs);
+    assert.equal(rawGit(root, ["worktree", "list", "--porcelain"]), before.worktrees);
+    assert.deepEqual(readFileSync(indexFilePath(root, "directory")), before.index);
+    assert.deepEqual(readFileSync(join(root, "src/pending.ts")), before.pending);
+  });
+}
