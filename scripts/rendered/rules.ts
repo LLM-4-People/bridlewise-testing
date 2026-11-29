@@ -574,10 +574,26 @@ function judgeJudgeable(args: { input: Record<string, never>; surface: Surface; 
 }
 
 /** The page fits its viewport: nothing scrolls sideways (judged on the page's own document). */
-function judgeNoSidewaysScroll(args: { input: Record<string, never>; surface: Surface; top: boolean; record: Recorded | null }): string[] {
+function judgeNoSidewaysScroll(args: { input: Record<string, never>; surface: Surface; top: boolean; record: Recorded | null }, kit: Kit): string[] {
   if (!args.top) return [];
   const wide = document.documentElement.scrollWidth;
-  return wide > window.innerWidth ? [`the page scrolls sideways (${wide}px wide in a ${window.innerWidth}px viewport)`] : [];
+  const findings = wide > window.innerWidth ? [`the page scrolls sideways (${wide}px wide in a ${window.innerWidth}px viewport)`] : [];
+  for (const block of document.querySelectorAll(".doc table, .doc .language-bash pre")) {
+    if (block.clientWidth > 0 && block.scrollWidth > block.clientWidth) {
+      findings.push(`${kit.describe(block)} needs horizontal scrolling to read (${block.scrollWidth}px in ${block.clientWidth}px)`);
+    }
+    if (block.tagName !== "PRE") continue;
+    const code = block.querySelector("code");
+    const copy = block.querySelector(".copy-code");
+    if (!code || !copy) continue;
+    const button = copy.getBoundingClientRect();
+    const text = document.createRange();
+    text.selectNodeContents(code);
+    if ([...text.getClientRects()].some((line) => line.left < button.right && line.right > button.left && line.top < button.bottom && line.bottom > button.top)) {
+      findings.push(`${kit.describe(block)} has shell text under its Copy button`);
+    }
+  }
+  return findings;
 }
 
 /** The page's own layout shifts stay within the budget (judge.ts counts them, never its own viewport and media changes). */
@@ -800,7 +816,7 @@ export const RENDERED_RULES: readonly RenderedRule[] = [
   {
     kind: "page",
     id: "no-sideways-scroll",
-    holds: "The page fits every viewport it is judged at: nothing scrolls sideways.",
+    holds: "The page, prose tables and shell commands fit each judged viewport, and the Copy control leaves command text visible.",
     surfaces: ["site"],
     pending: { cockpit: "the cockpit's views are not yet judged for sideways scroll; its owner adds \"cockpit\" here when they are" },
     input: () => ({}),
