@@ -2,7 +2,7 @@
 import { vi, describe, test, expect, beforeAll, afterAll } from "vitest";
 import { homedir } from "node:os";
 import { mkdirSync, writeFileSync, chmodSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createTempDir } from "../helpers/temp-dir.ts";
 
 /**
@@ -28,6 +28,7 @@ await vi.hoisted(async () => {
   process.env.HARNESS_WEB_PROJECT_ROOT = createTempDir("ch-fs-route-");
 });
 
+import { resetServerConfig } from "../../server/kernel/config.ts";
 import { registerFilesystemRoutes } from "../../server/routes/filesystem.ts";
 import { createTestUser } from "../helpers/multi-user.ts";
 import { startHttpTestServer, type HttpTestServer } from "../helpers/http-server.ts";
@@ -153,6 +154,26 @@ describe("filesystem route: /api/filesystem/roots", () => {
     const server = result.roots.find((r) => r.path === tmpRoot);
     expect(server, "server root is the overridden harness").toBeDefined();
     expect(server).toMatchObject({ restriction: expect.stringMatching(/harness/i) });
+  });
+
+  test("a configured project root is offered directly without opening its parent for browsing", async () => {
+    const project = createTempDir("picker-project-");
+    const sibling = createTempDir("picker-sibling-");
+    const child = join(project, "src");
+    mkdirSync(child);
+    resetServerConfig({ ...process.env, HARNESS_WEB_ALLOWED_ROOTS: [project, project].join(",") });
+    try {
+      const offered = await req("GET", "/api/filesystem/roots");
+      expect(offered.status).toBe(200);
+      expect(offered.json).toEqual({ roots: [expect.objectContaining({ path: project, label: project })] });
+      const list = (path: string) => req("GET", "/api/filesystem/list?path=" + encodeURIComponent(path));
+      expect(await list(project)).toMatchObject({ status: 200, json: { parent: null } });
+      expect(await list(child)).toMatchObject({ status: 200, json: { parent: project } });
+      expect((await list(dirname(project))).status).toBe(403);
+      expect((await list(sibling)).status).toBe(403);
+    } finally {
+      resetServerConfig();
+    }
   });
 
   test("roots are de-duplicated by path", async () => {

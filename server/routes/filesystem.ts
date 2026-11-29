@@ -14,7 +14,7 @@
  * 400 → path missing / not a directory / contains null bytes
  * 404 → path does not exist
  * 500 → unexpected I/O error
- * GET /api/filesystem/roots — the default browsing roots
+ * GET /api/filesystem/roots — the configured browsing roots or local defaults
  * 200 → { roots: [{label, path}] }
  *
  * Security:
@@ -107,13 +107,17 @@ function safeStat(absPath: string): { isDir: boolean; accessible: boolean } | nu
   }
 }
 
-/** Build the default browsing roots (home + server CWD). */
+/** Offer configured browse roots, falling back to home and the server root in local development. */
 function buildRoots(): readonly RootEntry[] {
-  const roots: RootEntry[] = [];
-  const home = homedir();
-  if (home.length > 0) roots.push({ label: "Home", path: home });
-  roots.push({ label: "Server root", path: serverConfig.projectRoot });
-  // De-duplicate by path (home == projectRoot is common in dev).
+  const roots: RootEntry[] = serverConfig.allowedProjectRoots.map((root) => {
+    const path = resolve(root);
+    return { label: path, path };
+  });
+  if (roots.length === 0) {
+    const home = homedir();
+    if (home.length > 0) roots.push({ label: "Home", path: home });
+    roots.push({ label: "Server root", path: serverConfig.projectRoot });
+  }
   const seen = new Set<string>();
   const refusal = projectRootRefusals();
   return roots
@@ -153,10 +157,10 @@ export function registerFilesystemRoutes(router: Router, db: AsyncDbClient): voi
     if (!stat.isDir) {
       throw new BadRequestError(`Path is not a directory: ${abs}`, "not_a_directory");
     }
+    const parentPath = dirname(abs);
+    const parent = parentPath !== abs && isWithinAllowedRoots(parentPath) ? parentPath : null;
     if (!stat.accessible) {
       // The directory exists but the server process cannot read it.
-      const parentPath = dirname(abs);
-      const parent = parentPath !== abs ? parentPath : null;
       sendJson(ctx.res, {
         path: abs,
         parent,
@@ -182,7 +186,7 @@ export function registerFilesystemRoutes(router: Router, db: AsyncDbClient): voi
       if (code === "EACCES" || code === "EPERM") {
         sendJson(ctx.res, {
           path: abs,
-          parent: dirname(abs) !== abs ? dirname(abs) : null,
+          parent,
           entries: [],
           accessible: false,
         } satisfies ListResponse);
@@ -204,8 +208,6 @@ export function registerFilesystemRoutes(router: Router, db: AsyncDbClient): voi
         : { name, path: childPath, accessible };
     });
 
-    const parentPath = dirname(abs);
-    const parent = parentPath !== abs ? parentPath : null;
     const restriction = refusal(abs) ?? undefined;
 
     sendJson(ctx.res, {
