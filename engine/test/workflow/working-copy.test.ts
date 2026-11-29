@@ -14,7 +14,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 
 import { pathToFileURL } from "node:url";
 
@@ -25,8 +25,10 @@ import { ROOT_POLICY } from "../../src/kernel/root-policy.ts";
 import { InputError } from "../../src/kernel/errors.ts";
 import { createWorkingCopy, refreshWorkingCopy, snapshotWorkingTree, stageInCopy, workingCopyDifferences } from "../../src/git/working-copy.ts";
 import { STATE_DIRECTORY_NAME } from "../../src/kernel/product-identity.ts";
-import { assertCheckoutSetupPrerequisite, checkoutCommandRunner, commandFailureClass, commandsRun, gateLogDirectory, owedSetup, prepareCheckout, rerunChangedSetup, runCheckoutCommand, runCheckoutPhase, unconsumedCommands, type CheckoutCommandRunner, type CommandRetryPolicy } from "../../src/workflow/checkout-setup.ts";
+import { assertCheckoutSetupPrerequisite, checkoutCommandRunner, commandFailureClass, configuredCheckoutCommandRunner, commandsRun, gateLogDirectory, owedSetup, prepareCheckout, rerunChangedSetup, runCheckoutCommand, runCheckoutPhase, unconsumedCommands, type CheckoutCommandRunner, type CommandRetryPolicy } from "../../src/workflow/checkout-setup.ts";
 import { convergenceReport, convergeUntilStable } from "../../src/workflow/checkout-setup.ts";
+import { firstOutcomeFixtureCommand, runCancelledCheckoutScenario } from "./checkout-cancellation.ts";
+import { commandRetryPolicy } from "../../src/workflow/workflow-config.ts";
 import { ensureTestProcessSupervisor } from "../../guardian/build.ts";
 import { createRepositoryWorkingCopy, removeRepositoryLocalTemporaryDirectory, TEST_REPOSITORY_ROOT } from "../support/repository-local-temporary.ts";
 import { createTempDir } from "../support/temp-dir.ts";
@@ -449,67 +451,106 @@ test("the command runner's classes: the environment's ending (a ceiling, a signa
   assert.equal("failure" in passing, false, "only a failed step carries a class");
 });
 
-test("the command runner's retries: an errored run is retried with a doubling backoff and stops at the first success; a failed run is never retried", async () => {
-  const root = gateRoot("checkout-command-retries-");
-  // Errors (npm reporting a network reset) until its third attempt.
-  const flaky = { cwd: ".", ledger: "web" as const, argv: [process.execPath, "-e", `const fs=require('node:fs');const n=Number(fs.existsSync('n')?fs.readFileSync('n','utf8'):0)+1;fs.writeFileSync('n',String(n));fs.appendFileSync('invocations',String(process.env[${JSON.stringify(QUALIFICATION_INVOCATION_ENV)}])+'\\n');if(n<3){console.error('npm error code ECONNRESET');process.exit(1)}`], timeoutMs: 30_000 };
+/** Keep deliberate baseline retry diagnostics in the existing collecting owner and normal stdout diagnostics. */
+function firstOutcomeWorkflowDiagnostics(t: TestContext) {
+  resetDebugSystem();
+  const sink = createCollectingSink();
+  configureDebugSystem({ ...DEBUG_CONFIG_DEFAULTS, enabled: true, level: "info", categories: ["workflow"], sinks: { enabledSinks: ["collecting"] } }, [sink]);
+  t.after(() => {
+    const events = sink.events.filter((event) => event.category === "workflow");
+    if (events.length > 0) t.diagnostic(JSON.stringify({ firstOutcomeWorkflowEvents: events }));
+    resetDebugSystem();
+  });
+  return sink;
+}
+
+test("the command runner preserves its first environmental failure even when a later invocation would pass", async (t) => {
+  firstOutcomeWorkflowDiagnostics(t);
+  const root = gateRoot("checkout-command-first-outcome-");
+  const command = { ...firstOutcomeFixtureCommand("environmental"), ledger: "web" as const };
   const waits: number[] = [];
-  const recovered = await runCheckoutCommand(root, "flaky", flaky, supervisedRunner({ retries: 3, backoffMs: 5, sleep: async (ms) => { waits.push(ms); } }));
-  assert.equal(recovered.status, "pass");
-  assert.deepEqual(waits, [5, 10]);
-  assert.equal(readFileSync(join(root, "n"), "utf8"), "3");
-  const invocations = readFileSync(join(root, "invocations"), "utf8").trim().split("\n");
-  assert.equal(invocations.length, 3);
-  assert.equal(new Set(invocations).size, 3, "each physical retry gets a new private correlation token");
-  for (const invocation of invocations) assert.equal(qualificationInvocation({ [QUALIFICATION_INVOCATION_ENV]: invocation }), invocation);
-  assert.equal(recovered.evidence?.invocationId, invocations.at(-1), "only the final actual attempt supplies current evidence");
-  assert.equal(recovered.evidence?.terminal?.ending, "exited");
-  assert.equal(recovered.evidence?.terminal?.outputComplete, true);
-  assert.equal(recovered.evidence?.terminal?.supervision?.noOwnedChildren, true);
-  assert.deepEqual(recovered.evidence?.terminal?.supervision?.killed, []);
-  const failing = { cwd: ".", argv: [process.execPath, "-e", "const fs=require('node:fs');fs.appendFileSync('f','x');process.exit(2)"], timeoutMs: 30_000 };
-  const failed = await runCheckoutCommand(root, "failing", failing, supervisedRunner({ retries: 3, backoffMs: 5, sleep: async () => { assert.fail("a failure is never retried"); } }));
+  const runner = supervisedRunner({ retries: 2, backoffMs: 5, sleep: async (ms) => { waits.push(ms); } });
+  const first = await runCheckoutCommand(root, "first", command, runner);
+  assert.equal(first.status, "fail");
+  assert.equal(first.failure, "errored");
+  assert.equal(first.evidence?.attempts, 1);
+  assert.equal(readFileSync(join(root, "n"), "utf8"), "1");
+  assert.deepEqual(waits, []);
+  const invocation = first.evidence?.invocationId;
+  assert.ok(invocation !== undefined);
+  assert.equal(qualificationInvocation({ [QUALIFICATION_INVOCATION_ENV]: invocation }), invocation);
+  assert.equal(first.evidence?.terminal?.ending, "exited");
+  assert.equal(first.evidence?.terminal?.exitCode, 1);
+  assert.equal(first.evidence?.terminal?.outputComplete, true);
+  assert.equal(first.evidence?.terminal?.supervision?.noOwnedChildren, true);
+  assert.deepEqual(first.evidence?.terminal?.supervision?.killed, []);
+  const original = JSON.stringify(first);
+  const later = await runCheckoutCommand(root, "distinct-control", command, runner);
+  assert.equal(later.status, "pass", "separate fixture invocation proves the concealed-success counterexample");
+  assert.equal(later.evidence?.attempts, 1);
+  assert.equal(JSON.stringify(first), original, "a later success never replaces first-invocation evidence");
+  const failed = await runCheckoutCommand(root, "failing", firstOutcomeFixtureCommand("failed"), runner);
   assert.equal(failed.failure, "failed");
+  assert.equal(failed.evidence?.attempts, 1);
   assert.equal(readFileSync(join(root, "f"), "utf8"), "x");
 });
 
-test("M4: the runner logs every attempt once (its class, ending, exit, duration, load) and every retry wait, through the central logger", async (t) => {
-  resetDebugSystem();
-  t.after(resetDebugSystem);
-  const sink = createCollectingSink();
-  configureDebugSystem({ ...DEBUG_CONFIG_DEFAULTS, enabled: true, level: "info", categories: ["workflow"], sinks: { enabledSinks: ["collecting"] } }, [sink]);
+test("M4: the runner logs the first outcome once with its original class and ending, without a retry wait", async (t) => {
+  const sink = firstOutcomeWorkflowDiagnostics(t);
   const root = gateRoot("checkout-command-logged-");
-  const flaky = { cwd: ".", argv: [process.execPath, "-e", "const fs=require('node:fs');if(!fs.existsSync('n')){fs.writeFileSync('n','1');console.error('npm error code EAI_AGAIN');process.exit(1)}"], timeoutMs: 30_000 };
-  await runCheckoutCommand(root, "flaky", flaky, supervisedRunner({ retries: 1, backoffMs: 3, sleep: async () => undefined }));
+  await runCheckoutCommand(root, "flaky", firstOutcomeFixtureCommand("environmental"), supervisedRunner({ retries: 2, backoffMs: 3, sleep: async () => assert.fail("no wait is scheduled") }));
   const events = sink.events.filter((event) => event.category === "workflow").map((event) => [event.level, event.message, (event.context as { attempt?: number; class?: string }).attempt, (event.context as { class?: string }).class]);
-  assert.deepEqual(events, [["warn", "flaky errored", 1, "errored"], ["warn", "flaky errored; retrying after 3ms", 1, undefined], ["info", "flaky passed", 2, "pass"]]);
-  for (const event of sink.events.filter((entry) => entry.message.endsWith("passed") || entry.message.endsWith("errored"))) {
-    for (const key of ["command", "ending", "exit", "durationMs", "load"]) assert.ok(key in (event.context as object), `${event.message} carries ${key}`);
+  assert.equal(events.length, 1, "one physical attempt produces one outcome event");
+  assert.deepEqual(events, [["warn", "flaky errored", 1, "errored"]]);
+  for (const event of sink.events.filter((entry) => entry.category === "workflow")) {
+    for (const key of ["command", "ending", "exit", "durationMs", "load"]) assert.ok(key in (event.context as object), `the first outcome carries ${key}`);
   }
 });
 
-test("V18: a run its ceiling ended is ERRORED and retried; the last attempt's answer names how many ran", async () => {
-  const root = gateRoot("checkout-command-ceiling-retry-");
-  // Hangs past its ceiling on the first attempt, passes on the second.
-  const slowOnce = { cwd: ".", argv: [process.execPath, "-e", "const fs=require('node:fs');if(!fs.existsSync('ran')){fs.writeFileSync('ran','1');setTimeout(()=>{},60_000)}"], timeoutMs: 400 };
+test("V18: a ceiling remains ERRORED with its first native evidence and one physical attempt", async (t) => {
+  firstOutcomeWorkflowDiagnostics(t);
+  const root = gateRoot("checkout-command-ceiling-first-");
   const waits: number[] = [];
-  const recovered = await runCheckoutCommand(root, "slow-once", slowOnce, supervisedRunner({ retries: 1, backoffMs: 7, sleep: async (ms) => { waits.push(ms); } }));
-  assert.equal(recovered.status, "pass");
-  assert.deepEqual(waits, [7]);
-  const hangs = { cwd: ".", argv: [process.execPath, "-e", "setTimeout(()=>{},60_000)"], timeoutMs: 300 };
-  const exhausted = await runCheckoutCommand(root, "hangs", hangs, supervisedRunner({ retries: 1, backoffMs: 1, sleep: async () => undefined }));
-  assert.equal(exhausted.failure, "errored");
-  assert.match(exhausted.message, /attempt 2 of 2/u);
+  const first = await runCheckoutCommand(root, "slow-once", firstOutcomeFixtureCommand("ceiling-once", 400), supervisedRunner({ retries: 2, backoffMs: 7, sleep: async (ms) => { waits.push(ms); } }));
+  assert.equal(first.status, "fail");
+  assert.equal(first.failure, "errored");
+  assert.equal(first.evidence?.terminal?.ending, "ceiling");
+  assert.equal(first.evidence?.attempts, 1);
+  assert.equal(readFileSync(join(root, "n"), "utf8"), "1");
+  assert.deepEqual(waits, []);
+  const hangs = gateRoot("checkout-command-still-hangs-");
+  const stopped = await runCheckoutCommand(hangs, "hangs", firstOutcomeFixtureCommand("hangs", 300), supervisedRunner({ retries: 2, backoffMs: 1 }));
+  assert.equal(stopped.failure, "errored");
+  assert.equal(stopped.evidence?.attempts, 1);
+  assert.doesNotMatch(stopped.message, /attempt 2/u);
 });
 
-test("H3: a WORKSPACE phase's command rides out an errored run through the one runner's policy", async () => {
-  const root = gateRoot("checkout-phase-retry-");
-  const install = { cwd: ".", argv: [process.execPath, "-e", "const fs=require('node:fs');if(!fs.existsSync('tried')){fs.writeFileSync('tried','1');console.error('npm error code ENOTCACHED');process.exit(1)}"], timeoutMs: 30_000 };
-  const isolation = { commands: { "web-deps": install }, phases: { setup: ["web-deps"], validate: [], regenerate: [], merge: [] } };
-  const steps = await runCheckoutPhase(isolation, "setup", checkoutCommandRunner(root, supervisedRunner({ retries: 2, backoffMs: 1, sleep: async () => undefined })));
-  assert.deepEqual(steps.map((entry) => [entry.step, entry.status]), [["web-deps", "pass"]]);
-  const without = await runCheckoutPhase(isolation, "setup", checkoutCommandRunner(gateRoot("checkout-phase-no-retry-"), supervisedRunner()));
-  assert.deepEqual(without.map((entry) => [entry.step, entry.status, entry.failure]), [["web-deps", "fail", "errored"]], "with no retry the same run fails, errored");
+test("H3: a WORKSPACE phase fails fast on the same first environmental outcome", async (t) => {
+  firstOutcomeWorkflowDiagnostics(t);
+  const root = gateRoot("checkout-phase-first-outcome-");
+  const isolation = { commands: { "web-deps": firstOutcomeFixtureCommand("environmental"), after: firstOutcomeFixtureCommand("failed") }, phases: { setup: ["web-deps", "after"], validate: [], regenerate: [], merge: [] } };
+  const steps = await runCheckoutPhase(isolation, "setup", checkoutCommandRunner(root, supervisedRunner({ retries: 2, backoffMs: 1, sleep: async () => assert.fail("a phase cannot schedule a retry") })));
+  assert.deepEqual(steps.map((entry) => [entry.step, entry.status, entry.failure]), [["web-deps", "fail", "errored"], ["after", "skip", undefined]]);
+  assert.equal(readFileSync(join(root, "n"), "utf8"), "1");
+  assert.equal(existsSync(join(root, "f")), false);
+});
+
+test("configured runner advertises zero effective retries despite retained legacy configuration", () => {
+  const document: Parameters<typeof commandRetryPolicy>[0] = {};
+  assert.ok(commandRetryPolicy(document).retries > 0, "the legacy default is still declared until its separate retirement");
+  const runner = configuredCheckoutCommandRunner(document, { killGraceMs: 1_000 }, ensureTestProcessSupervisor());
+  assert.deepEqual(runner.retries, { retries: 0, backoffMs: 0 });
+});
+
+test("the first intentional stop stays ERRORED with native stopped evidence and no retry", async () => {
+  const outcome = await runCancelledCheckoutScenario(gateRoot("checkout-command-cancelled-"));
+  assert.equal(outcome.status, "fail");
+  assert.equal(outcome.failure, "errored", "the existing public failure-class union is unchanged");
+  assert.equal(outcome.evidence?.attempts, 1);
+  assert.equal(outcome.evidence?.terminal?.ending, "stopped");
+  assert.equal(outcome.evidence?.terminal?.supervision?.status, 0, "graceful child exit cannot turn an intentional stop into a pass");
+  assert.equal(outcome.evidence?.durationMs, outcome.evidence?.terminal?.elapsedMs);
+  assert.equal(outcome.evidence?.terminal?.supervision?.noOwnedChildren, true);
 });
 
 test("checkout setup re-run: only the commands whose declared inputs changed run again, in order", async () => {

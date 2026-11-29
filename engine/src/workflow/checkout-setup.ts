@@ -22,10 +22,10 @@
  * checkout, under the native supervisor (`src/process/supervised-run.ts`: the
  * command's `timeoutMs` is its hard ceiling, and it and every descendant die
  * with it — a process-group kill cannot reach a detached grandchild), with
- * its output kept to a bounded tail, an ERRORED run retried by the runner's own
- * policy (every consumer — workspace phases and gates, the candidate
- * checkout, the promotion's lockfiles — gets it from the one runner it is
- * handed), and every attempt logged once, here. A phase is fail-fast: the
+ * its output kept to a bounded tail and its first outcome returned with
+ * native evidence. Every consumer — workspace phases and gates, the candidate
+ * checkout and the promotion's lockfiles — uses this shared terminal policy,
+ * and the attempt is logged once, here. A phase is fail-fast: the
  * first failing command ends it, and the commands after it are reported as
  * skipped — a red typecheck makes a suite run meaningless.
  *
@@ -65,16 +65,16 @@ import { readAmbientLoadPerCpu } from "../shared/ambient-load.ts";
  * signal or a stop, a supervisor that left no receipt) or its output reports
  * an environmental error (see {@link commandFailureClass}: no space, an npm
  * cache miss, a network reset) — or FAILED: any other non-zero exit, a real
- * defect of the tree it ran on. Only an errored command is retried (the
- * runner's {@link CommandRetryPolicy}); a failure is never re-run away.
+ * defect of the tree it ran on. Each outcome is terminal; its class explains the failure without
+ * scheduling another attempt or replacing its native evidence.
  */
 export type CheckoutFailureClass = "errored" | "failed";
 
 /**
  * How a command ran (merge-door-final §7.4: what a receipt records of every
- * command): its argv and folder, how many attempts the errored-class retry
- * took, their total duration, and the machine's load and parallelism when it
- * ended — so a slow or errored run is judged against the load it met. `load`
+ * command): its argv and folder, the attempt count and duration, and the
+ * machine's load and parallelism when it ended. Ambient measurements remain
+ * observations; they do not authorize another attempt. `load`
  * is the one-minute leg of the shared ambient reading, or null when the
  * sample was unreadable — never a fabricated zero.
  */
@@ -99,22 +99,22 @@ export type CheckoutPhase = keyof Isolation["phases"];
 type IsolationFiles = Pick<Isolation, "links">;
 type IsolationPhases = Pick<Isolation, "commands" | "phases">;
 
-/** How an errored command is retried: `retries` more attempts, the first after `backoffMs`, each next after twice the last wait. */
+/** Legacy retry input retained for caller compatibility; runCheckoutCommand never schedules another attempt. */
 export type CommandRetryPolicy = Readonly<{
   retries: number;
   backoffMs: number;
-  /** Waits `ms` (a test injects its own clock). */
+  /** Legacy callback; terminal command execution never calls it. */
   sleep?: (ms: number) => Promise<void>;
 }>;
 
-/** How commands are run: the native supervisor binary, its kill grace, the output tail kept, and the errored-class retry policy. */
+/** How one command attempt runs: its native supervisor, shutdown grace and retained output. */
 export type CheckoutCommandRunner = Readonly<{
   /** The native supervisor (`ensureTestProcessSupervisor()`, built by the caller). */
   supervisor: string;
   killGraceMs: number;
   /** How many characters of a command's output (stdout and stderr, interleaved) are kept. */
   outputCharacters: number;
-  /** How an ERRORED run is retried (`harness.commandErroredRetries` / `commandRetryBackoffMs`: `commandRetryPolicy`, src/workflow/workflow-config.ts). */
+  /** Legacy requested policy, not execution authority. The configured factory advertises zero effective retries. */
   retries: CommandRetryPolicy;
   /** Told when each command starts (an operator's progress line). */
   onStart?: (step: string, argv: readonly string[]) => void;
@@ -124,8 +124,9 @@ export type CheckoutCommandRunner = Readonly<{
  * The ONE runner as the configuration declares it — the one construction
  * every consumer uses (the workspace CLI, the candidate checkout, the
  * promotion): the native supervisor the caller built, the isolation's kill
- * grace, the gate output tail, and the errored-class retry policy
- * (`harness.commandErroredRetries` / `commandRetryBackoffMs`).
+ * grace and gate output tail. Preserve its existing signature and legacy
+ * configuration reader while advertising the effective terminal policy;
+ * retiring the two legacy config fields is a separate source migration.
  */
 export function configuredCheckoutCommandRunner(
   document: Parameters<typeof commandRetryPolicy>[0],
@@ -137,7 +138,7 @@ export function configuredCheckoutCommandRunner(
     supervisor,
     killGraceMs: isolation.killGraceMs,
     outputCharacters: DEFAULT_MAXIMUM_GATE_OUTPUT_CHARACTERS,
-    retries: commandRetryPolicy(document),
+    retries: Object.freeze({ ...commandRetryPolicy(document), retries: 0, backoffMs: 0 }),
     ...(onStart === undefined ? {} : { onStart }),
   });
 }
@@ -271,12 +272,9 @@ export function assertCheckoutSetupPrerequisite(
 }
 
 /**
- * THE ONE COMMAND RUNNER (see the header). A command that exits 0 passes;
- * anything else — a non-zero exit, its ceiling, a signal, a supervisor that
- * left no receipt — fails, with the output tail as the detail. An ERRORED
- * failure is retried by `runner.retries` (a doubling backoff); a FAILED one,
- * a pass or a skip is answered at once. The last attempt's answer is
- * returned, its message naming how many attempts ran.
+ * THE ONE COMMAND RUNNER (see the header). Return the first native outcome,
+ * whether success, failure, ceiling, signal or intentional stop. Legacy retry
+ * inputs cannot replace this invocation's evidence with a later attempt.
  */
 export async function runCheckoutCommand(
   checkoutRoot: string,
@@ -284,28 +282,7 @@ export async function runCheckoutCommand(
   command: CheckoutCommand,
   runner: CheckoutCommandRunner,
 ): Promise<CheckoutStep> {
-  return runWithRetries(checkoutRoot, name, command, runner);
-}
-
-/** One command with the errored-class retries (see {@link runCheckoutCommand}). */
-async function runWithRetries(checkoutRoot: string, name: string, command: CheckoutCommand, runner: CheckoutCommandRunner): Promise<CheckoutStep> {
-  const argv = command.argv;
-  const { retries, backoffMs } = runner.retries;
-  const sleep = runner.retries.sleep ?? ((ms: number): Promise<void> => new Promise((resolveSleep) => setTimeout(resolveSleep, ms)));
-  let outcome = await runOnce(checkoutRoot, name, command, runner, argv, 1);
-  let durationMs = outcome.evidence!.durationMs;
-  for (let attempt = 1; attempt <= retries && outcome.failure === "errored"; attempt += 1) {
-    const wait = backoffMs * 2 ** (attempt - 1);
-    debugLog("workflow", "warn", `${name} errored; retrying after ${String(wait)}ms`, () => ({ command: name, attempt, of: retries + 1, waitMs: wait }));
-    await sleep(wait);
-    outcome = await runOnce(checkoutRoot, name, command, runner, argv, attempt + 1);
-    durationMs += outcome.evidence!.durationMs;
-    const evidence = { ...outcome.evidence!, durationMs };
-    outcome = outcome.status === "fail"
-      ? step(name, "fail", `${outcome.message} (attempt ${String(attempt + 1)} of ${String(retries + 1)})`, outcome.details, outcome.failure, evidence)
-      : Object.freeze({ ...outcome, evidence: Object.freeze(evidence) });
-  }
-  return outcome;
+  return runOnce(checkoutRoot, name, command, runner, command.argv, 1);
 }
 
 /**
