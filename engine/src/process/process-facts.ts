@@ -83,20 +83,12 @@ export type OwnedCgroupObservation = Readonly<{
   close: () => void;
 }>;
 
-export type KernelReadDiagnostic = Readonly<{ operation: "open" | "read"; kind: "interface" | "release" | "bootId" | "mountInfo"; maximumBytes: number; readChunkBytes: number; requestedBytes: number; completedBytes: number }>;
-const KERNEL_READ_DIAGNOSTICS = new WeakMap<object, KernelReadDiagnostic>();
-/** Known owner-created operation facts only; native error code/message remain untouched. */
-export function kernelReadDiagnostic(error: unknown): KernelReadDiagnostic | undefined {
-  return error !== null && (typeof error === "object" || typeof error === "function") ? KERNEL_READ_DIAGNOSTICS.get(error) : undefined;
-}
-
 /** Bounded kernel text: a total output ceiling is not a single syscall/allocation size. */
-function boundedKernelText(path: string, maximumBytes: number, readChunkBytes = maximumBytes, kind: KernelReadDiagnostic["kind"] = "interface"): CgroupFileObservation {
+function boundedKernelText(path: string, maximumBytes: number, readChunkBytes = maximumBytes): CgroupFileObservation {
   if (!Number.isSafeInteger(maximumBytes) || maximumBytes < 1 || !Number.isSafeInteger(readChunkBytes) || readChunkBytes < 1) throw new SecurityError("a kernel observation needs positive byte and chunk budgets", "cgroup_observation_budget_invalid");
   const limit = Math.min(maximumBytes, ROOT_POLICY.receipts.immutableExecution.maximumBytes);
   const chunkBytes = Math.min(readChunkBytes, limit + 1);
   let descriptor: number | undefined;
-  let operation: KernelReadDiagnostic["operation"] = "open";
   let requestedBytes = 0;
   let used = 0;
   try {
@@ -105,7 +97,6 @@ function boundedKernelText(path: string, maximumBytes: number, readChunkBytes = 
     const chunks: Buffer[] = [];
     while (used <= limit) {
       requestedBytes = Math.min(chunk.length, limit + 1 - used);
-      operation = "read";
       const count = readSync(descriptor, chunk, 0, requestedBytes, null);
       if (count === 0) break;
       used += count;
@@ -114,21 +105,10 @@ function boundedKernelText(path: string, maximumBytes: number, readChunkBytes = 
     }
     return Object.freeze({ status: "ok", value: Buffer.concat(chunks, used).toString("utf8").trim() });
   } catch (error) {
-    if (error !== null && (typeof error === "object" || typeof error === "function")) KERNEL_READ_DIAGNOSTICS.set(error, Object.freeze({ operation, kind, maximumBytes: limit, readChunkBytes: chunkBytes, requestedBytes, completedBytes: used }));
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENODEV" || code === "ESTALE" || code === "EACCES" || code === "EPERM" || code === "ESRCH") return Object.freeze({ status: "unavailable", code });
     throw error;
   } finally { if (descriptor !== undefined) closeSync(descriptor); }
-}
-
-/** Bounded acquisition uses the measured kernel-page chunk size, independently of total output budget. */
-export function kernelIdentityObservation(maximumBytes: number, readChunkBytes: number): Readonly<{ release: CgroupFileObservation; bootId: CgroupFileObservation; mountInfo: CgroupFileObservation }> {
-  if (!Number.isSafeInteger(readChunkBytes) || readChunkBytes < 1) throw new SecurityError("kernel identity observation needs an explicit read chunk budget", "kernel_observation_chunk_budget_missing");
-  return Object.freeze({
-    release: boundedKernelText(procfsPath("sys", "kernel", "osrelease"), maximumBytes, readChunkBytes, "release"),
-    bootId: boundedKernelText(procfsPath("sys", "kernel", "random", "boot_id"), maximumBytes, readChunkBytes, "bootId"),
-    mountInfo: boundedKernelText(procfsPath("self", "mountinfo"), maximumBytes, readChunkBytes, "mountInfo"),
-  });
 }
 
 /**
@@ -166,34 +146,6 @@ export function openOwnedCgroupObservation(owned: OwnedProcess, ancestorDepth = 
       close: (): void => { if (!closed) { closed = true; closeSync(descriptor); } },
     });
   } catch (error) { closeSync(descriptor); throw error; }
-}
-
-export type OwnedChildrenObservation = Readonly<{ status: "ok" | "partial" | "unavailable"; children: readonly OwnedProcess[]; unknownEntries: number }>;
-
-/** Direct children through live threads, with missing facts explicit; an empty partial list proves no absence. */
-export function ownedDirectChildren(parent: OwnedProcess, maximumBytes: number): OwnedChildrenObservation {
-  if (!OWNED.has(parent)) throw new TerminationNotOwned("only an owned process can supply child identities");
-  const unavailable = (): OwnedChildrenObservation => Object.freeze({ status: "unavailable", children: Object.freeze([]), unknownEntries: 1 });
-  if (!freshOwnProcessIdentity(parent)) return unavailable();
-  const names = new Set<number>();
-  let tids: readonly string[];
-  try { tids = readdirSync(procfsPath(String(parent.pid), "task")); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT" || (error as NodeJS.ErrnoException).code === "EACCES") return unavailable(); throw error; }
-  let unknownEntries = 0;
-  for (const tid of tids) {
-    const observed = boundedKernelText(procfsPath(String(parent.pid), "task", tid, "children"), maximumBytes);
-    if (observed.status !== "ok") { unknownEntries += 1; continue; }
-    for (const raw of observed.value.split(/\s+/u).filter((part) => part.length > 0)) {
-      const pid = Number(raw);
-      if (Number.isInteger(pid) && pid > 1) names.add(pid); else unknownEntries += 1;
-    }
-  }
-  const children: OwnedProcess[] = [];
-  for (const pid of names) {
-    const child = processIdentity(pid);
-    if (child.startTime !== null && freshOwnProcessIdentity(child) && parentOf(pid) === parent.pid) children.push(own(child)); else unknownEntries += 1;
-  }
-  return freshOwnProcessIdentity(parent) ? Object.freeze({ status: unknownEntries === 0 ? "ok" : "partial", children: Object.freeze(children), unknownEntries }) : unavailable();
 }
 
 /**
