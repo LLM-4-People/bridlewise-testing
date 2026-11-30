@@ -178,11 +178,11 @@ export function admitPrivateStorageFile(path: string, create: boolean = false): 
   } finally { folder.close(); }
 }
 
-/** Admit the whole live SQLite family before even creating the main file. SQLite creates its own private companions. */
-export function admitPrivateStorageDatabase(path: string): ResolvedAbsolutePath {
+/** Admit a SQLite family, optionally creating its private main file. SQLite creates its own companions. */
+export function admitPrivateStorageDatabase(path: string, create: boolean = true): ResolvedAbsolutePath {
   const main = admitPrivateStorageFile(path);
   for (const companion of sqliteCompanionPaths(main)) admitPrivateStorageFile(companion);
-  return admitPrivateStorageFile(main, true);
+  return create ? admitPrivateStorageFile(main, true) : main;
 }
 
 /** Read-only preflight for a caller that will create sensitive temporary state later. TMPDIR is its existing operator setting. */

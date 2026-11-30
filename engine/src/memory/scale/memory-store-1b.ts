@@ -128,10 +128,7 @@ type ShardHandle = {
   getRowid: SqliteStmt;
 };
 
-function openShard(path: string, config: ScaleStoreConfig): ShardHandle {
-  path = admitPrivateStorageDatabase(path);
-  const sqlite = loadSqlite();
-  const db = new sqlite.DatabaseSync(path);
+function prepareShard(db: SqliteDb, path: string, config: ScaleStoreConfig): ShardHandle {
   db.exec(`PRAGMA journal_mode=${config.journalMode};`);
   db.exec(`PRAGMA synchronous=${config.synchronous};`);
   db.exec(`PRAGMA cache_size=-${config.cacheSizeKiB};`);
@@ -255,12 +252,20 @@ export function createScaleMemoryStore(config: ScaleStoreConfig) {
     throw new InputError("A shard prefix must be a single filename component", "scale_shard_prefix_invalid");
   }
   const dataDir = admitPrivateStorageDirectory(config.dataDir ?? createPrivateTemporaryDirectory("scale-memory-"));
-  const shards: ShardHandle[] = [];
+  const paths: string[] = [];
   for (let i = 0; i < config.shardCount; i += 1) {
     const padded = String(i).padStart(4, "0");
     const path = join(dataDir, `${config.shardPrefix}_${padded}.sqlite`);
-    shards.push(openShard(path, config));
+    paths.push(admitPrivateStorageDatabase(path, false));
   }
+  const sqlite = loadSqlite();
+  using opening = new DisposableStack();
+  const shards = paths.map((path) => {
+    const db = new sqlite.DatabaseSync(admitPrivateStorageDatabase(path));
+    // Register before the first PRAGMA or schema operation can fail.
+    opening.defer(() => db.close());
+    return prepareShard(db, path, config);
+  });
   const lru = config.hotTierEnabled ? createLru(config.hotTierSize) : null;
   let insertCount = 0;
   let searchCount = 0;
@@ -567,6 +572,8 @@ export function createScaleMemoryStore(config: ScaleStoreConfig) {
     }
   }
 
+  // The returned store now owns these handles through close() and destroy().
+  opening.move();
   return Object.freeze({
     insertBatch,
     insertOne,

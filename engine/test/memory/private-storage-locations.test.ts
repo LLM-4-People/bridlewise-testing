@@ -234,6 +234,59 @@ test("both SQLite entry points refuse unsafe companion aliases and modes before 
   }
 });
 
+test("a rejected later shard leaves every earlier database and its companions absent", () => {
+  for (const suffix of ["", "-journal", "-wal", "-shm"]) {
+    const dataDir = createTempDir("memory-private-late-shard-");
+    const name = `shard_0001.sqlite${suffix}`;
+    const sentinel = join(dataDir, name);
+    writeFileSync(sentinel, "synthetic sentinel", { mode: 0o600 });
+    chmodSync(sentinel, 0o644);
+    assert.throws(() => createScaleMemoryStore(resolveScaleConfig({ dataDir, shardCount: 2 })), { code: "private_storage_file_unsafe" });
+    assert.deepEqual(readdirSync(dataDir), [name]);
+    assert.equal(readFileSync(sentinel, "utf8"), "synthetic sentinel");
+  }
+});
+
+test("native initialization failure releases the failed shard and every earlier shard", () => {
+  const dataDir = createTempDir("memory-private-shard-close-");
+  const paths = ["shard_0000.sqlite", "shard_0001.sqlite"].map((name) => join(dataDir, name));
+  for (const [index, path] of paths.entries()) {
+    writeFileSync(path, "", { mode: 0o600 });
+    const fixture = new DatabaseSync(path);
+    try {
+      fixture.exec("CREATE TABLE marker (value TEXT); INSERT INTO marker VALUES ('synthetic')");
+      if (index === 1) fixture.exec("CREATE TABLE mem_fts (legacy_column TEXT)");
+    } finally { fixture.close(); }
+  }
+
+  const config = resolveScaleConfig({ dataDir, shardCount: 2, journalMode: "DELETE" });
+  assert.throws(() => createScaleMemoryStore(config), /mem_fts has no column named content/u);
+  for (const path of paths) {
+    const nextWriter = new DatabaseSync(path);
+    try {
+      nextWriter.exec("BEGIN EXCLUSIVE");
+      assert.equal(nextWriter.prepare("SELECT value FROM marker").get()?.value, "synthetic");
+      nextWriter.exec("ROLLBACK");
+    } finally { nextWriter.close(); }
+  }
+});
+
+test("a closed scale store cannot destroy a database another writer has reopened", () => {
+  const dataDir = createTempDir("memory-private-scale-ownership-");
+  const store = createScaleMemoryStore(resolveScaleConfig({ dataDir, shardCount: 1 }));
+  store.close();
+  const path = join(dataDir, "shard_0000.sqlite");
+  const nextWriter = new DatabaseSync(path);
+  try {
+    nextWriter.exec("CREATE TABLE marker (value TEXT); INSERT INTO marker VALUES ('synthetic')");
+    assert.throws(() => store.destroy(), { code: "ERR_INVALID_STATE" });
+  } finally { nextWriter.close(); }
+  const reader = new DatabaseSync(path, { readOnly: true });
+  try {
+    assert.equal(reader.prepare("SELECT value FROM marker").get()?.value, "synthetic");
+  } finally { reader.close(); }
+});
+
 test("an exclusive scale database creates a private WAL without requiring a shared-memory file", () => {
   const parent = createTempDir("memory-private-sqlite-modes-");
   const store = createScaleMemoryStore(resolveScaleConfig({ dataDir: parent, shardCount: 1, journalMode: "WAL", cacheSizeKiB: 128 }));
