@@ -68,7 +68,7 @@ Read the capability decisions, not just the boolean. Use a disposable copy. Trea
 
 **Mitigation.** Re-run `npm audit` and `npm --prefix engine audit` after installing. Inspect the [Dependabot queue]({{ site.repository_url }}/security). Do not deploy the preview. If you build on it, update and test the dependency yourself, and record what you changed.
 
-**Status:** The October audit recorded zero findings for that snapshot. The [dependency triage issue][repo:issues/937] tracks current lockfiles and outstanding work.
+**Status:** The October audit recorded zero findings for that snapshot. The [dependency triage issue]({{ site.repository_url }}/issues/937) tracks current lockfiles and outstanding work.
 
 ## 5. CodeQL findings
 
@@ -132,14 +132,14 @@ To run Bridlewise on your own project, follow the [Quickstart]({{ '/quickstart/'
 
 ## Tracked work
 
-- [Document every typed refusal with a reproduction][repo:issues/933]. The catalog should connect each code to its trigger, remedy and a reproducible example.
-- [Check heading anchors in the preview’s docs gate][preview:issues/11]. The development checker already validates heading fragments. The preview still skips them.
-- [Exercise a second provider through the Chat Completions adapter][repo:issues/936]. The existing stream fixtures cover text and tool calls. The issue also asks for adapter-level failure behavior and contributor documentation.
-- [Triage dependency alerts and record each disposition][repo:issues/937]. Record production and development findings against the affected lockfile and verify each update.
-- [Restore or explicitly refuse the missing inventory-test-run fixture][repo:issues/9].
-- [Give the development docs link checker a failure fixture][repo:issues/10]. This issue tracks the command’s exit status and the location it reports.
+- [Document every typed refusal with a reproduction]({{ site.repository_url }}/issues/933). The catalog should connect each code to its trigger, remedy and a reproducible example.
+- [Check heading anchors in the preview’s docs gate]({{ site.preview_repository_url }}/issues/11). The development checker already validates heading fragments. The preview still skips them.
+- [Exercise a second provider through the Chat Completions adapter]({{ site.repository_url }}/issues/936). The existing stream fixtures cover text and tool calls. The issue also asks for adapter-level failure behavior and contributor documentation.
+- [Triage dependency alerts and record each disposition]({{ site.repository_url }}/issues/937). Record production and development findings against the affected lockfile and verify each update.
+- [Restore or explicitly refuse the missing inventory-test-run fixture]({{ site.repository_url }}/issues/9).
+- [Give the development docs link checker a failure fixture]({{ site.repository_url }}/issues/10). This issue tracks the command’s exit status and the location it reports.
 
-The historical preview issues belong to the [v0.0.2-preview milestone][preview:milestone/1].
+The historical preview issues belong to the [v0.0.2-preview milestone]({{ site.preview_repository_url }}/milestone/1).
 
 ## What is not on this list
 
@@ -148,13 +148,3 @@ This register does not include private vulnerability reports, undisclosed findin
 If you find a gap that is not here, open a reproducible issue with the revision, environment, command, and typed error — after removing secrets and private code. Use the [issue list]({{ site.repository_url }}/issues) and the [bug template]({{ site.repository_url }}/issues/new/choose). Security reports belong in the private channel described in [SECURITY.md](../SECURITY.md), not in a public issue.
 
 The honest summary: the machinery is real, the record is real, and the assurance is incomplete. Treat the preview accordingly.
-
-<!-- BEGIN GENERATED: repository links, from the repository identity (harness sync; engine/src/workflow/forge/repository-identity.ts) -->
-[preview:issues/11]: https://github.com/LLM-4-People/bridlewise/issues/11
-[preview:milestone/1]: https://github.com/LLM-4-People/bridlewise/milestone/1
-[repo:issues/10]: https://github.com/LLM-4-People/bridlewise-testing/issues/10
-[repo:issues/9]: https://github.com/LLM-4-People/bridlewise-testing/issues/9
-[repo:issues/933]: https://github.com/LLM-4-People/bridlewise-testing/issues/933
-[repo:issues/936]: https://github.com/LLM-4-People/bridlewise-testing/issues/936
-[repo:issues/937]: https://github.com/LLM-4-People/bridlewise-testing/issues/937
-<!-- END GENERATED: repository links -->
