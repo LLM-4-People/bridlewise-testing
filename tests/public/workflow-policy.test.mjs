@@ -64,6 +64,10 @@ const WORKFLOW_DIRECTORY = ".github/workflows";
 
 const PER_RUN_GROUP = "github.event_name == 'pull_request' && github.ref || github.run_id";
 const PULL_REQUEST_ONLY_CANCEL = "${{ github.event_name == 'pull_request' }}";
+const QUALIFYING_SYNC = "github.event_name == 'pull_request' && github.event.action == 'synchronize' && !github.event.pull_request.draft";
+const SYNC_OR_RUN_GROUP = QUALIFYING_SYNC + " && github.ref || github.run_id";
+const SYNC_ONLY_CANCEL = "${{ " + QUALIFYING_SYNC + " }}";
+const RUN_GROUP_KEYS = [PER_RUN_GROUP, SYNC_OR_RUN_GROUP].map((key) => "${{ " + key + " }}");
 
 /**
  * Workflows that run on pull requests only, each with its reason. Nothing
@@ -197,9 +201,9 @@ function concurrencyViolations(workflow) {
       if (cancel !== false) violations.push(`${block.at}: a queue: max group must never cancel (cancel-in-progress: ${String(cancel)})`);
     } else if (queue !== "single") {
       violations.push(`${block.at}: unreadable: queue ${String(queue)} is neither single nor max`);
-    } else if (!group.includes(PER_RUN_GROUP)) {
+    } else if (!RUN_GROUP_KEYS.some((key) => group.includes(key))) {
       violations.push(`${block.at}: group ${group} is shared by main runs; give non-pull-request runs github.run_id or use queue: max`);
-    } else if (cancel !== false && cancel !== PULL_REQUEST_ONLY_CANCEL) {
+    } else if (cancel !== false && cancel !== PULL_REQUEST_ONLY_CANCEL && cancel !== SYNC_ONLY_CANCEL) {
       violations.push(`${block.at}: cancel-in-progress ${String(cancel)} may cancel a main run; cancel only on pull requests`);
     }
   }
@@ -775,6 +779,8 @@ test("planted cancelling groups are refused at workflow and job level, in any YA
     assert.match(violations[0], new RegExp(`^${entry.path.replaceAll(".", "\\.")}:\\d+: `, "u"));
   }
   assert.match(concurrencyViolations(planted[6])[0], /g\.yml:6:/u, "the job-level block is reported at its own line");
+  const masked = workflow(".github/workflows/masked.yml", `concurrency:\n  group: masked-\${{ github.ref || ${SYNC_OR_RUN_GROUP} }}\n  cancel-in-progress: false\n`);
+  assert.equal(concurrencyViolations(masked).length, 1, "a safe expression inside a wider shared key must not pass");
 });
 
 test("near misses pass: per-run groups, pull-request-only cancel, queue: max", () => {
@@ -787,6 +793,7 @@ test("near misses pass: per-run groups, pull-request-only cancel, queue: max", (
     workflow(".github/workflows/c.yml", "concurrency:\n  group: pages\n  queue: max\n  cancel-in-progress: false\n"),
     workflow(".github/workflows/d.yml", "concurrency: {group: deploy, queue: max}\n"),
     workflow(".github/workflows/e.yml", "# concurrency: not a block\n"),
+    workflow(".github/workflows/suffixed.yml", `concurrency:\n  group: suffixed-\${{ ${PER_RUN_GROUP} }}-reports\n  cancel-in-progress: false\n`),
   ];
   assert.deepEqual(nearMisses.flatMap(concurrencyViolations), []);
   assert.deepEqual(sharedGroupPrefixes(nearMisses), []);
@@ -1029,8 +1036,7 @@ test("only the declared jobs hold issues: write, through the workflow token or a
   assert.equal(issuesWriteViolations({ path: ".github/workflows/other.yml", text: "on: issue_comment\njobs:\n  comment:\n    runs-on: x\n    permissions:\n      issues: write\n    steps:\n      - run: true\n" }).length, 1);
 });
 
-// Drafts deliberately leave an existing required context non-passing. Ready
-// candidates and merge groups retain the actual unchanged shard receipt.
+// Only a qualifying event names the required CI checks and invokes the shard workflow.
 test("draft CI defers before checkout and keeps complete final qualification", () => {
   const load = (name) => parseDocument(readFileSync(join(ROOT, WORKFLOW_DIRECTORY, name), "utf8")).toJS();
   const ci = load("ci.yml"), shards = load("test-shards.yml");
@@ -1039,30 +1045,26 @@ test("draft CI defers before checkout and keeps complete final qualification", (
   for (const required of ["opened", "synchronize", "reopened", "ready_for_review", "converted_to_draft"]) assert.ok(activity.includes(required), "CI: missing " + required);
   assert.equal(ci.on.merge_group, null, "merge groups must remain unfiltered");
   assert.deepEqual(ci.on.push.branches, ["main"]);
-  assert.equal(ci.concurrency.group, "ci-${{ " + PER_RUN_GROUP + " }}");
-  assert.equal(ci.concurrency["cancel-in-progress"], PULL_REQUEST_ONLY_CANCEL);
+  assert.equal(ci.concurrency.group, "ci-${{ " + SYNC_OR_RUN_GROUP + " }}");
+  assert.equal(ci.concurrency["cancel-in-progress"], SYNC_ONLY_CANCEL);
+  assert.equal(shards.concurrency.group, "test-shards-${{ " + PER_RUN_GROUP + " }}");
+  assert.equal(shards.concurrency["cancel-in-progress"], false);
   const condition = "github.event_name != 'pull_request' || !github.event.pull_request.draft";
   for (const [name, job] of Object.entries(ci.jobs)) {
-    if (name !== "gate") assert.equal(job.if, condition, name + ": every other CI job must defer drafts");
+    assert.equal(job.if, condition, name + ": defer a draft before allocating a runner");
   }
-  assert.equal(ci.jobs.gate.name, "Typecheck, public tests, build");
-  assert.equal(ci.jobs.gate.if, undefined, "the required gate must run on drafts");
+  for (const [job, required, deferred] of [
+    ["gate", "Typecheck, public tests, build", "Draft qualification deferred"],
+    ["generated", "Generated values and harness check", "Draft generated values check deferred"],
+    ["rendered", "Rendered pages", "Draft rendered pages check deferred"],
+  ]) {
+    assert.equal(ci.jobs[job].name, "${{ (" + condition + ") && '" + required + "' || '" + deferred + "' }}");
+  }
   assert.equal(ci.jobs.gate.needs, undefined, "keep the actual gate and shard receipt concurrent");
-  assert.ok(ci.jobs.gate["continue-on-error"] === undefined || ci.jobs.gate["continue-on-error"] === false, "a deferred draft must not produce a passing required gate");
+  assert.ok(ci.jobs.gate["continue-on-error"] === undefined || ci.jobs.gate["continue-on-error"] === false, "a failed qualification must fail the required gate");
   assert.equal(ci.jobs.shards.uses, "./.github/workflows/test-shards.yml");
   assert.deepEqual(ci.jobs.shards.with, { shards: "10", runner: "ubuntu-24.04" });
-  const prerequisite = ci.jobs.gate.steps[0];
-  assert.equal(prerequisite.uses, undefined, "defer before installing or checking out source");
-  assert.equal(prerequisite.if, undefined, "the first prerequisite must always execute");
-  assert.ok(prerequisite["continue-on-error"] === undefined || prerequisite["continue-on-error"] === false, "the draft prerequisite failure must stop the gate");
-  assert.equal(prerequisite.env.DRAFT, "${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}");
-  for (const [draft, status, text] of [["true", 1, /Draft qualification deferred/u], ["false", 0, /^$/u]]) {
-    const run = spawnSync("bash", ["-e", "-o", "pipefail", "-c", prerequisite.run], { encoding: "utf8", env: { ...process.env, DRAFT: draft, GITHUB_STEP_SUMMARY: "/dev/null" } });
-    assert.equal(run.error, undefined);
-    assert.equal(run.status, status, String(run.stderr));
-    assert.match(run.stdout, text);
-  }
-  assert.ok(ci.jobs.gate.steps[1].uses.startsWith("actions/checkout@"));
+  assert.ok(ci.jobs.gate.steps[0].uses.startsWith("actions/checkout@"));
   const scripts = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).scripts;
   assert.ok(Object.hasOwn(ci.on, "workflow_dispatch"), "manual CI must be available");
   const manualScans = new Set();
@@ -1085,9 +1087,9 @@ test("draft CI defers before checkout and keeps complete final qualification", (
     assert.ok(!gated[0]["continue-on-error"], "manual CI must surface scan failures: " + script);
     manualScans.add(gated[0]);
   }
-  for (const step of ci.jobs.gate.steps.slice(1)) {
+  for (const step of ci.jobs.gate.steps) {
     if (manualScans.has(step)) continue;
-    assert.ok(step.if === undefined || step.if === "success()", "later gate work must remain skipped after the draft prerequisite fails");
+    assert.ok(step.if === undefined || step.if === "success()", "qualification work must require successful preceding steps");
   }
   for (const command of ["npm run typecheck", "npm --prefix engine run typecheck", "npm run test:public", "npm run build", "npm --prefix engine run build:bundle", "make -C engine/guardian all"]) {
     assert.ok(ci.jobs.gate.steps.some((step) => step.run === command), "retain actual required gate work: " + command);
