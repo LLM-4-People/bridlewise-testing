@@ -4,6 +4,8 @@
 > **Bridlewise is an experimental developer preview. It is not production-ready, and it is not safe for sensitive code.**
 > There has been no security audit. Run it on a disposable copy of a repository, with credentials you can revoke. Read [SECURITY.md][repo:blob/product/SECURITY.md] first.
 
+Explore a synthetic coding run in the [interactive demo][site:run/]. To work on your own files, [install Bridlewise locally][site:quickstart/] and start with a disposable copy.
+
 This is the `product` branch of [this repository][repo:]: the part of `main` that ships, and nothing else. Nobody edits it. Every commit on it is a **projection** of one `main` commit, computed by the promotion profile [`promotion/main-to-product.json`][repo:blob/main/promotion/main-to-product.json] and written by the publisher App:
 
 - its trailer `Projected-From:` names the `main` commit it was computed from, and its second parent is that commit;
@@ -61,4 +63,5 @@ GNU Affero General Public License v3.0: see [LICENSE][repo:blob/product/LICENSE]
 [repo:releases]: https://github.com/LLM-4-People/bridlewise-testing/releases
 [site:]: https://bridlewise.llm4people.dev/
 [site:quickstart/]: https://bridlewise.llm4people.dev/quickstart/
+[site:run/]: https://bridlewise.llm4people.dev/run/
 <!-- END GENERATED: repository links -->
