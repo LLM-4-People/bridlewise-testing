@@ -1,6 +1,6 @@
 import { engineRoot } from "../../engine/src/kernel/engine-root.ts";
 import { HarnessError } from "../../engine/src/kernel/errors.ts";
-import { withPrivateTemporary } from "../../engine/src/process/environment-projection.ts";
+import { installPrivateTemporaryDirectory } from "../../engine/src/filesystem/user-folders.ts";
 
 /** EX_CONFIG (sysexits.h) tells the operator the configuration needs correction. */
 export const EXIT_CONFIGURATION_ERROR = 78;
@@ -15,7 +15,7 @@ export async function preparePrivateTemporaryEnvironment(): Promise<BootRefusal 
   const { resolvePrivateTemporaryRoot } = await import("../../engine/src/filesystem/temporary-root.ts");
   try {
     const root = resolvePrivateTemporaryRoot(engineRoot());
-    Object.assign(process.env, withPrivateTemporary({}, root));
+    installPrivateTemporaryDirectory(root);
     return null;
   } catch (error) {
     return error instanceof HarnessError

@@ -30,10 +30,10 @@ feature — these are the primitives the features share.
   the privacy section is kept out the same way as `refused`. Each is a state
   (`getSettingsStoreState`, the `settings.storeState` signal), every
   transition logged through the always-on sink.
-- [boot-settings-preflight.ts](boot-settings-preflight.ts) checks the settings after
+- `boot-settings-preflight.ts` checks the settings after
   the process fault policy is installed. An unreadable or refused file produces
   one typed diagnostic and exit 78 (EX_CONFIG) before routes load.
-- [boot-temporary-environment.ts](boot-temporary-environment.ts) selects the private
+- `boot-temporary-environment.ts` selects the private
   temporary folder for both the API and `npm run dev:all`. With no temporary folder
   configured, the [filesystem owner](../../engine/src/filesystem/temporary-root.ts)
   selects a private folder under the user cache. Explicit temporary settings must
