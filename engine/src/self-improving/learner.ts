@@ -34,7 +34,7 @@ import {
   type SuccessPattern,
 } from "./success-detector.ts";
 import { canonicalHash, canonicalJson } from "../kernel/integrity.ts";
-import { compareOfflineTrial, type OfflineBudget, type OfflineComparison, type OfflineTrial } from "../evaluation/offline-trial.ts";
+import { compareOfflineStrategies, type OfflineBudget, type OfflineComparison, type OfflineTask } from "../evaluation/offline-trial.ts";
 
 /** A proposed rule (before validation). */
 export interface ProposedRule {
@@ -246,7 +246,7 @@ export function applyProposedRules(
   return { admitted, rejected };
 }
 
-type LearningTrial = Omit<OfflineTrial, "baseline" | "candidate"> & { budget?: OfflineBudget };
+type LearningTrial = OfflineTask & { budget?: OfflineBudget };
 
 /** Validate the bundle against training examples first. An optional offline
  * comparison evaluates the original store and its proposed additions before
@@ -359,10 +359,8 @@ export function runLearningRound(
     const incumbent = rulesStore.all();
     const baseline = ruleStrategy(incumbent);
     const trainingTaskIds = log.all().some(record => record.task === trial.taskId) ? [trial.taskId] : trial.trainingTaskIds;
-    const observed = compareOfflineTrial({
-      ...trial, baseline, candidate: ruleStrategy([...incumbent, ...additions]),
-      ...(trainingTaskIds === undefined ? {} : { trainingTaskIds }),
-    }, trial.budget);
+    const candidate = ruleStrategy([...incumbent, ...additions]);
+    const observed = compareOfflineStrategies(trial, { baseline, candidate }, trial.budget, trainingTaskIds);
     return baseline === ruleStrategy(rulesStore.all()) ? observed : { ...observed, decision: "inconclusive", reason: "baseline-changed" };
   };
   const { admitted, rejected, offlineTrial } = admitRuleBatch(proposed, rulesStore, config, mistakes, cleanSet, compare);

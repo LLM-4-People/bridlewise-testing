@@ -47,7 +47,18 @@ export type OfflineBudget = Readonly<{
  * resource limits. The evaluator admits at most two executions, bounds all text
  * before hashing, and retains only artifact digests and observed check results. */
 export function compareOfflineTrial(trial: OfflineTrial, options: OfflineBudget = {}): OfflineComparison {
-  const { taskId, input, baseline, candidate, verifier, maxBytes, execute, verify } = trial;
+  return compareOfflineStrategies(trial, trial, options);
+}
+
+type Strategies = Pick<OfflineTrial, "baseline" | "candidate">;
+export type OfflineTask = Omit<OfflineTrial, keyof Strategies>;
+
+/** Compare a supplied strategy pair while the original host owns its ports and state. */
+export function compareOfflineStrategies(
+  trial: OfflineTask, { baseline, candidate }: Strategies, options: OfflineBudget = {},
+  trainingTaskIds: readonly string[] | undefined = trial.trainingTaskIds,
+): OfflineComparison {
+  const { taskId, input, verifier, maxBytes, execute, verify } = trial;
   let taskHash: string | null = null;
   let verifierHash: string | null = null;
   const result = (decision: OfflineComparison["decision"], reason: string, before: OfflineArm | null = null, after: OfflineArm | null = null): OfflineComparison =>
@@ -80,7 +91,7 @@ export function compareOfflineTrial(trial: OfflineTrial, options: OfflineBudget 
   taskHash = canonicalHash({ taskId, input });
   verifierHash = canonicalHash({ verifier, checks });
   const inputHash = sha256(input);
-  for (const [values, needle, isDigest] of [[trial.trainingTaskIds ?? [], taskId, false], [trial.trainingInputHashes ?? [], inputHash, true]] as const) {
+  for (const [values, needle, isDigest] of [[trainingTaskIds ?? [], taskId, false], [trial.trainingInputHashes ?? [], inputHash, true]] as const) {
     if (!Array.isArray(values) || values.length > remaining) return result("inconclusive", "invalid-trial");
     for (const value of values) {
       if (!value || !admitText(value) || (isDigest && !SHA256_HEX_REGEX.test(value))) return result("inconclusive", "invalid-trial");
@@ -111,12 +122,12 @@ export function compareOfflineTrial(trial: OfflineTrial, options: OfflineBudget 
   }
   function observe(strategy: string): OfflineArm {
     const strategyHash = sha256(strategy);
-    const artifact = bestEffort(() => execute(strategy, input));
+    const artifact = bestEffort(() => execute.call(trial, strategy, input));
     if (typeof artifact !== "string" || !fits(artifact, maxBytes)) {
       return { strategyHash, artifactHash: null, checks: null, outcome: "unavailable" };
     }
     const artifactHash = sha256(artifact);
-    const findings = stopped() ? null : bestEffort(() => readChecks(verify(artifact))) ?? null;
+    const findings = stopped() ? null : bestEffort(() => readChecks(verify.call(trial, artifact))) ?? null;
     return { strategyHash, artifactHash, checks: findings, outcome: findings === null ? "unverified" : "measured" };
   }
   const before = stopped() ? null : observe(baseline);

@@ -8,6 +8,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { createScenarioRunner, type OfflineTrial } from "../../src/evaluation/scenario-runner.ts";
 import { buildCommandRecord, CommandLog } from "../../src/self-improving/command-log.ts";
 import { LearnedRulesStore, BestPracticesStore, escapeRegex, loadSelfImprovingConfig } from "../../src/self-improving/config.ts";
 import {
@@ -382,4 +383,32 @@ test("learner evaluates the incumbent rules in their actual stored precedence", 
   });
   assert.deepEqual(observed, ["literal-search", "literal-search"]);
   assert.equal(result.offlineTrial?.decision, "baseline");
+});
+
+test("offline evaluation and learning preserve the receiver of a class-backed trial", () => {
+  class HostTrial implements OfflineTrial {
+    readonly #artifact = "receiver-owned result";
+    readonly baseline = "existing strategy";
+    readonly candidate = "alternative strategy";
+    readonly verifier = "known output";
+    readonly checks = [{ id: "output", kind: "target" }, { id: "working", kind: "control" }] as const;
+    readonly maxBytes = 4096;
+    get taskId(): string { return "receiver-bound-task"; }
+    get input(): string { return this.#artifact; }
+    execute(_strategy: string, input: string): string | null {
+      return input === this.#artifact ? input : null;
+    }
+    verify(artifact: string) {
+      return this.checks.map(({ id }) => ({ id, passed: artifact === this.#artifact }));
+    }
+  }
+  const trial = new HostTrial();
+  const direct = createScenarioRunner().compareOfflineTrial(trial);
+  const round = runLearningRound(new CommandLog(), new LearnedRulesStore(), new BestPracticesStore(), config, 1, "held-out", { offlineTrial: trial });
+  assert.deepEqual([direct, round.offlineTrial].map(observation => [
+    observation?.decision, observation?.reason, observation?.baseline?.outcome, observation?.candidate?.outcome,
+  ]), [
+    ["baseline", "no-improvement", "measured", "measured"],
+    ["baseline", "no-improvement", "measured", "measured"],
+  ]);
 });
