@@ -7,6 +7,7 @@ import {
   workflowJobs,
   workflowRuns,
 } from "../../engine/src/workflow/forge/repository-reads.ts";
+import { githubUnavailableDiagnostic } from "../../engine/src/workflow/forge/unavailability.ts";
 import { repoInfo } from "./files.mjs";
 import { DEFAULT_BRANCH, REPOSITORY } from "./repository.mjs";
 
@@ -147,9 +148,21 @@ const JOBS_NOTES = Object.freeze({
   "api-error": () => "The API did not answer for this run's jobs.",
 });
 
-function settled(result, code = "api-error") {
+/** Public wording for a cause established by the forge client. */
+function outageReason(error) {
+  const outage = githubUnavailableDiagnostic(error);
+  switch (outage?.cause) {
+    case "http-response": return `GitHub returned HTTP ${outage.status}`;
+    case "transport": return "The connection to GitHub failed";
+    case "deadline": return "The request to GitHub timed out";
+    default: return undefined;
+  }
+}
+
+function settled(result) {
   if (result.status === "fulfilled") return { ok: true, value: result.value };
-  return { ok: false, code: readFailureCode(result.reason) === "authentication" ? "authentication" : code };
+  const code = outageReason(result.reason) ?? (readFailureCode(result.reason) === "authentication" ? "authentication" : "api-error");
+  return { ok: false, code };
 }
 
 /**
