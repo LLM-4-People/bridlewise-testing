@@ -32,6 +32,7 @@ The `engine/test/workspaces/` folder of the development surface.
   on every round, concurrent publishes, a deletion's mode, an adopted pull request's base, `ready`, and every refusal
   (no forge, read-only, dirty, unleased, empty, unsigned, each of the three wrong objects, a changed or missing
   upstream).
+- `workspace-edit-admission.test.ts` — the managed edit door: fresh lease and record identity, exact preimages and paths, refusals for readiness or moved native state, and serialization with lifecycle operations.
 - `workspace-integration.test.ts` — the flow on real git: create, validate (`--full`), the merge in the workspace,
   the land (fast-forward into a DIRTY checkout that keeps every entry, refusal on overlap or a moved target, the
   ref compare-and-swap, `merge.autostash` ignored, a refused land kept `validating`), land targets (the upstream
