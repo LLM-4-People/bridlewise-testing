@@ -800,6 +800,8 @@ export interface SourceView {
   codeWithStringsAndTemplates(): string;
   /** The comments alone, with the line each one starts on. */
   prose(): readonly ProseLine[];
+  /** Markdown comments, with decoration removed and adjacent line comments grouped. */
+  markdownProse(): readonly ProseLine[];
   /** The 1-based line holding `index`, which is an index into any view. */
   lineAt(index: number): number;
   /**
@@ -837,6 +839,7 @@ export function sourceViewOf(text: string, path: string): SourceView {
   let withStringsCache: string | null = null;
   let withStringsAndTemplatesCache: string | null = null;
   let proseCache: readonly ProseLine[] | null = null;
+  let markdownProseCache: readonly ProseLine[] | null = null;
   // Line starts, computed once: `lineAt` is called per finding and a scan over
   // the whole prefix per call turns a linear guard quadratic.
   let lineStarts: number[] | null = null;
@@ -897,6 +900,29 @@ export function sourceViewOf(text: string, path: string): SourceView {
         proseCache = out;
       }
       return proseCache;
+    },
+    markdownProse(): readonly ProseLine[] {
+      if (markdownProseCache === null) {
+        const out: ProseLine[] = [];
+        let previous: LexSpan | undefined;
+        for (const span of readSpans()) {
+          if (!isComment(span.kind)) continue;
+          const raw = text.slice(span.start, span.end);
+          const body = span.kind === "line-comment" ? raw.replace(/^\/\/ ?/u, "")
+            : span.kind === "html-comment" ? raw.replace(/^<!-- ?/u, "").replace(/-->$/u, "")
+              : raw.replace(/^\/\*\*? ?/u, "").replace(/\*\/$/u, "").split("\n")
+                .map((line, index) => index === 0 ? line : line.replace(/^[ \t]*\* ?/u, "")).join("\n");
+          const line = this.lineAt(span.start);
+          const last = out.at(-1);
+          if (span.kind === "line-comment" && previous?.kind === "line-comment" && last !== undefined
+            && this.lineAt(previous.end) + 1 === line && /^\s*$/u.test(text.slice(previous.end, span.start))) {
+            out[out.length - 1] = { ...last, text: `${last.text}\n${body}` };
+          } else out.push({ line, text: body, kind: span.kind });
+          previous = span;
+        }
+        markdownProseCache = out;
+      }
+      return markdownProseCache;
     },
     matches(pattern: RegExp, over: SourceViewName): readonly SourceMatch[] {
       const global = new RegExp(pattern.source, pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`);
