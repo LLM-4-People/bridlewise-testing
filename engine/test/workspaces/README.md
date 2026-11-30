@@ -4,6 +4,7 @@ The `engine/test/workspaces/` folder of the development surface.
 
 ## What each file does
 
+- `workspace-baseline-acquisition.test.ts` — real manager and supervised native commands compare two target executions with one eligible shared execution while both candidates run; controlled identities and synthetic numeric ledger rows also exercise exact refusal and cancellation contracts.
 - `conflict-detection.test.ts` — the static write-set conflict detection the admission check consumes.
 - `timeline-shard.test.ts` — the `timeline-shard.test` module.
 - `workspace-concurrency.test.ts` — one registry and lock pair per repository seen from every worktree, concurrent

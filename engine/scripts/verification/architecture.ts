@@ -478,7 +478,6 @@ function astTransitivelyContainsStaticMember(
   root: AstNode,
   expected: string,
   constantInitializers: ReadonlyMap<string, AstNode>,
-  active = new Set<string>(),
 ): boolean {
   const pending = [root];
   const visited = new Set<AstNode>();
@@ -488,13 +487,8 @@ function astTransitivelyContainsStaticMember(
     visited.add(node);
     if (staticMemberPath(node) === expected) return true;
     if (node.type === "Identifier") {
-      const name = String(node.name);
-      const initializer = constantInitializers.get(name);
-      if (initializer && !active.has(name)) {
-        active.add(name);
-        if (astTransitivelyContainsStaticMember(initializer, expected, constantInitializers, active)) return true;
-        active.delete(name);
-      }
+      const initializer = constantInitializers.get(String(node.name));
+      if (initializer) pending.push(initializer);
     }
     pending.push(...astChildren(node));
   }

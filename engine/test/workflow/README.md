@@ -4,6 +4,7 @@ The `engine/test/workflow/` folder of the development surface.
 
 ## What each file does
 
+- `target-baseline-acquisition.test.ts` — native concurrent requests share one attempt while retaining output and failed/unjudged evidence; missing facts, mismatches, cancellation, publication races, adopted work and producer loss cannot create a replacement success.
 - `atomic-write-consistency.test.ts` — the `atomic-write-consistency.test` module.
 - `auto-generator.test.ts` — the `auto-generator.test` module.
 - `auto-heal.test.ts` — the `auto-heal.test` module.

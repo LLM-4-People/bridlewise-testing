@@ -2,8 +2,9 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from "no
 import { join, resolve } from "node:path";
 
 import { HarnessError, InputError } from "../kernel/errors.ts";
-import { deepFreeze, generateId, sha256 } from "../kernel/integrity.ts";
+import { canonicalHash, deepFreeze, generateId, sha256 } from "../kernel/integrity.ts";
 import { ROOT_POLICY } from "../kernel/root-policy.ts";
+import { acquireTargetBaseline, type TargetBaselineIdentity, type TargetBaselineAcquisitionResult } from "./target-baseline-acquisition.ts";
 import { ensurePrivateStateDirectory } from "../filesystem/private-state.ts";
 import { detectWriteSetConflictAmong } from "../agents/agent-config.ts";
 import { DEFAULT_TIMELINE_QUERY_LIMIT, type TimelineConfig, type WorkspaceIsolationConfig } from "../kernel/config-contracts.ts";
@@ -28,14 +29,14 @@ import { blobSizes, ignoredCopies } from "../git/ignored-copies.ts";
 import { createTimelineStore } from "../timeline/timeline-store.ts";
 import type { EventLedgerStoragePort } from "../timeline/timeline-types.ts";
 import { auditEvent } from "../shared/debug/debug-system.ts";
-import { currentQualificationOutcome, qualificationTerminal, runForInvocation, diffRunFailures, failureIdentityFile, importJudgedRuns, latestRunOfTree, readRunHistory, runsOfTree, suiteLedgerPaths, type SuiteLedgerName } from "../shared/run-history.ts";
+import { commandTerminalOutcome, supervisedCommandOutcome, currentQualificationOutcome, qualificationTerminal, runForInvocation, diffRunFailures, failureIdentityFile, importJudgedRuns, latestRunOfTree, readRunHistory, runsOfTree, suiteLedgerPaths, type SuiteLedgerName } from "../shared/run-history.ts";
 import { openBoardRows, ownersOf } from "./failure-owners.ts";
 import { finiteNumber, type JudgedRunRecord, type RunQualificationTerminal } from "../shared/budget-verdict.ts";
 import { acquireLock, lockPathFor } from "./resource-lock.ts";
 import { tryAcquireFileLock } from "../filesystem/file-lock.ts";
 import { generatedOutputPaths, isGenerationOnlyChange } from "./hash-binding-registry.ts";
 import { frozenAcceptancesBetween } from "./record-links.ts";
-import { applyCheckoutFiles, assertSameFilesystem, removeGateLogs, runCheckoutPhase, runDeclaredCommands, settleCheckout, type CheckoutCommand, type CheckoutPhase, type CheckoutStep } from "./checkout-setup.ts";
+import { applyCheckoutFiles, assertSameFilesystem, commandsRun, removeGateLogs, runCheckoutPhase, runDeclaredCommands, settleCheckout, type CheckoutCommand, type CheckoutPhase, type CheckoutStep } from "./checkout-setup.ts";
 import { LandingError, branchCheckout, commitCandidate, landCommit, refuseUndeclaredWrites } from "./tree-landing.ts";
 import { assertWorkspaceTimelineIdentities, importWorkspaceTimelineShard, openWorkspaceTimelineShard } from "./timeline-shard.ts";
 import { createWorkspaceRecordStore, refuseOwnedByOlder, workspaceRecordStores, type WorkspaceRecordStore } from "./workspace-registry.ts";
@@ -196,6 +197,16 @@ export type WorkspaceGateOutcome = CheckoutStep;
  */
 export type WorkspaceCommands = Readonly<{
   run(checkoutRoot: string, name: string, command: CheckoutCommand): Promise<WorkspaceGateOutcome>;
+  /**
+   * The executing runner may supply complete compatible local provenance.
+   * Missing facts leave the original target measurement route in control.
+   * These bounds come from that same configured runner, never a new profile.
+   */
+  targetBaselineIdentity?(request: Readonly<{
+    checkoutRoot: string; targetTip: string; targetTree: string; ledger: SuiteLedgerName; commandName: string;
+    commands: readonly Readonly<{ name: string; command: CheckoutCommand }>[];
+    regenerate: readonly Readonly<{ name: string; command: CheckoutCommand }>[];
+  }>): Promise<Readonly<{ identity: TargetBaselineIdentity; timeoutMs: number; pollIntervalMs: number; signal: AbortSignal }> | undefined>;
 }>;
 
 export type WorkspaceManagerTimeouts = Readonly<{
@@ -649,15 +660,22 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions): Worksp
    * mutation run; a row of another tree, or one that names no tree, is never
    * a baseline.
    */
-  function targetBaseline(paths: readonly string[], targetTip: string, before: number): JudgedRunRecord | undefined {
+  /** Only one registered exact invocation supplements the original ledger sources. */
+  function baselineRows(paths: readonly string[], targetTip: string, ledger: SuiteLedgerName): readonly JudgedRunRecord[] {
+    const rows = paths.flatMap((path) => readRunHistory(path));
+    const shared = measuredBaselines.get(baselineKey(targetTip, ledger))?.row;
+    return shared === undefined || rows.some((row) => canonicalHash(row) === canonicalHash(shared)) ? rows : [...rows, shared];
+  }
+
+  function targetBaseline(paths: readonly string[], targetTip: string, before: number, ledger: SuiteLedgerName): JudgedRunRecord | undefined {
     const tree = treeOf(targetTip);
     if (tree === null) return undefined;
-    return latestRunOfTree(paths.flatMap((path) => readRunHistory(path)), tree, before);
+    return latestRunOfTree(baselineRows(paths, targetTip, ledger), tree, before);
   }
 
   /** The runs of `tree` recorded before `before`, whatever ran beside them: the rows a budget is judged against (NO-LOAD-BLOCK, audit A-05). */
-  function measuredRunsOfTree(paths: readonly string[], tree: string, before: number): readonly JudgedRunRecord[] {
-    return runsOfTree(paths.flatMap((path) => readRunHistory(path)), tree)
+  function measuredRunsOfTree(paths: readonly string[], tree: string, before: number, targetTip: string, ledger: SuiteLedgerName): readonly JudgedRunRecord[] {
+    return runsOfTree(baselineRows(paths, targetTip, ledger), tree)
       .filter((row) => Date.parse(row.timestamp ?? "") < before);
   }
 
@@ -725,7 +743,7 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions): Worksp
     }
     const before = Date.parse(current.timestamp!);
     const measured = measuredBaselines.get(baselineKey(judge.targetTip, ledger));
-    const reference = targetBaseline(baselineLedgers(judge.record, cwd, ledger), judge.targetTip, before);
+    const reference = targetBaseline(baselineLedgers(judge.record, cwd, ledger), judge.targetTip, before, ledger);
     if (reference === undefined) {
       return builtinGate(name, "fail",
         `unmeasured: no run of the target's tree (${judge.targetTip}) in ${ledgerPath} to judge this run against${measured?.why === undefined ? "" : `: ${measured.why}`}`,
@@ -772,7 +790,7 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions): Worksp
     // measured first ({@link ensureTargetBaselines}). A breach with no target
     // value, a worse one or an unowned breach fails. No allowance, no re-run.
     const targetTree = treeOf(judge.targetTip);
-    const baseRows = targetTree === null ? [] : measuredRunsOfTree(baselineLedgers(judge.record, cwd, ledger), targetTree, before);
+    const baseRows = targetTree === null ? [] : measuredRunsOfTree(baselineLedgers(judge.record, cwd, ledger), targetTree, before, judge.targetTip, ledger);
     const budgetVerdicts = breaches.map((breach) => {
       const spec = budgets[breach.gate]!;
       const field = (row: unknown): number | undefined => budgetFieldOf(row, spec.field);
@@ -812,8 +830,44 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions): Worksp
    * only ever the row found by the tree it measured — never a row adopted
    * because this manager ran it (WF-1b3c-FIX MED-3).
    */
-  const measuredBaselines = new Map<string, Readonly<{ why?: string; paths?: readonly string[] }>>();
+  const measuredBaselines = new Map<string, Readonly<{ why?: string; paths?: readonly string[]; row?: JudgedRunRecord }>>();
   const baselineKey = (targetTip: string, ledger: SuiteLedgerName): string => `${targetTip}\u0000${ledger}`;
+
+  /** Admit THIS registered producer invocation, never an arbitrary peer ledger or last row. */
+  function acquiredBaseline(result: TargetBaselineAcquisitionResult, ledger: SuiteLedgerName, tree: string): Readonly<{ row?: JudgedRunRecord; why?: string }> {
+    if (result.kind !== "recorded") return { why: `shared acquisition ${result.kind}: ${result.reason}` };
+    if (!result.settled) return { why: `shared acquisition retained an unsettled native result (${result.receiptSha256})` };
+    if (!isPlainObject(result.receipt) || !isPlainObject(result.receipt.result)) return { why: "shared acquisition receipt is malformed" };
+    const proof = result.receipt.result;
+    const origin = store.load(result.origin.workspaceId);
+    if (origin === null || origin.lease.nonce !== result.origin.leaseNonce || origin.lease.generation !== result.origin.leaseGeneration
+      || leaseExpired(origin, now().getTime()) || isTerminalWorkspaceState(origin.state)) {
+      return { why: "shared baseline origin no longer has the exact live registered lease" };
+    }
+    if (proof.targetTree !== tree || proof.ledger !== ledger || proof.cleanBefore !== true || proof.cleanAfter !== true
+      || proof.regeneratePassed !== true || proof.commandsPassed !== true || !isPlainObject(proof.row)
+      || typeof proof.invocationId !== "string" || typeof proof.rowSha256 !== "string"
+      || typeof proof.startedAt !== "number" || !Number.isFinite(proof.startedAt)
+      || typeof proof.finishedAt !== "number" || !Number.isFinite(proof.finishedAt) || proof.finishedAt < proof.startedAt) {
+      return { why: "shared baseline receipt does not bind this tree, ledger and clean execution" };
+    }
+    const path = join(origin.lease.worktreePath, suiteLedgerPaths(options.engineRelative)[ledger]);
+    const row = runForInvocation(path, proof.invocationId);
+    const stamp = Date.parse(row?.timestamp ?? "");
+    if (row === undefined || canonicalHash(row) !== proof.rowSha256 || canonicalHash(proof.row) !== proof.rowSha256 || !Number.isFinite(stamp)
+      || stamp < proof.startedAt || stamp > proof.finishedAt) return { why: "shared baseline exact native row is missing, changed or not fresh" };
+    const budgets = new Set(Object.keys(ROOT_POLICY.workflow.failureOwners.budgets[ledger]));
+    // The existing policy parses this unknown boundary value before using it.
+    const completion = currentQualificationOutcome(row, { invocationId: proof.invocationId, treeId: tree, producer: ledger,
+      outer: proof.outer as RunQualificationTerminal | undefined, judgedBudgets: budgets });
+    if (completion.kind !== "pass") return { why: `shared baseline ${completion.message}` };
+    // Complete/settled accounted failures remain evidence, never a shared success.
+    const successful = commandTerminalOutcome(proof.outer as RunQualificationTerminal, "shared baseline outer command", 0);
+    if (successful.kind !== "pass" || (row.failures?.length ?? 0) !== 0) return { why: "shared baseline command or test census failed" };
+    const unpassed = row.qualification?.outcomes.filter((outcome) => outcome.kind !== "pass") ?? [];
+    if (unpassed.length > 0) return { why: `shared baseline has non-passing outcomes: ${unpassed.map((outcome) => `${outcome.gate}=${outcome.kind}`).join(", ")}` };
+    return { row };
+  }
 
   /**
    * EVERY MOVE OF A WORKTREE KEEPS ITS CHECKOUT FILES: a checkout or a merge
@@ -867,15 +921,16 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions): Worksp
     const budgetFields = (ledger: SuiteLedgerName): readonly string[] => Object.values(ROOT_POLICY.workflow.failureOwners.budgets[ledger] as Readonly<Record<string, Readonly<{ budget: string; field: string }>>>)
       .filter((spec) => ownersOf(taskRows, spec.budget).length > 0).map((spec) => spec.field);
     const missing = wanted.filter((ledger) => !measuredBaselines.has(baselineKey(targetTip, ledger)) &&
-      (targetBaseline(baselineLedgers(record, cwd, ledger), targetTip, Number.POSITIVE_INFINITY) === undefined ||
+      (targetBaseline(baselineLedgers(record, cwd, ledger), targetTip, Number.POSITIVE_INFINITY, ledger) === undefined ||
         (budgetFields(ledger).length > 0 && targetTree !== null &&
-          !measuredRunsOfTree(baselineLedgers(record, cwd, ledger), targetTree, Number.POSITIVE_INFINITY)
+          !measuredRunsOfTree(baselineLedgers(record, cwd, ledger), targetTree, Number.POSITIVE_INFINITY, targetTip, ledger)
             .some((row) => budgetFields(ledger).every((path) => budgetFieldOf(row, path) !== undefined)))));
     if (missing.length === 0) return;
-    progress(`baseline: measuring ${missing.join(", ")} at the target's tip ${targetTip}`);
+    progress(`baseline: acquiring ${missing.join(", ")} at the target's tip ${targetTip}`);
     moveWorktree(cwd, () => git.checkoutDetached(cwd, targetTip, timeouts.worktreeMs, true));
     try {
-      await runCheckoutPhase(config, "regenerate", (name, command) => commands.run(cwd, name, command));
+      const regenerated = await runCheckoutPhase(config, "regenerate", (name, command) => commands.run(cwd, name, command));
+      const regeneratedPassed = regenerated.every((step) => step.status === "pass" && supervisedCommandOutcome(step.evidence?.terminal, "baseline regenerate command", 0).kind === "pass");
       const rewritten = statusPaths(git.status(cwd, timeouts.inspectMs));
       for (const ledger of missing) {
         const name = ledgerSuiteCommand(ledger);
@@ -887,17 +942,57 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions): Worksp
           measuredBaselines.set(baselineKey(targetTip, ledger), { why: `the regenerate phase rewrote ${String(rewritten.length)} path(s) at the target's tip: its committed tree is not converged, so no run there measures it`, paths: rewritten });
           continue;
         }
-        const started = now().getTime();
-        // Through the one sequencer: the suite's producers run first, as in its gate.
-        const outcome = (await runDeclaredCommands(config, "baseline", [name], (step, command) => commands.run(cwd, step, command))).at(-1)!;
+        const execute = async () => {
+          const started = now().getTime();
+          const cleanBefore = targetTree !== null && currentTreeUnchanged(cwd, targetTree);
+          // The existing sequencer and runner retain producers, retries, logs and cleanup.
+          const steps = await runDeclaredCommands(config, "baseline", [name], (step, command) => commands.run(cwd, step, command));
+          const outcome = steps.at(-1)!;
+          const left = statusPaths(git.status(cwd, timeouts.inspectMs));
+          const cleanAfter = targetTree !== null && currentTreeUnchanged(cwd, targetTree);
+          return { started, finishedAt: now().getTime(), cleanBefore, cleanAfter, outcome, steps, left };
+        };
+        const acquisition = targetTree === null || !regeneratedPassed ? undefined : await commands.targetBaselineIdentity?.({
+          checkoutRoot: cwd, targetTip, targetTree, ledger, commandName: name,
+          commands: commandsRun(config.commands, [name]).map((step) => ({ name: step, command: config.commands[step]! })),
+          regenerate: commandsRun(config.commands, config.phases.regenerate).map((step) => ({ name: step, command: config.commands[step]! })),
+        });
+        if (acquisition !== undefined && targetTree !== null) {
+          if (acquisition.identity.ledger !== ledger || acquisition.identity.gate.treeId !== targetTree) {
+            throw new InputError("baseline runner identity names another target tree or ledger", "baseline_acquisition_identity_mismatch");
+          }
+          const result = await acquireTargetBaseline({ registry, identity: acquisition.identity,
+            origin: { workspaceId: record.workspaceId, leaseGeneration: record.lease.generation, leaseNonce: record.lease.nonce },
+            timeoutMs: acquisition.timeoutMs, pollIntervalMs: acquisition.pollIntervalMs, signal: acquisition.signal,
+            onProgress: (event) => progress(`baseline ${ledger}: ${event.role} ${event.state} ${event.key}`),
+            produce: async () => {
+              const run = await execute();
+              const invocationId = run.outcome.evidence?.invocationId;
+              const terminal = run.outcome.evidence?.terminal;
+              const row = invocationId === undefined ? undefined : runForInvocation(join(cwd, suiteLedgerPaths(options.engineRelative)[ledger]), invocationId);
+              const outer = invocationId === undefined || terminal === undefined ? undefined : qualificationTerminal(invocationId, targetTree, terminal);
+              return { receipt: { targetTree, ledger, invocationId: invocationId ?? null, rowSha256: row === undefined ? null : canonicalHash(row), row: row ?? null,
+                regeneratePassed: regeneratedPassed,
+                commandsPassed: run.steps.every((step) => step.status === "pass" && supervisedCommandOutcome(step.evidence?.terminal, "baseline declared command", 0).kind === "pass"),
+                startedAt: run.started, finishedAt: run.finishedAt, cleanBefore: run.cleanBefore, cleanAfter: run.cleanAfter,
+                outer: outer ?? null, outcome: persistedGate(run.outcome) },
+                terminal: run.steps.findLast((step) => step.evidence?.terminal !== undefined)?.evidence?.terminal };
+            },
+          });
+          if (result.kind !== "ineligible") {
+            measuredBaselines.set(baselineKey(targetTip, ledger), acquiredBaseline(result, ledger, targetTree));
+            continue;
+          }
+        }
+        // Absent native provenance retains the existing unshared route and historical target protocol.
+        const { started, outcome, left } = await execute();
         const row = readRunHistory(join(cwd, suiteLedgerPaths(options.engineRelative)[ledger])).at(-1);
-        const left = statusPaths(git.status(cwd, timeouts.inspectMs));
         measuredBaselines.set(baselineKey(targetTip, ledger),
           row === undefined || !(Date.parse(row.timestamp ?? "") >= started) || row.mutation === true
             ? { why: `the target's baseline run (${name}) recorded no judged run (${outcome.message})` }
             : left.length > 0
               ? { why: `the target's baseline run (${name}) left ${String(left.length)} path(s) changed: it did not measure the committed tree`, paths: left }
-              : targetBaseline(baselineLedgers(record, cwd, ledger), targetTip, Number.POSITIVE_INFINITY) === undefined
+              : targetBaseline(baselineLedgers(record, cwd, ledger), targetTip, Number.POSITIVE_INFINITY, ledger) === undefined
                 ? { why: `the target's baseline run (${name}) recorded a run that names no tree of the target (its runner records no tree id, or the tree changed while it ran)` }
                 : {});
       }
