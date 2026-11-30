@@ -1063,7 +1063,30 @@ test("draft CI defers before checkout and keeps complete final qualification", (
     assert.match(run.stdout, text);
   }
   assert.ok(ci.jobs.gate.steps[1].uses.startsWith("actions/checkout@"));
+  const scripts = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).scripts;
+  assert.ok(Object.hasOwn(ci.on, "workflow_dispatch"), "manual CI must be available");
+  const manualScans = new Set();
+  for (const [file, jobId, script] of [
+    ["docs-links.yml", "links", "docs:links"],
+    ["secret-scan.yml", "scan", "check:secrets"],
+  ]) {
+    const dedicated = load(file);
+    assert.deepEqual(dedicated.on.push, ci.on.push, file + ": cover main pushes");
+    for (const event of ["pull_request", "merge_group"]) assert.ok(Object.hasOwn(dedicated.on, event), file + ": missing " + event);
+    const job = dedicated.jobs[jobId];
+    assert.equal(job.if, undefined, file + ": run the dedicated check on every trigger");
+    assert.ok(!job["continue-on-error"], file + ": surface scan failures");
+    assert.equal(typeof scripts[script], "string", "missing package script " + script);
+    const runsScan = (step) => step.run === scripts[script] || step.run === `npm run ${script}`;
+    assert.ok(job.steps.some((step) => runsScan(step) && step.if === undefined && !step["continue-on-error"]), file + ": run the scan unconditionally");
+    const gated = ci.jobs.gate.steps.filter(runsScan);
+    assert.equal(gated.length, 1, "retain the manual scan: " + script);
+    assert.equal(gated[0].if, "github.event_name == 'workflow_dispatch'", script);
+    assert.ok(!gated[0]["continue-on-error"], "manual CI must surface scan failures: " + script);
+    manualScans.add(gated[0]);
+  }
   for (const step of ci.jobs.gate.steps.slice(1)) {
+    if (manualScans.has(step)) continue;
     assert.ok(step.if === undefined || step.if === "success()", "later gate work must remain skipped after the draft prerequisite fails");
   }
   for (const command of ["npm run typecheck", "npm --prefix engine run typecheck", "npm run test:public", "npm run build", "npm --prefix engine run build:bundle", "make -C engine/guardian all"]) {

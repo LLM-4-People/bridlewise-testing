@@ -49,6 +49,7 @@ jobs:
             engine/package-lock.json
 
       - name: Check relative docs links
+        if: github.event_name == 'workflow_dispatch'
         run: node scripts/check-docs-links.mjs
 
       - name: Install web dependencies
@@ -69,6 +70,7 @@ jobs:
         run: npm --prefix engine run typecheck
 
       - name: Scan for secrets and private paths
+        if: github.event_name == 'workflow_dispatch'
         run: npm run check:secrets
 
       - name: Public smoke tests
