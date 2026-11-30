@@ -290,6 +290,23 @@ test.describe("cockpit-boot-owner (browser)", () => {
               (element.tagName === "BUTTON" && (rect.width < 24 || rect.height < 24));
           }).map((element) => element.getAttribute("data-verb-id") ?? element.className);
       }), `scope content and long action labels fit at ${width}px`).toEqual([]);
+      // Containment alone allowed a phone's answer to become a character
+      // column. This two-result answer must keep its context, both actions,
+      // and the opened explanation's provenance in view together.
+      await expect.poll(() => scope.evaluate((root) => {
+        const viewport = root.querySelector<HTMLElement>(":scope > .body")!.getBoundingClientRect();
+        const inView = (element: HTMLElement): boolean => {
+          const bounds = element.getBoundingClientRect();
+          return bounds.top >= viewport.top - 1 && bounds.bottom <= viewport.bottom + 1;
+        };
+        return {
+          context: inView(root.querySelector<HTMLElement>(".beat-scope .what")!),
+          actions: [...root.querySelectorAll<HTMLElement>('[data-finding] [data-verb-id^="code.search.open/"]')].every(inView),
+          provenance: inView(root.querySelector<HTMLElement>("[data-finding] .asof")!),
+        };
+      }), `opened answer, actions and provenance remain in view at ${width}px`).toEqual({
+        context: true, actions: true, provenance: true,
+      });
       await scope.locator('[data-verb-id="scope.close"]').click();
       await expect(scope).toHaveCount(0);
     }
