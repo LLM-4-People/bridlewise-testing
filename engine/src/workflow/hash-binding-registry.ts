@@ -737,7 +737,7 @@ function blankBlocks(text: string, begin: string, end: string): string {
  */
 function stripGeneratedParts(path: string, text: string): string {
   const pinBearing = suiteRegeneratedPaths().has(path) || Object.values(PIN_AUTHORITY_PATHS).some((pinned) => `engine/${pinned}` === path);
-  return GENERATED_BLOCKS.reduce((current, block) => blankBlocks(current, block.begin, block.end), pinBearing ? stripRegeneratedPins(path, text) : text);
+  return GENERATED_BLOCKS.filter((block) => block.path === path).reduce((current, block) => blankBlocks(current, block.begin, block.end), pinBearing ? stripRegeneratedPins(path, text) : text);
 }
 
 /**
