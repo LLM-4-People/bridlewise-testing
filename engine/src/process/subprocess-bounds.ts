@@ -103,15 +103,26 @@ export function cpuLimitedInvocation(command: string, args: readonly string[], b
 /**
  * Puts THIS process under `bounds`' kernel CPU limit ({@link kernelCpuLimit}: soft, then hard: SIGXCPU, then
  * SIGKILL), through `prlimit`; every process it starts from now on inherits the limit, each counting its own
- * CPU work. Returns why it could not, or null once `/proc/self/limits` shows the limit in force.
+ * CPU work. A tighter inherited soft or hard limit is kept. Returns why it could not, or null once
+ * `/proc/self/limits` shows the effective pair in force.
  */
 export function limitOwnCpu(bounds: SubprocessBounds): string | null {
-  const { soft, hard } = kernelCpuLimit(bounds);
+  const requested = kernelCpuLimit(bounds);
+  const validSeconds = (value: number): boolean => Number.isSafeInteger(value) && value >= 0;
+  if (![requested.soft, requested.hard].every(validSeconds) || requested.soft > requested.hard) return `the configured CPU limit is invalid (${String(requested.soft)}:${String(requested.hard)} s)`;
+  const inherited = ownCpuTimeLimit();
+  if (inherited === undefined) return `the inherited CPU limit is unreadable (configured ${String(requested.soft)}:${String(requested.hard)} s)`;
+  const tighter = (configured: number, held: string): number => held === "unlimited" ? configured : Math.min(configured, Number(held));
+  const soft = tighter(requested.soft, inherited.soft);
+  const hard = tighter(requested.hard, inherited.hard);
+  const context = `inherited ${inherited.soft}:${inherited.hard}, configured ${String(requested.soft)}:${String(requested.hard)}, effective ${String(soft)}:${String(hard)} s`;
+  if (![soft, hard].every(validSeconds) || soft > hard) return `cannot compose CPU limits (${context})`;
+  if (inherited.soft === String(soft) && inherited.hard === String(hard)) return null;
   const set = spawnSync("prlimit", ["--pid", String(process.pid), `--cpu=${String(soft)}:${String(hard)}`], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-  if (set.error !== undefined || set.status !== 0) return `prlimit ${set.error !== undefined ? set.error.message : `exited ${String(set.status)}: ${set.stderr.trim()}`}`;
+  if (set.error !== undefined || set.status !== 0) return `prlimit ${set.error !== undefined ? set.error.message : `exited ${String(set.status)}: ${set.stderr.trim()}`} (${context})`;
   const inForce = ownCpuTimeLimit();
   return inForce?.soft === String(soft) && inForce.hard === String(hard) ? null
-    : `the CPU limit in force reads ${inForce === undefined ? "nothing" : `${inForce.soft}:${inForce.hard}`}, not ${String(soft)}:${String(hard)} s`;
+    : `the CPU limit in force reads ${inForce === undefined ? "nothing" : `${inForce.soft}:${inForce.hard}`}, not ${String(soft)}:${String(hard)} s (${context})`;
 }
 
 /**
