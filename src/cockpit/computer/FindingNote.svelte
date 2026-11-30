@@ -114,6 +114,8 @@
   .body {
     min-width: 0;
     flex: 1;
+    /* Names, paths and provenance stay readable inside a narrow sheet. */
+    overflow-wrap: anywhere;
   }
   .sentence {
     font-size: var(--f-ui-size);
