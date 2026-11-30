@@ -428,7 +428,11 @@ test("ModuleRegistrar family: malformed namespace aliases, executable syntax and
   assert.doesNotThrow(() => readArchitectureModuleDecisionFamily(active), "the exact missing-import and attributes baseline is valid");
   const missingText = active.filter((source) => source.path !== FAMILY_KERNEL);
   assert.throws(() => readArchitectureModuleDecisionFamily(missingText), familyInvalid);
-  const attributes = familyChange(active, ARCHITECTURE_MODULES_PATH, (text) => text.replace(/(import \* as [^\n]+ from "[^"\n]+")\s*;/u, '$1 with { type: "json" };'));
+  const namespaceImports = familyText(active, ARCHITECTURE_MODULES_PATH).split("\n").filter((line) => line.startsWith("import * as "));
+  assert.equal(namespaceImports.length, 1, "the canonical one-leaf fixture has one namespace import");
+  const namespaceImport = namespaceImports[0]!;
+  assert.ok(namespaceImport.endsWith(";"), "the selected declaration includes its terminator");
+  const attributes = familyChange(active, ARCHITECTURE_MODULES_PATH, (text) => text.replace(namespaceImport, `${namespaceImport.slice(0, -1)} with { type: "json" };`));
   assert.notEqual(familyText(attributes, ARCHITECTURE_MODULES_PATH), familyText(active, ARCHITECTURE_MODULES_PATH));
   assert.throws(() => readArchitectureModuleDecisionFamily(attributes), familyInvalid, "loading attributes are not a static TS decision import");
 });
