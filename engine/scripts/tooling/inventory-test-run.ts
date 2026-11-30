@@ -85,10 +85,10 @@ export type InventoryTestAccounting = Readonly<{
    */
   loadCrashCount: number;
   /**
-   * Files the suite watchdog KILLED (`engineSuiteWatchdog`): node reports each
-   * as one more aborted (cancelled) file-level test beside whatever of its own
-   * tests had reported, so, like a load crash, it is a terminal with no
-   * inventory id — reconciled exactly by the receipt, and named in `failures`.
+   * Interrupted files: watchdog aborts, or an emitted native process exit
+   * after child tests started. Each file wrapper is one terminal without an
+   * inventory id, beside any child outcomes — reconciled exactly by the
+   * receipt and named in `failures`. No missing wrapper is inferred here.
    */
   abortedFileCount: number;
   runnerSummary: TestRunnerSummary;
@@ -572,8 +572,8 @@ export function createInventoryTestAccountant(
   // Tracked so complete() can report the load-crash count for the receipt's
   // terminal-count reconciliation (see InventoryTestAccounting.loadCrashCount).
   const loadCrashSourceIds = new Set<string>();
-  // The files the suite watchdog killed (see abortedFileCount), each with the
-  // abort node reported for it.
+  // Interrupted file wrappers (see abortedFileCount), each with the native
+  // failure node reported for it. Their unfinished child IDs cannot pass.
   const abortedSourceIds = new Map<string, unknown>();
   const lifecycle = new Map<string, { enqueued: boolean; terminal: boolean }>();
   let failed = 0;
@@ -697,13 +697,28 @@ export function createInventoryTestAccountant(
         // wrapper that fails because a CHILD failed arrives after that
         // child's own resolved fail event has already been named.
         const wrapperSourceId = sourceIdForFile(root, data.file);
-        const failureType = (data.details?.error as { failureType?: unknown } | undefined)?.failureType;
+        const nativeError = data.details?.error as { failureType?: unknown; exitCode?: unknown; signal?: unknown } | undefined;
+        const failureType = nativeError?.failureType;
+        const abnormalProcessExit = (typeof nativeError?.signal === "string" && nativeError.signal.length > 0) ||
+          (typeof nativeError?.exitCode === "number" && Number.isSafeInteger(nativeError.exitCode) && nativeError.exitCode !== 0);
         if (wrapperSourceId !== undefined && failureType === "testAborted") {
           // THE WATCHDOG KILLED THIS FILE: its process never finished. Named
           // whether or not its own tests had reported — the file-level abort
           // is one more terminal node counts, and the reason the run failed.
           abortedSourceIds.set(wrapperSourceId, data.details?.error);
           const identity = `${wrapperSourceId} (killed by the suite watchdog — the file never finished)`;
+          failures.push(identity);
+          failureDetails.push({ identity, file: wrapperSourceId, line: data.line ?? null, column: data.column ?? null,
+            error: extractTestResultError(data.details?.error) });
+        } else if (wrapperSourceId !== undefined && resolvedSourceIds.has(wrapperSourceId) && abnormalProcessExit) {
+          // A FILE PROCESS EXITED AFTER ITS TESTS STARTED. Node supplies the
+          // native exitCode/signal on this emitted wrapper; a normal wrapper
+          // caused by a child's assertion is still not another failure row.
+          // Keep the file's actual failure and close only its enqueued tests
+          // that can no longer report. Never infer a signal or an OOM cause.
+          failed += 1;
+          abortedSourceIds.set(wrapperSourceId, data.details?.error);
+          const identity = `${wrapperSourceId} (the test process ended before completing its tests)`;
           failures.push(identity);
           failureDetails.push({ identity, file: wrapperSourceId, line: data.line ?? null, column: data.column ?? null,
             error: extractTestResultError(data.details?.error) });
@@ -776,10 +791,10 @@ export function createInventoryTestAccountant(
     // than observed: discovered (it was expected and accounted for) and
     // skipped (its assertions did not execute). Both counts move, so the
     // terminal-count identity holds and `skipped === 0` below refuses the run.
-    // A KILLED FILE'S UNFINISHED TESTS WERE CANCELLED BY THE KILL: the one in
+    // AN INTERRUPTED FILE'S UNFINISHED TESTS CANNOT REPORT: the one in
     // flight and every one not yet started were discovered (enqueued) and
     // will never report a terminal. They are counted cancelled — each is
-    // accounted for once — and the file's own row names the kill.
+    // accounted for once — and the file's own row names its observed ending.
     // Each is named like any cancelled test (`<file>::<test>`), so a receipt's
     // rows still match its failed + cancelled count.
     const entryById = new Map(inventory.tests.map((entry) => [entry.id, entry]));
