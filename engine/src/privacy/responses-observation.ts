@@ -25,14 +25,34 @@ export type ResponseEnvelopeOptions = ResponseObservationOptions & Readonly<{
   /** Complete trusted source contract for those roots; absent keeps native Responses semantics. */
   usageSchema?: UsageObservationSchema;
 }>;
+type ResponseEnvelopeInput = Readonly<{ headers: Readonly<Record<string, string>>; response?: unknown; evidence?: readonly unknown[] }>;
+
 export function observeResponseProtocol(value: unknown, options: ResponseObservationOptions): SnapshotJsonValue {
   return observe(value, options, false) as SnapshotJsonValue;
 }
 /** Trusted API wrapper; provider objects never select this normalization mode. */
-export function observeResponseEnvelope(value: Readonly<{ headers: Readonly<Record<string, string>>; response?: unknown; evidence?: readonly unknown[] }>, options: ResponseEnvelopeOptions): ResponseObservationEnvelope {
+export function observeResponseEnvelope(value: ResponseEnvelopeInput, options: ResponseEnvelopeOptions): ResponseObservationEnvelope {
   return observe(value, options, true) as ResponseObservationEnvelope;
 }
-function observe(value: unknown, options: ResponseEnvelopeOptions, envelope: boolean): SnapshotJsonValue | ResponseObservationEnvelope {
+/** Positions in the bounded response body only. A parent is a row index; the root has no parent or member ordinal. */
+export type ResponseBodyOccurrence = Readonly<{
+  parent: number | null;
+  sourceOrdinal: number | null;
+  projectedOrdinal: number | null;
+  kind: "object" | "array" | "string" | "number" | "boolean" | "null";
+}>;
+
+/** Host-only correspondence for this observation. Whole-body suppression, subtree replacement or argument normalization leaves no witness. */
+export function observeResponseEnvelopeWithWitness(value: ResponseEnvelopeInput, options: ResponseEnvelopeOptions): Readonly<{
+  observation: ResponseObservationEnvelope;
+  bodyWitness: readonly ResponseBodyOccurrence[] | null;
+}> {
+  const trace = new BodyProjectionTrace();
+  const observation = observe(value, options, true, trace) as ResponseObservationEnvelope;
+  return deepFreeze({ observation, bodyWitness: trace.finish(observation.response) });
+}
+
+function observe(value: unknown, options: ResponseEnvelopeOptions, envelope: boolean, trace?: BodyProjectionTrace): SnapshotJsonValue | ResponseObservationEnvelope {
   const limits = resolveResponsesTransportConfig(options.limits), policy = options.policy ?? DEFAULT_PRIVACY_POLICY;
   const structural = { maximumDepth: limits.maximumDepth, maximumNodes: limits.maximumNodes };
   let usageRoots: readonly (readonly (string | number)[])[] | undefined;
@@ -108,7 +128,9 @@ function observe(value: unknown, options: ResponseEnvelopeOptions, envelope: boo
     if (slot(location) === "credential" || sensitive(item, location)) {
       mapStringValues(item, text => { if (rememberableDeclaredValue(text)) localCredentials.push(text); return text; });
     }
-    return hidden(location) ? marker : item;
+    if (!hidden(location)) return item;
+    if (trace && location.path[0] === "response" && typeof item !== "string") trace.withhold();
+    return marker;
   });
   const texts: string[] = native ? [native.content, native.refusal, native.reasoning, native.model, native.finishReason] : [], keys = new Set<string>(), argumentsByPath = new Map<string, unknown>(), argumentsByText = new Map<string, unknown>();
   mapStringValues(visible, (text, location) => {
@@ -146,12 +168,18 @@ function observe(value: unknown, options: ResponseEnvelopeOptions, envelope: boo
     if (sensitive(item, location) && item !== null) return marker;
     if (typeof item !== "string") return item;
     const parsed = argumentsByPath.get(JSON.stringify(location.path));
-    if (parsed !== undefined) return renderArguments(parsed);
+    if (parsed !== undefined) {
+      if (trace && location.path[0] === "response") trace.withhold();
+      return renderArguments(parsed);
+    }
     if (held.includes(item)) return marker;
     if (slot(location) === "identity") return safeIdentity(item);
     return safeText(item);
   };
-  const observed = mapJsonValues(visible, redact, mapKey);
+  if (native !== undefined) trace?.withhold();
+  const observed = trace === undefined ? mapJsonValues(visible, redact, mapKey) : mapJsonValues(visible,
+    (item, location) => trace.value(item, redact(item, location), location),
+    (key, location) => trace.key(mapKey(key, location)));
   if (!envelope) return deepFreeze(observed) as SnapshotJsonValue;
   const result = observed as Record<string, unknown>, rawHeaders = record!.headers as Record<string, string>;
   const selected = options.selectedHeaders ?? Object.keys(rawHeaders);
@@ -168,6 +196,70 @@ function observe(value: unknown, options: ResponseEnvelopeOptions, envelope: boo
     : typeof rawError === "string" ? { message: safeText(rawError) } : undefined;
   return deepFreeze({ headers, ...(Object.hasOwn(result, "response") ? { response: result.response as SnapshotJsonValue } : {}),
     ...(display === undefined ? {} : { display }), ...(diagnostic === undefined ? {} : { diagnostic }) });
+}
+
+/** Private trace of the same mapJsonValues call. Only ordinal rows survive verification against the actual output. */
+class BodyProjectionTrace {
+  private complete = true;
+  private mappedKey = "";
+  private readonly parents: number[] = [];
+  private readonly nodes: {
+    parent: number | null; sourceOrdinal: number | null; edge: string; children: number;
+    kind: ResponseBodyOccurrence["kind"]; scalar: unknown;
+  }[] = [];
+
+  withhold(): void { this.complete = false; }
+
+  key(projected: string): string {
+    this.mappedKey = projected;
+    return projected;
+  }
+
+  value(source: unknown, projected: unknown, { path }: StringValueLocation): unknown {
+    if (!this.complete || path[0] !== "response") return projected;
+    // Strings may change only through the actual canonical redactor passed by the caller.
+    if (typeof source !== "string" && !Object.is(source, projected)) {
+      this.withhold();
+      return projected;
+    }
+    const kind = bodyNodeKind(source);
+    const depth = path.length - 1;
+    const parent = depth === 0 ? null : this.parents[depth - 1]!;
+    const sourceOrdinal = parent === null ? null : this.nodes[parent]!.children++;
+    const edge = parent !== null && this.nodes[parent]!.kind === "array" ? String(path.at(-1)) : this.mappedKey;
+    this.parents[depth] = this.nodes.length;
+    this.nodes.push({ parent, sourceOrdinal, edge, children: 0, kind, scalar: kind === "object" || kind === "array" ? undefined : projected });
+    return projected;
+  }
+
+  finish(body: SnapshotJsonValue | undefined): readonly ResponseBodyOccurrence[] | null {
+    if (!this.complete || body === undefined || this.nodes.length === 0) return null;
+    type Member = { ordinal: number; value: SnapshotJsonValue };
+    const members: Map<string, Member>[] = [];
+    const result: ResponseBodyOccurrence[] = [];
+    for (const node of this.nodes) {
+      const { parent, sourceOrdinal, kind } = node;
+      const member = parent === null ? { ordinal: null, value: body } : members[parent]?.get(node.edge);
+      if (member === undefined || bodyNodeKind(member.value) !== kind) return null;
+      if (parent !== null) {
+        if (this.nodes[parent]!.kind === "array" && member.ordinal !== sourceOrdinal) return null;
+        members[parent]!.delete(node.edge);
+      }
+      if (member.value !== null && typeof member.value === "object") {
+        const entries = Object.entries(member.value);
+        if (entries.length !== node.children) return null;
+        members[result.length] = new Map(entries.map(([key, value], ordinal) => [key, { ordinal, value }]));
+      } else if (!Object.is(member.value, node.scalar)) return null;
+      result.push({ parent, sourceOrdinal, projectedOrdinal: member.ordinal, kind });
+    }
+    return result;
+  }
+}
+
+function bodyNodeKind(value: unknown): ResponseBodyOccurrence["kind"] {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  return typeof value as "object" | "string" | "number" | "boolean";
 }
 
 /** Sensitive-key vocabulary includes token counts; native count slots use the canonical protocol schema. */

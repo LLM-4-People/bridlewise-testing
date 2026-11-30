@@ -7,7 +7,7 @@ import { ALL_ERROR_TYPES, LLMError } from "../../src/shared/llm/errors.ts";
 import { heldValues } from "../../src/privacy/held-set.ts";
 import type { LLMConfig } from "../../src/shared/llm/config.ts";
 import { knownSecretLabels, forgetKnownSecret, registerKnownSecret, knownSecretSpans, knownSecretRegistryGeneration } from "../../src/privacy/secret-intelligence.ts";
-import { observeResponseProtocol, observeResponseEnvelope, type ResponseEnvelopeOptions } from "../../src/privacy/responses-observation.ts";
+import { observeResponseProtocol, observeResponseEnvelope, observeResponseEnvelopeWithWitness, type ResponseEnvelopeOptions } from "../../src/privacy/responses-observation.ts";
 import { createPrivacyPolicy, redactionReplacement } from "../../src/privacy/privacy-policy.ts";
 import { InputError } from "../../src/kernel/errors.ts";
 import { RequestQueue } from "../../src/shared/llm/queue.ts";
@@ -612,6 +612,66 @@ test("Native envelope shares declarations across every header and body field wit
     assert.equal(Object.hasOwn(view.headers, "x-api-key"), false, "unselected header participates only in the detector context");
     assert.ok(view.display!.content.includes(marker)); assert.ok(view.display!.toolCalls[0]!.function.arguments.includes(marker));
     assert.equal(Object.isFrozen(view), true); assert.equal(Object.isFrozen(view.headers), true); assert.equal(Object.isFrozen(view.display!.toolCalls[0]!.function), true);
+  }
+});
+
+test("Body witnesses retain each source and projected ordinal when a held key becomes numeric", () => {
+  const held = "meadow";
+  const input = { headers: { "content-language": "en" }, evidence: [{ note: "earlier" }],
+    response: { "0": "linen", willow: [17, true, null, {}, []], [held]: [29, true, null, {}, []] } };
+  const options = { kind: "error" as const, limits: TEST_TRANSPORT, heldCredentials: heldValues("test", [held]) };
+  const result = observeResponseEnvelopeWithWitness(input, options);
+  assert.deepEqual(result.observation, observeResponseEnvelope(input, options));
+  assert.equal(Object.hasOwn(result.observation, "bodyWitness"), false);
+  const projected = result.observation.response as Record<string, unknown>;
+  assert.deepEqual(Object.keys(projected), ["0", "1", "willow"]);
+  assert.deepEqual(projected["1"], input.response[held]);
+  assert.deepEqual(projected.willow, input.response.willow);
+  const rows = result.bodyWitness;
+  assert.ok(rows);
+  assert.equal(rows.length, 14);
+  assert.ok(Object.isFrozen(result) && Object.isFrozen(rows) && rows.every(row => Object.isFrozen(row)));
+  for (const row of rows) assert.deepEqual(Reflect.ownKeys(row).sort(), ["kind", "parent", "projectedOrdinal", "sourceOrdinal"]);
+  function occurrence(parent: number | null, sourceOrdinal: number | null, projectedOrdinal: number | null, kind: string) {
+    const index = rows!.findIndex(row => row.parent === parent && row.sourceOrdinal === sourceOrdinal);
+    assert.deepEqual(rows![index], { parent, sourceOrdinal, projectedOrdinal, kind });
+    return index;
+  }
+  const root = occurrence(null, null, null, "object");
+  occurrence(root, 0, 0, "string");
+  for (const [source, projectedIndex] of [[1, 2], [2, 1]] as const) {
+    const branch = occurrence(root, source, projectedIndex, "array");
+    for (const [index, kind] of ["number", "boolean", "null", "object", "array"].entries()) occurrence(branch, index, index, kind);
+  }
+});
+
+test("Body witnesses distinguish an absent response from a null root and withhold normalized bodies", () => {
+  const options = { kind: "error" as const, limits: TEST_TRANSPORT };
+  assert.equal(observeResponseEnvelopeWithWitness({ headers: {} }, options).bodyWitness, null);
+  assert.deepEqual(observeResponseEnvelopeWithWitness({ headers: {}, response: null }, options).bodyWitness,
+    [{ parent: null, sourceOrdinal: null, projectedOrdinal: null, kind: "null" }]);
+  for (const response of [{ password: {} }, { password: [] }, { password: 17 }, { password: false },
+    { arguments: '[ "linen" ]' }, { arguments: '["linen"]' }]) {
+    const input = { headers: {}, response };
+    const result = observeResponseEnvelopeWithWitness(input, options);
+    assert.deepEqual(result.observation, observeResponseEnvelope(input, options));
+    assert.equal(result.bodyWitness, null);
+  }
+});
+
+test("Requesting a witness preserves native withholding and observation limits", () => {
+  const input = { headers: { "content-language": "en" }, response: responseResource({ status: "queued", content: "later" }) };
+  const native = observeResponseEnvelopeWithWitness(input, { limits: TEST_TRANSPORT });
+  assert.deepEqual(native.observation, { headers: {} });
+  assert.equal(native.bodyWitness, null);
+  const semantic = { headers: {}, response: responseResource({ output: [{ type: "reasoning", summary: [], encrypted_content: "linen" }] }) };
+  const terminal = observeResponseEnvelopeWithWitness(semantic, { limits: TEST_TRANSPORT });
+  assert.deepEqual(terminal.observation, observeResponseEnvelope(semantic, { limits: TEST_TRANSPORT }));
+  assert.equal(JSON.stringify(terminal.observation.response).includes("linen"), false);
+  assert.equal(terminal.bodyWitness, null);
+  const options = { kind: "error" as const, limits: { ...TEST_TRANSPORT, maximumResponseBytes: 2 } };
+  for (const observe of [observeResponseEnvelope, observeResponseEnvelopeWithWitness]) {
+    assert.throws(() => observe({ headers: {}, response: { note: "linen" } }, options), { code: "responses_observation_too_large" });
   }
 });
 
