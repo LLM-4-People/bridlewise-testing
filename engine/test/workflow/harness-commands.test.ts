@@ -1292,10 +1292,12 @@ test("HarnessCommands: one regenerate converges after a contract source edit, an
     assert.notEqual(readFileSync(outputs[0]!, "utf8"), stale, "the first pass rewrites the artifact for the new source pin");
     await harnessRegenerate(engine, { write: true });
     assert.deepEqual(bytes(), afterFirst, "a second regenerate must change nothing");
-    const current = await harnessCheck(engine, { skipTypecheck: true });
+    // The schema check reads the on-disk policy and artifact on each call.
+    const checkOptions = { skipTypecheck: true, skipArchitecture: true, skipInventory: true } as const;
+    const current = await harnessCheck(engine, checkOptions);
     assert.equal(current.result.configSchemaArtifact.status, "pass");
     writeFileSync(outputs[0]!, stale);
-    const refused = await harnessCheck(engine, { skipTypecheck: true });
+    const refused = await harnessCheck(engine, checkOptions);
     assert.equal(refused.result.configSchemaArtifact.status, "fail");
     assert.equal(refused.result.allPassed, false);
   } finally {
