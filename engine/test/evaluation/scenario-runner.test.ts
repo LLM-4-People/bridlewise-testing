@@ -1,21 +1,237 @@
 import assert from "node:assert/strict";
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 
-import { createScenarioRunner, checkOracle } from "../../src/evaluation/scenario-runner.ts";
+import { ensureTestProcessSupervisor } from "../../guardian/build.ts";
+import { SEED_PROJECTS, SEED_SCENARIOS } from "../../src/evaluation/scenarios.ts";
+import { createScenarioRunner, checkOracle, type OfflineTrial, type ScenarioRunner } from "../../src/evaluation/scenario-runner.ts";
 import type {
   CellExecutionRequest,
   HiddenOracle,
   MatrixDocument,
 } from "../../src/evaluation/types.ts";
+import { sha256 } from "../../src/kernel/integrity.ts";
+import { ROOT_POLICY } from "../../src/kernel/root-policy.ts";
+import { runBoundedTestProcess } from "../../src/process/supervised-run.ts";
 import type { ChatStreamEvent, ProviderAdapter } from "../../src/runtime/provider-adapter.ts";
 import { makeMockProvider as sharedMakeMockProvider } from "../support/mock-provider.ts";
 import { makeTimelineRecorder } from "../support/timeline.ts";
 import { devMatrix } from "../support/matrix.ts";
-import { mkTempDir } from "../support/temp-dir.ts";
+import { mkTempDir, withTempDir } from "../support/temp-dir.ts";
 import { address, serve, type UpstreamRequest } from "../support/loopback-upstream.ts";
 
 const mkTimeline = (dir: string) => makeTimelineRecorder(dir, "eval-test");
+
+type CheckOutcome = { id: string; passed: boolean };
+
+test("evaluation/scenario-runner: existing cell-only adapters implement the matrix runner", () => {
+  const factory = createScenarioRunner();
+  const adapter: ScenarioRunner = { runCell: factory.runCell };
+  assert.equal(adapter.runCell, factory.runCell);
+  assert.equal(typeof factory.compareOfflineTrial, "function");
+});
+
+function offlineRequest(): OfflineTrial {
+  return {
+    taskId: "held-out-example",
+    input: "source",
+    verifier: "two-case verifier",
+    checks: [{ id: "target", kind: "target" }, { id: "control", kind: "control" }],
+    baseline: "original",
+    candidate: "proposed",
+    maxBytes: 4096,
+    execute: strategy => strategy,
+    verify: artifact => [
+      { id: "target", passed: artifact === "proposed" },
+      { id: "control", passed: true },
+    ],
+  };
+}
+
+test("evaluation/scenario-runner: the offline trial compares actual Python artifacts with the same independent fixture tests", () => {
+  const project = SEED_PROJECTS.find(entry => entry.displayName === "py-failing-tests");
+  assert.ok(project);
+  const scenario = SEED_SCENARIOS.find(entry => entry.projectRef === project.projectId);
+  assert.ok(scenario);
+  const directory = join(import.meta.dirname, "../fixtures/eval-projects", project.displayName);
+  const input = readFileSync(join(directory, "main.py"), "utf8");
+  const verifier = readFileSync(join(directory, "test_main.py"), "utf8");
+  const repair = (source: string) => source
+    .replace("return a / b", "return None if b == 0 else a / b")
+    .replace("return int(value)", "return None if value == '' else int(value)");
+  const fixed = repair(input);
+  const checks = [
+    { id: "test_divide_by_zero", kind: "target" },
+    { id: "test_divide_normal", kind: "control" },
+    { id: "test_parse_empty", kind: "target" },
+  ] as const;
+  const supervisor = ensureTestProcessSupervisor();
+  const result = createScenarioRunner().compareOfflineTrial({
+    taskId: scenario.scenarioId, input, verifier, checks,
+    baseline: "unchanged fixture", candidate: "guard invalid inputs", maxBytes: 4096,
+    execute: (strategy, source) => {
+      assert.equal(source, input);
+      return strategy === "unchanged fixture" ? source : repair(source);
+    },
+    verify: artifact => withTempDir("offline-python-oracle-", root => {
+      assert.ok(artifact === input || artifact === fixed);
+      writeFileSync(join(root, "main.py"), artifact, { mode: 0o600, flag: "wx" });
+      writeFileSync(join(root, "test_main.py"), verifier, { mode: 0o600, flag: "wx" });
+      const run = runBoundedTestProcess(supervisor, ROOT_POLICY.verification.commandEffectInventory.pythonExecutable, ["-I", "-B", "-S", "-c", [
+        "import json, sys, unittest",
+        "sys.path.insert(0, '.')",
+        "from test_main import TestSuite",
+        "rows = []",
+        "for case in unittest.defaultTestLoader.loadTestsFromTestCase(TestSuite):",
+        "    result = case.run()",
+        "    assert result.testsRun == 1 and not (result.skipped or result.expectedFailures or result.unexpectedSuccesses)",
+        "    rows.append({'id': case.id().rsplit('.', 1)[1], 'passed': result.wasSuccessful()})",
+        "print(json.dumps(rows))",
+      ].join("\n")], { cwd: root, env: { TMPDIR: root }, timeoutMs: 10_000, killGraceMs: 500 });
+      assert.equal(run.error, undefined);
+      assert.equal(run.status, 0, run.stderr);
+      const rows: CheckOutcome[] = JSON.parse(run.stdout);
+      return rows;
+    }),
+  });
+  assert.equal(result.decision, "candidate");
+  assert.equal(result.baseline?.artifactHash, sha256(input));
+  assert.equal(result.candidate?.artifactHash, sha256(fixed));
+  assert.deepEqual(result.baseline?.checks, [
+    { id: "test_divide_by_zero", passed: false },
+    { id: "test_divide_normal", passed: true },
+    { id: "test_parse_empty", passed: false },
+  ]);
+  assert.deepEqual(result.candidate?.checks, checks.map(({ id }) => ({ id, passed: true })));
+});
+
+test("evaluation/scenario-runner: unchanged behavior, regressions and crossed results retain the baseline", () => {
+  const runner = createScenarioRunner();
+  const request = offlineRequest();
+  const tie = runner.compareOfflineTrial({ ...request, execute: () => "same artifact" });
+  assert.equal(tie.decision, "baseline");
+  assert.equal(tie.baseline?.artifactHash, tie.candidate?.artifactHash);
+  for (const winsTarget of [true, false]) {
+    const result = runner.compareOfflineTrial({
+      ...request,
+      verify: artifact => [
+        { id: "target", passed: winsTarget && artifact === request.candidate },
+        { id: "control", passed: artifact === request.baseline },
+      ],
+    });
+    assert.equal(result.decision, "baseline");
+  }
+});
+
+test("evaluation/scenario-runner: incomplete, duplicated or unrecognized evidence cannot win an offline trial", () => {
+  const request = offlineRequest();
+  const runner = createScenarioRunner();
+  const target = { id: "target", passed: true };
+  const control = { id: "control", passed: true };
+  const invented = { id: "invented", passed: true };
+  for (const invalid of [null, [], [target], [control], [target, target], [target, invented], [target, control, invented]]) {
+    for (const affected of [request.baseline, request.candidate]) {
+      const result = runner.compareOfflineTrial({
+        ...request,
+        verify: artifact => artifact === affected ? invalid : [target, control],
+      });
+      assert.equal(result.decision, "inconclusive");
+      assert.equal((affected === request.baseline ? result.baseline : result.candidate)?.outcome, "unverified");
+    }
+  }
+  const missing = runner.compareOfflineTrial({ ...request, execute: () => null });
+  assert.equal(missing.decision, "inconclusive");
+  assert.equal(missing.baseline?.outcome, "unavailable");
+  assert.equal(missing.candidate?.outcome, "unavailable");
+});
+
+test("evaluation/scenario-runner: training data and insufficient run budget execute no offline arm", () => {
+  const request = offlineRequest();
+  const calls: string[] = [];
+  const execute = (strategy: string) => { calls.push(strategy); return strategy; };
+  const heldOut = createScenarioRunner().compareOfflineTrial({ ...request, execute, trainingTaskIds: [request.taskId] });
+  assert.equal(heldOut.decision, "inconclusive");
+  const unfunded = createScenarioRunner({ maxRuns: 1 }).compareOfflineTrial({ ...request, execute });
+  assert.equal(unfunded.decision, "inconclusive");
+  assert.deepEqual(calls, []);
+});
+
+test("evaluation/scenario-runner: a trial admits the full manifest before executing either strategy", () => {
+  const request = offlineRequest();
+  const runner = createScenarioRunner();
+  let calls = 0;
+  const execute = () => { calls++; return "artifact"; };
+  const sparse = [...request.checks];
+  sparse.length++;
+  const rejected = [
+    { checks: sparse },
+    { maxBytes: 18 },
+    { trainingTaskIds: ["x".repeat(request.maxBytes)] },
+    { trainingInputHashes: ["missing-input-digest"] },
+    { taskId: "a-new-label", trainingInputHashes: [sha256(request.input)] },
+  ];
+  for (const override of rejected) {
+    const actual = runner.compareOfflineTrial({ ...request, ...override, execute });
+    assert.equal(actual.decision, "inconclusive");
+    assert.equal(actual.baseline, null);
+    assert.equal(actual.candidate, null);
+  }
+  assert.equal(calls, 0);
+});
+
+test("evaluation/scenario-runner: the verifier must identify an admitted check before its verdict is inspected", () => {
+  const request = offlineRequest();
+  let inspected = 0;
+  const result = createScenarioRunner().compareOfflineTrial({
+    ...request,
+    verify: () => [
+      { id: "x".repeat(request.maxBytes), get passed() { inspected++; return true; } },
+      { id: "control", passed: true },
+    ],
+  });
+  assert.equal(result.decision, "inconclusive");
+  assert.equal(inspected, 0);
+});
+
+test("evaluation/scenario-runner: losing the budget observer preserves measured evidence", () => {
+  const request = offlineRequest();
+  let verified = false;
+  const result = createScenarioRunner({ budgetExceeded: () => {
+    if (verified) throw new Error("observation unavailable");
+    return false;
+  } }).compareOfflineTrial({ ...request, verify: artifact => {
+    verified = true;
+    return request.verify(artifact);
+  } });
+  assert.equal(result.decision, "inconclusive");
+  assert.equal(result.baseline?.outcome, "measured");
+  assert.equal(result.candidate, null);
+});
+
+test("evaluation/scenario-runner: contradictory verification of identical artifacts and oversized UTF-8 evidence stay inconclusive", () => {
+  const request = offlineRequest();
+  const runner = createScenarioRunner();
+  let verifications = 0;
+  const contradictory = runner.compareOfflineTrial({
+    ...request,
+    execute: () => "same artifact",
+    verify: () => [
+      { id: "target", passed: ++verifications === 2 },
+      { id: "control", passed: true },
+    ],
+  });
+  assert.equal(contradictory.decision, "inconclusive");
+  const oversized = "é".repeat(request.maxBytes);
+  const verified: string[] = [];
+  const exhausted = runner.compareOfflineTrial({
+    ...request,
+    execute: strategy => strategy === request.candidate ? oversized : strategy,
+    verify: artifact => { verified.push(artifact); return request.verify(artifact); },
+  });
+  assert.equal(exhausted.decision, "inconclusive");
+  assert.ok(!verified.includes(oversized));
+});
 
 /**
  * Positional adapter over the shared `makeMockProvider` options factory. The
