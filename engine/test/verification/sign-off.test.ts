@@ -121,6 +121,34 @@ test("native configured attribution: custody never excuses missing, author-only 
   }
 });
 
+test("a commit message divider preserves the final sign-off at both doors and does not attest an alternate address", () => {
+  const signer = { name: "Update Bot", email: "native@example.invalid" };
+  const { root, git } = configuredNativeRepository(signer, signer);
+  const body = "build: update the dependency\n\n---\nupdated-dependencies:\n- dependency-name: example\n...\n\n";
+  const signed = `Signed-off-by: ${signer.name} <${signer.email}>`;
+  const baseline = commit(git, root, "base.txt", `base\n\n${signed}`);
+  const valid = `${body}${signed}\n`;
+  const validHead = commit(git, root, "valid.txt", valid);
+
+  assert.equal(messageSignOffProblem(root, valid), null);
+  assert.deepEqual(unsignedCommits(root, `${baseline}..${validHead}`, { agentPullRequest: true }), []);
+
+  const alternate = `${body}Signed-off-by: ${signer.name} <alternate@example.invalid>\n`;
+  const alternateHead = commit(git, root, "alternate.txt", alternate);
+  const refusals = unsignedCommits(root, `${validHead}..${alternateHead}`, { agentPullRequest: true });
+  assert.equal(refusals.length, 1);
+  for (const refusal of [messageSignOffProblem(root, alternate) ?? "", refusals[0]!]) {
+    assert.match(refusal, /has no "Signed-off-by" trailer naming its committer/u);
+    assert.match(refusal, /it carries <redacted/u);
+    assert.doesNotMatch(refusal, /alternate@example|native@example|Update Bot/u);
+  }
+
+  const bodyOnly = `${valid}\nA final paragraph follows the sign-off.\n`;
+  const bodyOnlyHead = commit(git, root, "body.txt", bodyOnly);
+  assert.match(messageSignOffProblem(root, bodyOnly) ?? "", /it carries none/u);
+  assert.match(unsignedCommits(root, `${alternateHead}..${bodyOnlyHead}`).join("\n"), /it carries none/u);
+});
+
 test("commit-msg: a message signed off by the committer passes; none, another's or a body line is refused", () => {
   const { root } = repository();
   const committer = TEST_GIT_IDENTITY;

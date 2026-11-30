@@ -36,7 +36,10 @@ committer DCO; it does not admit human web-editor commits.
   carries an address must be exactly `Name <address>`; unreadable identity
   trailers are refused rather than dropped. Other trailer keys retain their
   own grammar. Git's trailer reader, not a match over a body paragraph,
-  determines whether a sign-off is a trailer.
+  determines whether a sign-off is a trailer. A line containing only `---`
+  can precede a dependency record in a commit body. The reader checks the
+  final trailer block after that record and compares both the signer's name
+  and address with the required identity.
 - **One canonical comparison.** The judge NFKC-normalises comparison text,
   removes default-ignorable code points and reads ideographic full stops as
   `.`. Its bounded address grammar supports Unicode labels. These comparison
