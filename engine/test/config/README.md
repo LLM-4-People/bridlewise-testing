@@ -7,7 +7,7 @@ The `engine/test/config/` folder of the development surface.
 - `config-consistency.test.ts` — the `config-consistency.test` module.
 - `config-contracts.test.ts` — the `config-contracts.test` module.
 - `config-implementation-consistency.test.ts` — the `config-implementation-consistency.test` module.
-- `config-platform.test.ts` — the `config-platform.test` module.
+- `config-platform.test.ts` — reads the platform per call and checks that a non-Linux bootstrap emits the typed mount-point-skip warning once per platform per process, including when configuration was loaded before the test.
 - `config-root-snapshot.test.ts` — what a configuration bootstrap holds the root by: work inside an excluded entry (the state directory) leaves the snapshot unchanged; replacing or re-moding it, or touching a held entry, changes it.
 - `config-schema-diagnostics.test.ts` — the `config-schema-diagnostics.test` module.
 - `config-sections.test.ts` — the `config-sections.test` module.
