@@ -37,6 +37,8 @@ export function siteCoordinates(identity) {
   return Object.freeze({
     owner: identity.owner,
     name: identity.name,
+    // Current repository names take precedence over historical aliases of the trunk.
+    organisationRepositories: Object.freeze([...identity.organisationRepositories]),
     repository: identity.fullName,
     repositoryUrl: identity.webUrl,
     defaultBranch: "main",
@@ -107,7 +109,11 @@ export function repositoryFileUrl(path, kind = "blob", coordinates = COORDINATES
  *   it, a settings or listing page.
  */
 export function spelledUrls(text, coordinates) {
-  const names = [...new Set([coordinates.name, ...NAMES_IN_HISTORY])].map((name) => name.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"));
+  const otherRepositories = new Set(coordinates.organisationRepositories
+    .filter((name) => name.toLowerCase() !== coordinates.name.toLowerCase())
+    .map((name) => name.toLowerCase()));
+  const aliases = NAMES_IN_HISTORY.filter((name) => !otherRepositories.has(name.toLowerCase()));
+  const names = [...new Set([coordinates.name, ...aliases])].map((name) => name.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"));
   const owner = coordinates.owner.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
   // Two named alternatives, so the kind is which one matched (never a
   // substring test on the text).
