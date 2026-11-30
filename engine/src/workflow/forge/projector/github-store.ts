@@ -439,7 +439,7 @@ export function githubProjectionStore(client: ForgeClient, options: GithubStoreO
       const knownItemId = parsed.phase === "membership-write-returned" ? parsed.returnedItemId
         : parsed.phase === "membership-reused" ? parsed.observedItemId : undefined;
       const nativeRefusal = parsed.phase === "membership-write-refused" ? parsed.forgeCode : null;
-      refuse("projection_store_observation_failed", "the normal host could not retain Project membership evidence", {
+      return refuse("projection_store_observation_failed", "the normal host could not retain Project membership evidence", {
         phase: parsed.phase, projectId: project!.id,
         ...(knownItemId === undefined ? {} : { knownItemId }),
         ...(nativeRefusal === null ? {} : { nativeRefusal }),

@@ -448,13 +448,20 @@ test("issue and member share one source adoption and the real reporter baseline 
 });
 
 test("conflicting issue and member source adoptions refuse before any store read or write in either order", async () => {
-  const projection = computeProjection({ ...input([item("A-ONE", { gh: "issue-104" })]), projectTarget: { id: "fixture-existing-project-native-id" } }, CONFINEMENT).projection;
+  const key = "A-ONE";
+  const projection = computeProjection({ ...input([item(key, { gh: "issue-104" })]), projectTarget: { id: "fixture-existing-project-native-id" } }, CONFINEMENT).projection;
   const issue = projection.objects.find((object) => object.class === "issue")!;
   const member = { ...projection.objects.find((object) => object.class === "project-item")!, adopt: 105 };
-  for (const objects of [[issue, member], [member, issue]]) {
+  for (const { objects, expectedNumbers } of [
+    { objects: [issue, member], expectedNumbers: [104, 105] },
+    { objects: [member, issue], expectedNumbers: [105, 104] },
+  ] as const) {
     let reads = 0, writes = 0;
     const store: ProjectionStore = { read: async () => { reads += 1; return []; }, write: async () => { writes += 1; } };
-    await assert.rejects(applyProjection({ ...projection, objects }, store, { allowance: 100, previous: null, foreignEdit: "approval" }), (error: HarnessError) => error.code === "projection_store_adopt_conflict" && /A-ONE.*#(?:104|105).*#(?:104|105)/u.test(error.message));
+    await assert.rejects(applyProjection({ ...projection, objects }, store, { allowance: 100, previous: null, foreignEdit: "approval" }), {
+      code: "projection_store_adopt_conflict",
+      message: `projection_store_adopt_conflict: ${key} names both #${String(expectedNumbers[0])} and #${String(expectedNumbers[1])}`,
+    });
     assert.deepEqual({ reads, writes }, { reads: 0, writes: 0 });
   }
 });
