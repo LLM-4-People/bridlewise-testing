@@ -28,8 +28,9 @@ import { TRACKER_BOARD } from "../../src/kernel/verification-paths.ts";
 import { schemaId } from "../../src/kernel/product-identity.ts";
 import { LABELS_PATH } from "../../src/workflow/community/labels.ts";
 import { configuredGitRepository } from "../../src/git/worktree-port.ts";
-import { applyProjection, planProjection, projectionFailure } from "../../src/workflow/forge/projector/apply.ts";
-import { PROJECTION_INPUT_SCHEMA, type ProjectionInput } from "../../src/workflow/forge/projector/model.ts";
+import { applyProjection, observedDigest, parseProjectionReceipt, planProjection, projectionFailure, readProjection, type ProjectionBaseline } from "../../src/workflow/forge/projector/apply.ts";
+import { BORN_FIELDS, FIELD_PHASES, PROJECTOR_OWNED_FIELDS, PROJECTION_CLASSES, PROJECTION_INPUT_SCHEMA, type ProjectionInput } from "../../src/workflow/forge/projector/model.ts";
+import type { Adoptions, ProjectionStore } from "../../src/workflow/forge/projector/store.ts";
 import { computeProjection, deterministicCall, projectionInput } from "../../src/workflow/forge/projector/projection.ts";
 import { configuredConfinement, confinedCall, confinedModules, PROJECTION_PROGRAM, ROADMAP_FEED_PROGRAM, type ConfinedModule, type ProjectorConfinement } from "../../src/workflow/forge/projector/confined.ts";
 import { compileSelfProtectionConfigToSpec, resolveGuardianBinaryPath } from "../../src/filesystem/self-protection/guardian-binary.ts";
@@ -400,6 +401,97 @@ test("a record's gh is the issue the projector adopts: `issue-<n>` sets the obje
   labelsFile(root, ["lane:floor"]);
   git("add", "."); git("commit", "-q", "-m", "a discussion face");
   assert.throws(() => projectionInput(configuredGitRepository({}, root), "HEAD", null, "https://github.com/owner/repo"), (error: HarnessError) => error.code === "projection_adopt_unsupported" && /C-THREE \(discussion-3\)/u.test(error.message));
+});
+
+test("an explicit existing Project adds only source-adopted tracker faces; absent target preserves the original projection", () => {
+  const key = "FLAKY-PUBLIC-WEB-WATCHDOG-C3";
+  const source = input([
+    item(key, { type: "Flake", gh: "issue-104" }),
+    ...Array.from({ length: 113 }, (_, index) => item(`UNADOPTED-${String(index + 1)}`, index < 5 ? { type: "Milestone", state: null, lane: null } : {})),
+  ]);
+  const before = computeProjection(source, CONFINEMENT).projection;
+  assert.equal(before.objects.length, 119, "114 issue faces and five milestones, with no membership target");
+  assert.equal(before.objects.some((object) => object.class === "project-item"), false);
+  const projectId = "fixture-existing-project-native-id";
+  const withTarget = computeProjection({ ...source, projectTarget: { id: projectId } }, CONFINEMENT).projection;
+  assert.deepEqual(withTarget.objects.filter((object) => object.class !== "project-item"), before.objects, "the existing issue and milestone outputs are unchanged");
+  assert.deepEqual(withTarget.objects.filter((object) => object.class === "project-item"), [{ class: "project-item", key, adopt: 104, fields: { projectId, issueKey: key } }], "113 unadopted records produce no membership");
+  assert.deepEqual(PROJECTION_CLASSES, ["milestone", "issue", "project-item"]);
+  assert.deepEqual(FIELD_PHASES["project-item"], { projectId: "create", issueKey: "create" });
+  assert.deepEqual(BORN_FIELDS["project-item"], {});
+  assert.deepEqual(PROJECTOR_OWNED_FIELDS["project-item"], [], "no manual Project status/value is automatically restored");
+  assert.equal(withTarget.objects.at(-1)!.class, "project-item", "canonical issue faces precede membership creation");
+});
+
+test("issue and member share one source adoption and the real reporter baseline in either object order", async () => {
+  const key = "A-ONE";
+  const projection = computeProjection({ ...input([item(key, { gh: "issue-104" })]), projectTarget: { id: "fixture-existing-project-native-id" } }, CONFINEMENT).projection;
+  const issue = projection.objects.find((object) => object.class === "issue")!;
+  const member = projection.objects.find((object) => object.class === "project-item")!;
+  for (const objects of [[issue, member], [member, issue], [member]]) {
+    const github = memoryStore();
+    github.put({ ...issue, owned: true, above: "The reporter's complete original text." });
+    const previous = await applyProjection({ ...projection, objects: [issue] }, github.store, { allowance: 100, previous: null, foreignEdit: "approval" });
+    assert.ok(previous.objects[`issue/${key}`]?.above, "the previous real receipt establishes the reporter region");
+    const seen: Adoptions[] = [];
+    const store: ProjectionStore = {
+      read: async (classes, adoptions) => { seen.push(new Map(adoptions)); return github.store.read(classes, adoptions); },
+      write: github.store.write,
+    };
+    const receipt = await applyProjection({ ...projection, objects }, store, { allowance: 100, previous, foreignEdit: "approval" });
+    assert.equal(receipt.verified, true);
+    assert.equal(seen.length, 2, "the shared algorithm reads before and after writing");
+    for (const adoptions of seen) assert.deepEqual([...adoptions], [[key, { number: 104, established: true }]]);
+    assert.deepEqual(receipt.writes.map((write) => `${write.kind}:${write.class}/${write.key}`), [`create:project-item/${key}`]);
+    assert.equal(github.get("issue", key)!.above, "The reporter's complete original text.");
+  }
+});
+
+test("conflicting issue and member source adoptions refuse before any store read or write in either order", async () => {
+  const projection = computeProjection({ ...input([item("A-ONE", { gh: "issue-104" })]), projectTarget: { id: "fixture-existing-project-native-id" } }, CONFINEMENT).projection;
+  const issue = projection.objects.find((object) => object.class === "issue")!;
+  const member = { ...projection.objects.find((object) => object.class === "project-item")!, adopt: 105 };
+  for (const objects of [[issue, member], [member, issue]]) {
+    let reads = 0, writes = 0;
+    const store: ProjectionStore = { read: async () => { reads += 1; return []; }, write: async () => { writes += 1; } };
+    await assert.rejects(applyProjection({ ...projection, objects }, store, { allowance: 100, previous: null, foreignEdit: "approval" }), (error: HarnessError) => error.code === "projection_store_adopt_conflict" && /A-ONE.*#(?:104|105).*#(?:104|105)/u.test(error.message));
+    assert.deepEqual({ reads, writes }, { reads: 0, writes: 0 });
+  }
+});
+
+test("the shared readonly read accepts a field baseline and observes only selected D fields without writing", async () => {
+  const projection = computeProjection(input([item("A-ONE", { gh: "issue-104" })]), CONFINEMENT).projection;
+  const github = memoryStore();
+  const previous = await applyProjection(projection, github.store, { allowance: 100, previous: null, foreignEdit: "approval" });
+  const baseline: ProjectionBaseline = { objects: previous.objects };
+  const reads = await readProjection(projection, github.store, baseline);
+  assert.deepEqual(reads.classes, ["issue"]);
+  assert.deepEqual([...reads.adoptions], [["A-ONE", { number: 104, established: false }]]);
+  const before = observedDigest(projection, reads.live);
+  const manual = reads.live.map((object) => ({ ...object, fields: { ...object.fields, manualField: "someone else's value" } }));
+  assert.equal(observedDigest(projection, manual), before, "unowned manual fields never enter the selected-D digest");
+  assert.equal(github.writes().length, previous.writes.length, "the shared read made no write");
+});
+
+test("immutable projection receipts parse their real wire shape and reject malformed or mismatched evidence", async () => {
+  const projection = computeProjection(input([item("A-ONE")]), CONFINEMENT).projection;
+  const receipt = await applyProjection(projection, memoryStore().store, { allowance: 100, previous: null, foreignEdit: "approval" });
+  const wire = JSON.parse(JSON.stringify(receipt)) as Record<string, unknown>;
+  assert.deepEqual(parseProjectionReceipt(wire, { source: SOURCE, ledger: null, digest: receipt.digest }), receipt);
+  assert.equal(Object.isFrozen(parseProjectionReceipt(wire)), true);
+  const invalid: readonly unknown[] = [
+    { ...wire, schema: "other/v1" }, { ...wire, source: "main" }, { ...wire, digest: "not-a-hash" },
+    { ...wire, objects: { "project-item/A-ONE": { issueKey: "bad-digest" } } },
+    { ...wire, objects: { "foreign/A-ONE": { title: "a".repeat(64) } } },
+    { ...wire, writes: [{ phase: "create", kind: "create", class: "unknown", key: "A-ONE", fields: [] }] },
+    { ...wire, writes: [{ phase: "create", kind: "create", class: "project-item", key: "A-ONE", fields: ["status"] }] },
+    { ...wire, unexpected: true }, { ...wire, pending: ["project-item/A-ONE"], verified: true },
+  ];
+  for (const value of invalid) assert.throws(() => parseProjectionReceipt(value), (error: HarnessError) => error.code === "projection_receipt_invalid");
+  assert.throws(() => parseProjectionReceipt(wire, { source: "f".repeat(40) }), (error: HarnessError) => error.code === "projection_receipt_context_mismatch");
+  assert.throws(() => parseProjectionReceipt(wire, { digest: "a".repeat(64) }), (error: HarnessError) => error.code === "projection_receipt_context_mismatch");
+  const dropped = await applyProjection(projection, memoryStore({ drops: ["issue.type"] }).store, { allowance: 100, previous: null, foreignEdit: "approval" });
+  assert.deepEqual(parseProjectionReceipt(JSON.parse(JSON.stringify(dropped))), JSON.parse(JSON.stringify(dropped)), "a real absent observed field is omitted on the wire, not rejected or fabricated");
 });
 
 test("this repository's own HEAD projects: every tracker item is an issue, and no label", () => {
