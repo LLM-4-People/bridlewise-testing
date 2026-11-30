@@ -253,6 +253,8 @@ export function superviseCommand(options: SupervisedCommandOptions): Promise<Sup
     receipt.push(chunk);
     if (announced) return;
     announced = true;
+    // Forward an earlier stop before measurement can fault or return through guarded.
+    if (stopPending) child.kill("SIGTERM");
     if (workBounds !== undefined) {
       try {
         const identity = ownedChild(child);
@@ -260,12 +262,15 @@ export function superviseCommand(options: SupervisedCommandOptions): Promise<Sup
         // The native supervisor remains the reaper of descendants that detach.
         // Its own periodic housekeeping is excluded from child progress.
         workAccountant = cpuAccountant(() => processTreeMembers(identity));
-      } catch {
+      } catch (error) {
         // A child already gone is answered by its complete native receipt below.
-        if (child.pid !== undefined && isProcessAlive(child.pid)) stopForWork("unmeasurable");
+        if (child.pid !== undefined && isProcessAlive(child.pid)) {
+          stopForWork("unmeasurable");
+          // The enclosing guarded receipt callback attributes and reports the fault.
+          throw error;
+        }
       }
     }
-    if (stopPending) child.kill("SIGTERM");
   }));
   child.stdout!.on("data", guarded("process.supervised-run.stdout", (chunk: Buffer) => { outputBytes += chunk.length; lastOutputAt = Date.now(); options.onStdout(chunk); }));
   child.stderr!.on("data", guarded("process.supervised-run.stderr", (chunk: Buffer) => { outputBytes += chunk.length; lastOutputAt = Date.now(); options.onStderr(chunk); }));
