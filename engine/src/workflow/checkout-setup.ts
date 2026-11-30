@@ -19,10 +19,13 @@
  *   (`validate`, `regenerate`, `merge`) — {@link runCheckoutPhase}.
  *
  * Every command runs through ONE runner, {@link runCheckoutCommand}: in the
- * checkout, under the native supervisor (`src/process/supervised-run.ts`: the
- * command's `timeoutMs` is its hard ceiling, and it and every descendant die
- * with it — a process-group kill cannot reach a detached grandchild), with
- * its output kept to a bounded tail and its first outcome returned with
+ * checkout, under the native supervisor (`src/process/supervised-run.ts`):
+ * configured phases consume the shared `harness.subprocessBounds` work,
+ * stall, output and hang policy. The legacy command `timeoutMs` remains a
+ * deadline only for explicitly constructed deadline runners; the selected
+ * work bounds are recorded with the command evidence. Every descendant dies
+ * with the native supervisor — a process-group kill cannot reach a detached grandchild.
+ * Output is kept to a bounded tail and the first outcome is returned with
  * native evidence. Every consumer — workspace phases and gates, the candidate
  * checkout and the promotion's lockfiles — uses this shared terminal policy,
  * and the attempt is logged once, here. A phase is fail-fast: the
@@ -57,7 +60,8 @@ import { trackedFiles } from "../git/repository-ownership.ts";
 import { CHECKOUT_COMMAND_ENVIRONMENT, projectEnvironment } from "../process/environment-projection.ts";
 import { superviseCommand, type SupervisedCommand } from "../process/supervised-run.ts";
 import { debugLog } from "../shared/debug/debug-system.ts";
-import { DEFAULT_MAXIMUM_GATE_OUTPUT_CHARACTERS, commandRetryPolicy } from "./workflow-config.ts";
+import { DEFAULT_MAXIMUM_GATE_OUTPUT_CHARACTERS, commandRetryPolicy, subprocessBounds } from "./workflow-config.ts";
+import type { SubprocessBounds } from "../process/subprocess-bounds.ts";
 import { readAmbientLoadPerCpu } from "../shared/ambient-load.ts";
 
 /**
@@ -78,7 +82,7 @@ export type CheckoutFailureClass = "errored" | "failed";
  * is the one-minute leg of the shared ambient reading, or null when the
  * sample was unreadable — never a fabricated zero.
  */
-export type CommandEvidence = Readonly<{ argv: readonly string[]; cwd: string; attempts: number; durationMs: number; load: number | null; parallelism: number; invocationId?: string; terminal?: SupervisedCommand }>;
+export type CommandEvidence = Readonly<{ argv: readonly string[]; cwd: string; attempts: number; durationMs: number; load: number | null; parallelism: number; invocationId?: string; terminal?: SupervisedCommand; workBounds?: SubprocessBounds }>;
 
 /** One step a checkout took: a link, the config mode, or a command (a gate). */
 export type CheckoutStep = Readonly<{
@@ -109,6 +113,8 @@ export type CommandRetryPolicy = Readonly<{
 
 /** How one command attempt runs: its native supervisor, shutdown grace and retained output. */
 export type CheckoutCommandRunner = Readonly<{
+  /** Configured commands use the shared work/stall/hang policy. Absence retains an explicitly constructed deadline fixture/caller. */
+  workBounds?: SubprocessBounds;
   /** The native supervisor (`ensureTestProcessSupervisor()`, built by the caller). */
   supervisor: string;
   killGraceMs: number;
@@ -124,7 +130,7 @@ export type CheckoutCommandRunner = Readonly<{
  * The ONE runner as the configuration declares it — the one construction
  * every consumer uses (the workspace CLI, the candidate checkout, the
  * promotion): the native supervisor the caller built, the isolation's kill
- * grace and gate output tail. Preserve its existing signature and legacy
+ * grace, shared work bounds and gate output tail. Preserve its existing signature and legacy
  * configuration reader while advertising the effective terminal policy;
  * retiring the two legacy config fields is a separate source migration.
  */
@@ -138,6 +144,7 @@ export function configuredCheckoutCommandRunner(
     supervisor,
     killGraceMs: isolation.killGraceMs,
     outputCharacters: DEFAULT_MAXIMUM_GATE_OUTPUT_CHARACTERS,
+    workBounds: Object.freeze({ ...subprocessBounds(document), killGraceMs: isolation.killGraceMs }),
     retries: Object.freeze({ ...commandRetryPolicy(document), retries: 0, backoffMs: 0 }),
     ...(onStart === undefined ? {} : { onStart }),
   });
@@ -389,12 +396,16 @@ async function runOnce(checkoutRoot: string, name: string, command: CheckoutComm
       pending[stream] = `${pending[stream]}${arrived}`;
       flush(stream, false, arrived);
     };
+    // Configured phases are bounded by work, not the legacy command wall
+    // timeout. Explicit deadline callers retain their original native route.
+    const limits = runner.workBounds === undefined
+      ? { hardCeilingMs: command.timeoutMs, killGraceMs: runner.killGraceMs }
+      : { workBounds: runner.workBounds };
     const run = await superviseCommand({
       supervisor: runner.supervisor,
       command: argv[0]!,
       args: argv.slice(1),
-      hardCeilingMs: command.timeoutMs,
-      killGraceMs: runner.killGraceMs,
+      ...limits,
       cwd: join(checkoutRoot, command.cwd),
       env: checkoutCommandEnvironment(process.env, invocationId),
       onStdout: keep("stdout"),
@@ -414,6 +425,7 @@ async function runOnce(checkoutRoot: string, name: string, command: CheckoutComm
     // the sample was unreadable, never 0.
     const ambient = readAmbientLoadPerCpu();
     const evidence: CommandEvidence = { argv, cwd: command.cwd, attempts: attempt, durationMs: run.elapsedMs, load: ambient.loads?.[0] ?? null, parallelism: availableParallelism(),
+      ...(run.workBounds === undefined ? {} : { workBounds: run.workBounds }),
       ...(invocationId === undefined ? {} : { invocationId }), terminal: run };
     debugLog("workflow", passed ? "info" : "warn", `${name} ${passed ? "passed" : failure!}`, () => ({
       command: name, class: failure ?? "pass", ending: run.ending, exit: run.exitCode, signal: run.signal, durationMs: run.elapsedMs, attempt, load: evidence.load, parallelism: evidence.parallelism,

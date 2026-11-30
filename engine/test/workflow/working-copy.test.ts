@@ -28,7 +28,7 @@ import { STATE_DIRECTORY_NAME } from "../../src/kernel/product-identity.ts";
 import { assertCheckoutSetupPrerequisite, checkoutCommandRunner, commandFailureClass, configuredCheckoutCommandRunner, commandsRun, gateLogDirectory, owedSetup, prepareCheckout, rerunChangedSetup, runCheckoutCommand, runCheckoutPhase, unconsumedCommands, type CheckoutCommandRunner, type CommandRetryPolicy } from "../../src/workflow/checkout-setup.ts";
 import { convergenceReport, convergeUntilStable } from "../../src/workflow/checkout-setup.ts";
 import { firstOutcomeFixtureCommand, runCancelledCheckoutScenario } from "./checkout-cancellation.ts";
-import { commandRetryPolicy } from "../../src/workflow/workflow-config.ts";
+import { commandRetryPolicy, subprocessBounds } from "../../src/workflow/workflow-config.ts";
 import { ensureTestProcessSupervisor } from "../../guardian/build.ts";
 import { createRepositoryWorkingCopy, removeRepositoryLocalTemporaryDirectory, TEST_REPOSITORY_ROOT } from "../support/repository-local-temporary.ts";
 import { createTempDir } from "../support/temp-dir.ts";
@@ -429,6 +429,91 @@ test("the command runner: a command past its ceiling is killed with every descen
   assert.match(outcome.message, /ceiling/u);
 });
 
+test("configured checkout commands finish progressing work beyond the legacy wall timeout", async () => {
+  const root = gateRoot("checkout-command-work-bounds-");
+  const legacyTimeoutMs = 300;
+  let launches = 0;
+  const configured = configuredCheckoutCommandRunner({}, { killGraceMs: 1_000 }, ensureTestProcessSupervisor(), () => { launches += 1; });
+  // Poll inside this controlled case so rapidly exiting children are observed.
+  // The old API keeps its own legacy bound and reaches the same causal assertion.
+  const runner = configured.workBounds === undefined ? configured : Object.freeze({
+    ...configured, workBounds: Object.freeze({ ...configured.workBounds, pollMs: legacyTimeoutMs / 10 }),
+  });
+  // The ready write's completion starts this fixture's clock. Timers emit progress;
+  // only the child's monotonic clock may release its final event after the old bound.
+  // This is a controlled deadline-crossing stimulus, never a performance judgement.
+  const script = String.raw`
+    const { appendFileSync, writeSync } = require("node:fs");
+    const { performance } = require("node:perf_hooks");
+    const { spawnSync } = require("node:child_process");
+    const minimumElapsedMs = 2 * Number(process.argv[1]);
+    appendFileSync("physical-attempts", "launch\n");
+    process.stdout.write(JSON.stringify({ event: "ready", sequence: 0 }) + "\n", () => {
+      const startedAt = performance.now();
+      let sequence = 0;
+      const progress = setInterval(() => {
+        const child = spawnSync(process.execPath, ["-e", ""], { stdio: "ignore" });
+        if (child.status !== 0) throw new Error("the short-lived work fixture did not exit cleanly");
+        const elapsedMs = performance.now() - startedAt;
+        writeSync(1, JSON.stringify({ event: "progress", sequence: ++sequence }) + "\n");
+        if (elapsedMs < minimumElapsedMs) return;
+        clearInterval(progress);
+        writeSync(1, JSON.stringify({ event: "complete", sequence: ++sequence, elapsedMs }) + "\n");
+      }, 25);
+    });
+  `;
+  const outcome = await runCheckoutCommand(root, "progressing", { cwd: ".", argv: [process.execPath, "--input-type=commonjs", "-e", script, String(legacyTimeoutMs)], timeoutMs: legacyTimeoutMs }, runner);
+  assert.equal(outcome.status, "pass", outcome.message);
+  assert.equal(launches, 1);
+  assert.equal(readFileSync(join(root, "physical-attempts"), "utf8"), "launch\n");
+  assert.equal(outcome.evidence?.attempts, 1);
+  const terminal = outcome.evidence?.terminal;
+  assert.ok(terminal !== undefined);
+  assert.equal(terminal.ending, "exited");
+  assert.equal(terminal.exitCode, 0);
+  assert.equal(terminal.outputComplete, true);
+  assert.equal(terminal.supervision?.timedOut, false);
+  assert.equal(terminal.supervision?.noOwnedChildren, true);
+  assert.deepEqual(terminal.supervision?.killed, []);
+  const named = outcome.details.find((detail) => detail.startsWith("full output ("));
+  assert.ok(named !== undefined, "the native run retains its whole output");
+  const log = readFileSync(named.slice(named.indexOf("): ") + 3), "utf8");
+  const events = log.trim().split("\n").map((line) => JSON.parse(line) as { event: string; sequence: number; elapsedMs?: number });
+  assert.deepEqual(events[0], { event: "ready", sequence: 0 });
+  assert.deepEqual(events.map((event) => event.sequence), events.map((_, index) => index), "every emitted event is retained in order");
+  assert.ok(events.length >= 3, "ready, progress and completion all reach the log");
+  for (const event of events.slice(1, -1)) assert.equal(event.event, "progress");
+  const complete = events.at(-1);
+  assert.equal(complete?.event, "complete");
+  assert.ok(typeof complete?.elapsedMs === "number" && complete.elapsedMs >= 2 * legacyTimeoutMs, "the child cannot finish before crossing the obsolete wall bound");
+  const admitted = runner.workBounds;
+  assert.ok(admitted !== undefined);
+  assert.deepEqual(terminal.workBounds, admitted);
+  assert.deepEqual(outcome.evidence?.workBounds, admitted);
+
+  // Passing the old deadline must not make the configured work ceiling vacuous.
+  // The CPU-only child self-terminates after twice its work budget if the
+  // supervisor regresses; that clean fallback still fails the ending assertion.
+  const limited = Object.freeze({ ...runner, workBounds: Object.freeze({ ...admitted, cpuBudgetMs: configured.workBounds!.pollMs }) });
+  const cpuWork = String.raw`
+    const baseline = process.cpuUsage();
+    const fallbackCpuUs = 2 * Number(process.argv[1]) * 1_000;
+    let spent;
+    do { spent = process.cpuUsage(baseline); } while (spent.user + spent.system <= fallbackCpuUs);
+  `;
+  const exhausted = await runCheckoutCommand(root, "work-exhausted", { cwd: ".", argv: [process.execPath, "--input-type=commonjs", "-e", cpuWork, String(limited.workBounds.cpuBudgetMs)], timeoutMs: legacyTimeoutMs }, limited);
+  assert.equal(exhausted.status, "fail");
+  assert.equal(exhausted.evidence?.attempts, 1);
+  assert.equal(launches, 2, "each native command is invoked once");
+  assert.equal(exhausted.evidence?.terminal?.ending, "cpu-exhausted");
+  assert.equal(exhausted.evidence?.terminal?.outputComplete, true);
+  assert.equal(exhausted.evidence?.terminal?.supervision?.noOwnedChildren, true);
+  assert.equal(exhausted.evidence?.terminal?.supervision?.interrupted, true, "the native supervisor stops the child before its clean finite fallback");
+  assert.notEqual(exhausted.evidence?.terminal?.signal, null, "final CPU accounting alone cannot turn the clean fallback into this stop proof");
+  const spent = exhausted.evidence?.terminal?.supervision?.waitedCpuUs;
+  assert.ok(typeof spent === "number" && spent / 1_000 > limited.workBounds.cpuBudgetMs, "the failed command has actual native CPU evidence above its declared work bound");
+});
+
 test("the command runner's classes: the environment's ending (a ceiling, a signal, no receipt, a REPORTED environmental error) is ERRORED; any other non-zero exit FAILED", async () => {
   assert.equal(commandFailureClass("ceiling", ""), "errored");
   assert.equal(commandFailureClass("signal", ""), "errored");
@@ -540,6 +625,7 @@ test("configured runner advertises zero effective retries despite retained legac
   assert.ok(commandRetryPolicy(document).retries > 0, "the legacy default is still declared until its separate retirement");
   const runner = configuredCheckoutCommandRunner(document, { killGraceMs: 1_000 }, ensureTestProcessSupervisor());
   assert.deepEqual(runner.retries, { retries: 0, backoffMs: 0 });
+  assert.deepEqual(runner.workBounds, { ...subprocessBounds(document), killGraceMs: 1_000 });
 });
 
 test("the first intentional stop stays ERRORED with native stopped evidence and no retry", async () => {
