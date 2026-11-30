@@ -345,49 +345,7 @@ The product-facing checks and their limits are on the [evidence page]({{ '/evide
 
 ## Product preview release
 
-List a prerelease and download its assets:
-
-```bash
-tag=$(gh release list \
-  --repo {{ site.product_repository }} \
-  --exclude-drafts \
-  --limit 20 \
-  --json tagName,isPrerelease \
-  --jq '[.[] | select(.isPrerelease)][0].tagName // empty')
-
-if [ -z "$tag" ]; then
-  echo "no prerelease found"
-  exit 1
-fi
-
-work=$(mktemp -d)
-cd "$work"
-gh release download "$tag" --repo {{ site.product_repository }}
-sha256sum -c SHA256SUMS
-```
-
-Expected shape:
-
-```text
-./bridlewise-<tag>-source.tar.gz: OK
-./bridlewise-<tag>-cockpit.tar.gz: OK
-./bridlewise-<tag>-engine-bundle.js: OK
-./bridlewise-<tag>-sbom-engine.spdx.json: OK
-./bridlewise-<tag>-sbom-web.spdx.json: OK
-./bridlewise-<tag>-promotion-receipt.json: OK
-```
-
-At the 2026-10-20 snapshot the selected tag was `v0.0.3-preview`. What this proves: the downloaded bytes match the published list, the receipt is attached, and the release is marked as a prerelease.
-
-What it does not prove: who published the list, that the build is reproducible, that the assets are signed, or that the code is correct. A checksum is not a signature.
-
-If the release publishes a build provenance attestation, verify one asset:
-
-```bash
-gh attestation verify <downloaded-asset> --repo {{ site.product_repository }}
-```
-
-An exit status of 0 binds the asset digest to the release workflow run and commit under GitHub's OIDC identity. It does not prove the source is correct or the build is reproducible.
+The [preview archive]({{ site.preview_repository_url }}/releases) holds the historical releases. [Verify a preview release]({{ '/evidence/' | relative_url }}#5-the-release) gives the download, checksum and GitHub build-attestation commands, along with the measured coverage for each tag.
 
 ## Docs links
 
