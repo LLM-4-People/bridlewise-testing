@@ -347,6 +347,12 @@ The product-facing checks and their limits are on the [evidence page]({{ '/evide
 
 The [preview archive]({{ site.preview_repository_url }}/releases) holds the historical releases. [Verify a preview release]({{ '/evidence/' | relative_url }}#5-the-release) gives the download, checksum and GitHub build-attestation commands, along with the measured coverage for each tag.
 
+A successful checksum check confirms that the downloaded bytes match the published list.
+
+What it does not prove: who published the list, that the build is reproducible, that the assets are signed, or that the code is correct. A checksum is not a signature.
+
+A verified build attestation ties an asset digest to its source and build workflow. It does not prove the source is correct or the build is reproducible.
+
 ## Docs links
 
 ```bash
