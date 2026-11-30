@@ -52,6 +52,7 @@ export function siteCoordinates(identity) {
     productRepository: identity.product.fullName,
     productRepositoryUrl: identity.product.webUrl,
     previewRepositoryUrl: identity.preview === null || identity.preview === undefined ? "" : identity.preview.webUrl,
+    previewPagesUrl: identity.preview?.pagesUrl ?? "",
   });
 }
 

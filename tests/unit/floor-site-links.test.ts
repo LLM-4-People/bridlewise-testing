@@ -307,7 +307,15 @@ describe("D. the source step", () => {
   test("plain pages get a header and a raw body; front-matter pages keep theirs; config and robots follow the base", async () => {
     const root = repository();
     const out = join(root, ".site");
-    const result = await source({ root, out, baseurl: "/bridlewise-next" });
+    const coordinates = siteCoordinates(repositoryIdentity({
+      ...configuredForge(),
+      organization: "Example-Org",
+      repositories: [
+        { name: "site-repo", kind: "trunk", visibility: "public", product: true },
+        { name: "earlier-preview", kind: "archive", visibility: "public", preview: true },
+      ],
+    }));
+    const result = await source({ root, out, baseurl: "/bridlewise-next", coordinates });
     expect(result.pages).toBe(4);
     const tasks = readFileSync(join(out, "trackers/TASKS.md"), "utf8");
     expect(tasks).toMatch(/^---\nlayout: "default"\n/u);
@@ -335,6 +343,7 @@ describe("D. the source step", () => {
       baseurl: "/bridlewise-next",
       repository: "Example-Org/site-repo",
       repository_url: "https://github.com/Example-Org/site-repo",
+      preview_pages_url: "https://example-org.github.io/earlier-preview/",
       security_url: "https://github.com/Example-Org/site-repo/blob/main/SECURITY.md",
       versions_url: "/bridlewise-next/v/",
       release_version: "",
@@ -408,6 +417,7 @@ describe("D. the source step", () => {
     const result = await source({ root, out, baseurl: "/bridlewise/v/0.2.0", release: "0.2.0" });
     expect(result.release).toBe("0.2.0");
     const config = readFileSync(join(out, "_config.yml"), "utf8");
+    expect(parse(config).preview_pages_url).toBe("");
     expect(parse(config)).toMatchObject({ versions_url: "/bridlewise/v/", release_version: "0.2.0" });
     expect(existsSync(join(out, "v"))).toBe(false);
     expect(existsSync(join(out, "versions.json"))).toBe(false);
