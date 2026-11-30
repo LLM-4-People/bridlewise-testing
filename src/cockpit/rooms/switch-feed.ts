@@ -4,9 +4,10 @@
  * The room opens INSTANTLY from in-memory stores (<200ms budget) and these
  * feeds fill the rest AFTER, absence-first, without layout shift:
  *
- *   - chats per project (client.listChats → the chats store), fetched once
- *     per session per project under a small concurrency cap — never a
- *     90-request stampede, and never re-fetched on every ⌘J;
+ *   - chats per project (client.listChatsBatch → the chats store), fetched
+ *     once per session per project, CHATS_BATCH_MAX_PROJECTS projects per
+ *     initial read. Deferred groups and oversized lists continue under the same cap,
+ *     and completed groups stay loaded across ⌘J;
  *   - one `synthesis.conversationPulse` read per RENDERED reel (outcome
  *     line), via the Broker (cached, deduplicated, invalidated on
  *     run:done);
@@ -30,7 +31,9 @@ import { SvelteMap } from "svelte/reactivity";
 
 import { onFreshRead, read, readKey } from "../../data/broker.ts";
 import { absenceReason } from "../../data/absence.ts";
-import { listChats } from "../../client.ts";
+import { listChatsBatch } from "../../client.ts";
+import { clientWarn } from "../../client-debug.ts";
+import { CHATS_BATCH_MAX_PROJECTS } from "../../../shared/constants.ts";
 import { registerReset } from "../../state/store-registry.ts";
 import { outcomeFromPulse, type Outcome } from "./switch-outcome.ts";
 import { decodeMicroDensity, type MicroDensity } from "./micro-bins.ts";
@@ -64,7 +67,8 @@ export const capOrder = atom<readonly string[]>([]);
 export type SwitchReaders = Readonly<{
   pulse: (chatId: string) => Promise<unknown>;
   spectrum: (chatId: string) => Promise<unknown>;
-  chats: (projectId: string) => Promise<unknown>;
+  /** One batched read (at most CHATS_BATCH_MAX_PROJECTS ids); resolves to the requested projects it did NOT answer for. */
+  chats: (projectIds: readonly string[]) => Promise<readonly string[]>;
 }>;
 
 // ── The reels' read identities (params + the Broker cache key) ────────────
@@ -104,9 +108,9 @@ const LIVE_READERS: SwitchReaders = {
       ttlMs: SWITCH_READ_TTL_MS,
       invalidateOn: ["run:done"],
     }),
-  // listChats writes replaceChatsForProject into the chats store itself —
+  // listChatsBatch writes each project's list into the chats store itself —
   // the reel data path stays the ONE store, never a private copy.
-  chats: (projectId) => listChats(projectId),
+  chats: (projectIds) => listChatsBatch(projectIds),
 };
 
 /** Bins for a 320px-wide strip: ~5px per bar. Owned by switch-config.ts (the
@@ -185,14 +189,20 @@ export function ensureChats(projectIds: readonly string[]): void {
   feedChanges.set({ kind: "chats", ids: newlyPending });
   const epoch = generation;
   const readChats = readers.chats;
-  for (const id of newlyPending) {
+  // Each scheduled batch owns its slot through any continuation pages.
+  for (let start = 0; start < newlyPending.length; start += CHATS_BATCH_MAX_PROJECTS) {
+    const batch = newlyPending.slice(start, start + CHATS_BATCH_MAX_PROJECTS);
     schedule(async () => {
+      let unanswered: Set<string>;
       try {
-        await readChats(id);
-        if (generation === epoch) patch(chatsStates, id, "loaded");
-      } catch {
-        if (generation === epoch) patch(chatsStates, id, "failed");
+        unanswered = new Set(await readChats(batch));
+      } catch (error) {
+        clientWarn("load", `switch feed: a batched chats read of ${String(batch.length)} projects failed`, error);
+        unanswered = new Set(batch);
       }
+      if (generation !== epoch) return;
+      for (const id of batch) chatsStates.set(id, unanswered.has(id) ? "failed" : "loaded");
+      feedChanges.set({ kind: "chats", ids: batch });
     });
   }
 }

@@ -27,6 +27,7 @@
  */
 import type { DbClient } from "../../../server/db/client.ts";
 import assert from "node:assert/strict";
+import { blockReadPath } from "../../../shared/block-contract.ts";
 import { readFileSync } from "node:fs";
 
 import type { Page, CDPSession, Response, Request as PlaywrightRequest } from "@playwright/test";
@@ -379,7 +380,8 @@ export type ProfileReport = {
     readonly manyProjects: {
       readonly projectCount: number;
       readonly completedProjects: number;
-      readonly loadedProjects: number;
+      /** Feed-store census. Null when the page could not supply an observation. */
+      readonly loadedProjects: number | null;
       readonly chatCount: number;
       readonly retriedProjectIds: readonly string[];
       readonly mountedCaps: number;
@@ -394,6 +396,11 @@ export type ProfileReport = {
        * counter once read 3 against the feed's cap of 2 — a breach the
        * stacks disproved). Complete real responses are counted separately. */
       readonly chatsFetches: number;
+      /** Distinct requested projects, widest request, and real follow-up
+       * requests matched against the server's preceding page instructions. */
+      readonly chatProjectsRequested: number;
+      readonly maxChatProjectsPerRead: number;
+      readonly chatFollowupReads: number;
       /** The feed's peak IN-FLIGHT overlap — the product's real
        * concurrency guarantee; the regression gate asserts this never
        * exceeds FEED_CONCURRENCY. */
@@ -1032,7 +1039,7 @@ export class PerfHarness {
    * the feed holding its cap of 2 exactly). The patch is installed as an
    * init script keyed on a sessionStorage flag: it arms before the
    * phase's reload (the fan-out starts inside the reveal frame), counts
-   * only reads whose fetch-creation stack names switch-feed, and disarms
+   * reads the feed issues, and disarms
    * itself for every later document — later reloads run it as a
    * passthrough that never arms. */
   async instrumentFeedChatsReads(): Promise<{
@@ -1043,7 +1050,7 @@ export class PerfHarness {
     if (this.feedTrackerInstalled !== true) {
       this.feedTrackerInstalled = true;
       const origin = new URL(this.page.url()).origin;
-      await this.page.addInitScript(({ flag, origin }: { flag: string; origin: string }) => {
+      await this.page.addInitScript(({ flag, origin, batchPath }: { flag: string; origin: string; batchPath: string }) => {
         if (location.origin !== origin) return;
         if (sessionStorage.getItem(flag) !== "1") return;
         // The flag armed THIS document only — a later reload boots a new
@@ -1054,16 +1061,13 @@ export class PerfHarness {
         const realFetch: typeof window.fetch = window.fetch.bind(window);
         window.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
           const tracker = w.__feedChats;
-          const url = typeof input === "string" ? input : (input as Request).url;
-          if (tracker === undefined || !url.includes("/api/projects/") || !url.includes("/chats")) {
-            return realFetch(input as RequestInfo, init);
-          }
-          // Issuer attribution: the feed's reads are created with
-          // switch-feed.ts on the fetch-creation stack; the boot's
-          // restoreKeptConversation read is not.
-          if (!/switch-feed/.test(new Error().stack ?? "")) {
-            return realFetch(input as RequestInfo, init);
-          }
+          const url = new URL(input instanceof Request ? input.url : input, location.origin);
+          // The batch path is specific to the switch feed, including a
+          // continuation after an await. A legacy per-project fetch only
+          // belongs here if its issuer was the feed rather than boot restore.
+          const feedRead = url.pathname === batchPath
+            || (/^\/api\/projects\/[^/]+\/chats$/.test(url.pathname) && /switch-feed/.test(new Error().stack ?? ""));
+          if (tracker === undefined || !feedRead) return realFetch(input, init);
           tracker.total += 1;
           tracker.inFlight += 1;
           if (tracker.inFlight > tracker.peak) tracker.peak = tracker.inFlight;
@@ -1074,7 +1078,7 @@ export class PerfHarness {
           p.then(settle, settle);
           return p;
         }) as typeof window.fetch;
-      }, { flag: ARM_FLAG, origin });
+      }, { flag: ARM_FLAG, origin, batchPath: PROFILE_CHATS_BATCH_PATH });
     }
     await this.page.evaluate((flag: string) => {
       sessionStorage.setItem(flag, "1");
@@ -1548,6 +1552,42 @@ export function seedChatMessagesViaDb(
   return { inserted: messageIds.length, messageIds, wallMs: performance.now() - started };
 }
 
+export const PROFILE_CHATS_BATCH_PATH = blockReadPath("chats.byProjects");
+
+export type ChatBatchRequest = Readonly<{ projectIds: readonly string[]; cursor: string | null }>;
+
+export function chatBatchRequest(url: string): ChatBatchRequest {
+  const params = new URL(url).searchParams;
+  return { projectIds: (params.get("projectIds") ?? "").split(",").filter(Boolean), cursor: params.get("cursor") };
+}
+
+/** An extra physical request counts as paging only if a response asked for
+ * that exact group or cursor. Match each instruction at most once. */
+export type ObservedChatBatch = { url: string; followups: ChatBatchRequest[] };
+
+export function measureChatBatchReads(requests: readonly ObservedChatBatch[]) {
+  const key = (read: ChatBatchRequest) => JSON.stringify([read.projectIds, read.cursor]);
+  const available = new Map<string, number>();
+  const initialProjectIds: string[] = [];
+  let chatFollowupReads = 0, maxChatProjectsPerRead = 0;
+  for (const request of requests) {
+    const read = chatBatchRequest(request.url);
+    maxChatProjectsPerRead = Math.max(maxChatProjectsPerRead, read.projectIds.length);
+    const id = key(read), count = available.get(id) ?? 0;
+    if (count > 0) {
+      available.set(id, count - 1);
+      chatFollowupReads++;
+    } else {
+      initialProjectIds.push(...read.projectIds);
+    }
+    for (const followup of request.followups) {
+      const next = key(followup);
+      available.set(next, (available.get(next) ?? 0) + 1);
+    }
+  }
+  return { initialProjectIds, chatFollowupReads, maxChatProjectsPerRead };
+}
+
 /** Refuse an inferred retry: every failed project must be a distinct member
  * of the expected terminal population with its own actual transport error. */
 export function qualifyProjectRecovery(expected: ReadonlySet<string>, completed: ReadonlySet<string>, failed: readonly string[], transport: readonly Readonly<{ projectId: string; errorText: string | null }>[]): void {
@@ -1668,8 +1708,8 @@ export function buildReport(parts: {
       },
       manyProjects: {
         retriedProjectIds: [],
-        projectCount: 0, completedProjects: 0, loadedProjects: 0, chatCount: 0, mountedCaps: 0, mountedReels: 0, populationMatches: false, completionMs: NaN, renderMs: NaN,
-        ok: false, chatsFetches: 0, maxChatsInFlight: 0,
+        projectCount: 0, completedProjects: 0, loadedProjects: null, chatCount: 0, mountedCaps: 0, mountedReels: 0, populationMatches: false, completionMs: NaN, renderMs: NaN,
+        ok: false, chatsFetches: 0, chatProjectsRequested: 0, maxChatProjectsPerRead: 0, chatFollowupReads: 0, maxChatsInFlight: 0,
       },
     },
     viewports: parts.viewports ?? [],
