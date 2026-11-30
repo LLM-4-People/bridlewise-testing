@@ -43,6 +43,7 @@ async function setup(dir: string) {
   const memory = memoryStore();
   let source = SOURCE;
   let finalSourceChange = false;
+  let sourceRefusal: HarnessError | null = null;
   let failReturnedObservation = false;
   let failFinish = false;
   let firstEffectSawIntent = false;
@@ -71,7 +72,10 @@ async function setup(dir: string) {
   };
   const commands = projectMembershipCommands({
     registry, sourceTarget: { localBranch: "fixture-main", trunk: "main", repository: "fixture/project", remoteUrlSha256: canonicalHash("fixture-remote") }, configurationSha256: canonicalHash({ fixture: true }), operatorLabel: "fixture credential label",
-    lockOptions: { timeoutMs: 1000, pollIntervalMs: 1 }, currentSource: async () => source,
+    lockOptions: { timeoutMs: 1000, pollIntervalMs: 1 }, currentSource: async () => {
+      if (sourceRefusal !== null) throw sourceRefusal;
+      return source;
+    },
     compute: (source) => { const projection = { ...FULL, source }; return { projection, digest: canonicalHash(projection) }; }, target: async () => TARGET,
     journal: flakyJournal,
     store: (_target, observe, expected = []) => {
@@ -104,6 +108,7 @@ async function setup(dir: string) {
     }; },
   });
   return { root: dir, commands, journal, memory, returned: () => returnedAddInvocations, sawIntent: () => firstEffectSawIntent,
+    refuseSource: (error: HarnessError) => { sourceRefusal = error; },
     setSource: (value: string) => { source = value; }, changeAfterEffect: () => { finalSourceChange = true; },
     failReturnedJournal: () => { failReturnedObservation = true; }, failFinish: () => { failFinish = true; },
     failFinalRead: () => { failFinalRead = true; }, refuseNextRead: () => { refuseNextRead = true; }, restored: () => restored,
@@ -230,6 +235,21 @@ test("unverified read-only settlement closes only the observed attempt, preserve
 }));
 
 
+test("read-only settlement reports a configured source refusal and keeps the original add evidence", async () => fixture(async (f) => {
+  const plan = await f.commands.plan(REQUEST);
+  f.failFinalRead();
+  const attempted = await f.commands.apply(plan);
+  assert.equal(attempted.intent !== null, true);
+  f.refuseSource(new HarnessError("private fixture detail", "projection_membership_configuration_changed"));
+  const settled = await f.commands.settle(plan.scope);
+  assert.equal(settled.status, "fail");
+  assert.deepEqual(settled.failure, { code: "projection_membership_configuration_changed" });
+  assert.equal(settled.receipt, null);
+  assert.equal(settled.history?.result.outcome, "read-only-failure");
+  assert.equal(attempted.observations.some(event => event.phase === "membership-write-returned"), true);
+  assert.equal(f.returned(), 1);
+}));
+
 test("an initial read-only native-ID refusal records a real failure result, never a fabricated receipt", async () => fixture(async (f) => {
   const plan = await f.commands.plan(REQUEST);
   f.failFinalRead();
@@ -289,12 +309,14 @@ test("the actual forge CLI dispatch binds a reviewed plan and exposes pending/se
   f.failFinish();
   const interrupted = await run("apply", [...operands, "--plan-digest", next.planDigest]);
   assert.equal(interrupted.result.status, "fail");
+  assert.equal(Object.hasOwn(interrupted.result.result as ProjectMembershipResult, "status"), false);
   assert.equal((interrupted.result.result as ProjectMembershipResult).journalFailure?.code, "fixture_result_write_failed");
   const inspection = await run("inspect", common);
   assert.equal((inspection.result.result as { pending: readonly unknown[] }).pending.length, 1);
   const settled = await run("settle", common);
   const outcome = settled.result.result as ProjectMembershipResult;
   assert.equal(settled.result.status, "pass");
+  assert.equal(Object.hasOwn(outcome, "status"), false);
   assert.equal(outcome.mode, "read-only-settlement");
   assert.equal(outcome.history?.result.completion, "observed-read-only");
   assert.equal(outcome.receipt?.writes.length, 0);

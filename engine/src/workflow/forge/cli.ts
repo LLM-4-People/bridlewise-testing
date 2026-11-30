@@ -187,8 +187,8 @@ async function membershipVerb(root: string, verb: string | undefined, rest: read
     if (scalar.size !== 2 || items.length > 0) usage();
     const inspection = await host.inspect(id);
     if (verb === "inspect") return { result: wrapResult("forge", deepFreeze({ verb: "project membership inspect", ...inspection }), { status: "pass" }) };
-    const outcome = await host.settle(inspection.scope);
-    return { result: wrapResult("forge", deepFreeze({ verb: "project membership settle", ...outcome }), { status: outcome.failure === null ? "pass" : "fail" }) };
+    const { status, ...outcome } = await host.settle(inspection.scope);
+    return { result: wrapResult("forge", deepFreeze({ verb: "project membership settle", ...outcome }), { status }) };
   }
   const source = scalar.get("--source");
   const foreignEdit = scalar.get("--foreign-edit");
@@ -202,8 +202,8 @@ async function membershipVerb(root: string, verb: string | undefined, rest: read
   const planDigest = canonicalHash(plan);
   if (verb === "plan") return { result: wrapResult("forge", deepFreeze({ verb: "project membership plan", planDigest, plan }), { status: "pass" }) };
   if (acceptedPlan !== planDigest) throw new HarnessError("The supplied plan digest is not this current source/config/native identity and observed membership plan.", "projection_membership_plan_changed");
-  const outcome = await host.apply(plan);
-  return { result: wrapResult("forge", deepFreeze({ verb: "project membership apply", planDigest, ...outcome }), { status: outcome.failure === null ? "pass" : "fail" }) };
+  const { status, ...outcome } = await host.apply(plan);
+  return { result: wrapResult("forge", deepFreeze({ verb: "project membership apply", planDigest, ...outcome }), { status }) };
 }
 
 /** `harness forge plan|apply|audit`. */

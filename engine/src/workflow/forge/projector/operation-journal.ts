@@ -123,7 +123,7 @@ export type ProjectionOperationJournal = Readonly<{
 type Stored<T> = Readonly<{ reference: ProjectionJournalReference; value: T }>;
 type History = Readonly<{ head: ProjectionJournalHead | null; pending: readonly PendingProjectionOperation[] }>;
 
-function refuse(code: string, message: string): never {
+export function refuse(code: string, message: string): never {
   throw new HarnessError(message, code);
 }
 function parsed<T>(schema: z.ZodType<T>, value: unknown): T {

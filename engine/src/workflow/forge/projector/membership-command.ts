@@ -24,7 +24,7 @@ import { applyProjection, FOREIGN_EDIT_MODES, observedDigest, projectionFailure,
 import { hostConfinement } from "./confined.ts";
 import { githubProjectionStore, parseProjectMembershipObservation, readProjectMembershipRepository, type ProjectMembershipObservation, type ProjectMembershipTarget } from "./github-store.ts";
 import { PROJECTION_SCHEMA, type Projection } from "./model.ts";
-import { immutableProjectionJournal, type PendingProjectionOperation, type ProjectionJournalHead, type ProjectionJournalObservation, type ProjectionJournalReference, type ProjectionOperationInput, type ProjectionOperationJournal, type ProjectionOperationScope } from "./operation-journal.ts";
+import { immutableProjectionJournal, refuse, type PendingProjectionOperation, type ProjectionJournalHead, type ProjectionJournalObservation, type ProjectionJournalReference, type ProjectionOperationInput, type ProjectionOperationJournal, type ProjectionOperationScope } from "./operation-journal.ts";
 import { computeProjection, projectionInput } from "./projection.ts";
 import type { ProjectionStore } from "./store.ts";
 
@@ -68,6 +68,8 @@ export type ProjectMembershipResult = Readonly<{
     createdByThisOperation: "unknown";
   }>;
 }>;
+/** The CLI signs the status alongside the existing membership result payload. */
+type MembershipOutcome = ProjectMembershipResult & Readonly<{ status: "pass" | "fail" }>;
 /** Normal dependency ports; production construction below binds all of them. */
 export type ProjectMembershipPorts = Readonly<{
   registry: RepositoryRegistry;
@@ -82,7 +84,6 @@ export type ProjectMembershipPorts = Readonly<{
   journal: ProjectionOperationJournal;
   acquire?: (root: string, resource: string, options: AcquireLockOptions) => Promise<ResourceLockHandle>;
 }>;
-function refuse(code: string, message: string): never { throw new HarnessError(message, code); }
 function codeOf(error: unknown): string { return error instanceof HarnessError ? error.code : "projection_membership_command_failed"; }
 export function parseProjectMembershipRequest(value: unknown): ProjectMembershipRequest {
   const request = requestSchema.parse(value);
@@ -117,8 +118,8 @@ function scopeOf(target: ProjectMembershipTarget): ProjectionOperationScope {
 }
 export function projectMembershipCommands(ports: ProjectMembershipPorts): Readonly<{
   plan: (request: ProjectMembershipRequest) => Promise<ProjectMembershipPlan>;
-  apply: (plan: ProjectMembershipPlan) => Promise<ProjectMembershipResult>;
-  settle: (scope: ProjectionOperationScope) => Promise<ProjectMembershipResult>;
+  apply: (plan: ProjectMembershipPlan) => Promise<MembershipOutcome>;
+  settle: (scope: ProjectionOperationScope) => Promise<MembershipOutcome>;
   inspect: (projectId: string) => Promise<Readonly<{ scope: ProjectionOperationScope; head: ProjectionJournalHead | null; pending: readonly PendingProjectionOperation[]; pendingObservations: readonly Readonly<{ intent: PendingProjectionOperation["reference"]; observations: readonly ProjectionJournalObservation[] }>[] }>>;
 }> {
   sha256HexSchema.parse(ports.configurationSha256);
@@ -143,7 +144,7 @@ export function projectMembershipCommands(ports: ProjectMembershipPorts): Readon
     return deepFreeze({ request, sourceTarget: ports.sourceTarget, configurationSha256: ports.configurationSha256, fullProjectionDigest: full.digest, projection,
       desiredDigest: canonicalHash(projection), observedBeforeDigest: observedDigest(projection, live), target, scope, previous: previous?.reference ?? null });
   };
-  const execute = async (plan: ProjectMembershipPlan | null, scope: ProjectionOperationScope): Promise<ProjectMembershipResult> => {
+  const execute = async (plan: ProjectMembershipPlan | null, scope: ProjectionOperationScope): Promise<MembershipOutcome> => {
     const held = await lock(scope);
     const observations: ProjectMembershipObservation[] = [];
     const unpersisted: ProjectMembershipObservation[] = [];
@@ -153,6 +154,12 @@ export function projectMembershipCommands(ports: ProjectMembershipPorts): Readon
     let failure: ProjectMembershipResult["failure"] = null;
     let journalFailure: ProjectMembershipResult["journalFailure"] = null;
     let priorObservations: readonly ProjectionJournalObservation[] = [];
+    const result = (): ProjectMembershipResult => ({ mode: plan === null ? "read-only-settlement" : "apply", receipt, history, intent, observations, priorObservations, unpersistedObservations: unpersisted, failure, journalFailure,
+      accounting: { logicalEnsures: receipt?.writes.length ?? 0,
+        requestedAddIntents: observations.filter((event) => event.phase === "membership-write-requested").length,
+        returnedAddInvocations: observations.filter((event) => event.phase === "membership-write-returned").length,
+        reusedObservations: observations.filter((event) => event.phase === "membership-reused").length,
+        createdByThisOperation: "unknown" } });
     try {
       const prior = ports.journal.head(scope);
       const pending = ports.journal.pending(scope);
@@ -216,14 +223,10 @@ export function projectMembershipCommands(ports: ProjectMembershipPorts): Readon
         try { history = ports.journal.finishFailure({ intent: intent.reference, failure }); }
         catch (persistenceError) { journalFailure = { code: codeOf(persistenceError) }; }
       }
+      return deepFreeze<MembershipOutcome>({ ...result(), status: "fail" });
     }
     finally { held.release(); }
-    return deepFreeze({ mode: plan === null ? "read-only-settlement" : "apply", receipt, history, intent, observations, priorObservations, unpersistedObservations: unpersisted, failure, journalFailure,
-      accounting: { logicalEnsures: receipt?.writes.length ?? 0,
-        requestedAddIntents: observations.filter((event) => event.phase === "membership-write-requested").length,
-        returnedAddInvocations: observations.filter((event) => event.phase === "membership-write-returned").length,
-        reusedObservations: observations.filter((event) => event.phase === "membership-reused").length,
-        createdByThisOperation: "unknown" } });
+    return deepFreeze<MembershipOutcome>({ ...result(), status: failure === null ? "pass" : "fail" });
   };
   return Object.freeze({ plan: prepare, apply: (plan) => execute(plan, plan.scope), settle: (scope) => execute(null, scope),
     inspect: async (projectId) => {
