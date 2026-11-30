@@ -27,6 +27,7 @@ import { isPlainObject } from "../../src/shared/type-guards.ts";
 import { sameOrderedValues } from "../../src/kernel/ordered.ts";
 import { repositoryScanExclusionFor } from "../../src/shared/source-scan.ts";
 import { DEFAULT_ARCHITECTURE_SOURCE_CACHE_MAX_ENTRIES } from "../../src/workflow/workflow-config.ts";
+import { architectureModuleDecisionSources, readArchitectureModuleDecisionFamily } from "../../src/workflow/architecture-module-entries.ts";
 import {
   canonicalFilesystemModuleSpecifier,
   classifyProcessInvocation,
@@ -1228,7 +1229,10 @@ export function architectureSourcePaths(root: string): readonly string[] {
 
 /** The manifest of the tree at `root`: its census, classified by the committed decisions. */
 export function repositoryArchitectureManifest(root: string): ArchitectureManifest {
-  return architectureManifestOf(architectureSourcePaths(root));
+  const census = architectureSourcePaths(root);
+  const family = readArchitectureModuleDecisionFamily(architectureModuleDecisionSources(census, (path) =>
+    readSafeRepositoryFile(root, path, ARCHITECTURE_MANIFEST.analysisLimits.maximumSourceBytes).bytes.toString("utf8")));
+  return architectureManifestOf(census, family.decisions.entries, family.decisions.defaults);
 }
 
 export function verifyArchitectureSources(

@@ -12,7 +12,8 @@ import { S3_OFFLINE_FORENSIC_HASH } from "../forensics/offline-forensics.ts";
 import { DECISION_INDEX, EVIDENCE_IGNORE_BLOCK, GENERATED_BLOCKS, PIN_AUTHORITY_PATHS, SHIPPED_HOOK_FILES, SLICE_PROJECTION_PATHS, TRACKER_BOARD, VERIFICATION_PATHS } from "../kernel/verification-paths.ts";
 import { computeGuardianBuildStamp } from "../filesystem/self-protection/guardian-build-stamp.ts";
 import { ARCHITECTURE_EXTERNAL_COMMANDS } from "../kernel/architecture-external-commands.ts";
-import { ARCHITECTURE_MODULES_PATH } from "./architecture-module-entries.ts";
+import * as architectureModuleDecisions from "../architecture-modules.ts";
+import { architectureModuleDecisionPaths } from "./architecture-module-entries.ts";
 import { bytePinSha256Ranges } from "./byte-pin-objects.ts";
 
 /**
@@ -429,7 +430,7 @@ export function suiteRegeneratedPaths(): ReadonlySet<string> {
  * writes in their one form). It carries no pin and is never wholesale: its
  * authored lines must survive a merge.
  */
-const GENERATED_ARCHITECTURE_MODULES = `engine/${ARCHITECTURE_MODULES_PATH}`;
+const GENERATED_ARCHITECTURE_MODULES = architectureModuleDecisionPaths({ ...architectureModuleDecisions }).map((path) => `engine/${path}`);
 /** The config-contract schema artifact, repository-relative: one canonical-JSON blob of the contract. */
 const GENERATED_CONFIG_SCHEMA_ARTIFACT = `engine/${ROOT_POLICY.configuration.contract.generatedSchemaPath}`;
 /** The guardian spec schema artifact, repository-relative: written by the bundle build from the spec schema. */
@@ -479,7 +480,7 @@ const SHIPPED_HOOK_PATHS: readonly string[] = Object.freeze([...SHIPPED_HOOK_FIL
 export function generatedOutputPaths(): ReadonlySet<string> {
   return new Set([
     ...suiteRegeneratedPaths(),
-    GENERATED_ARCHITECTURE_MODULES,
+    ...GENERATED_ARCHITECTURE_MODULES,
     // Written by the bundle build (`scripts/build-bundle.ts`, run by
     // `harness sync --with-bundle` and the checkout setup) from the guardian
     // spec schema: a generated output like the others, so a candidate's
