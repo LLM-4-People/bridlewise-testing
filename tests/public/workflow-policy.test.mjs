@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -27,8 +28,9 @@ import { commandSubstitutions, networkInstalls, shellCommands, shellWords } from
  * every land). The one exemption is named below with its reason.
  *
  * A gating workflow (one the merge queue runs) triggers unconditionally on
- * `pull_request` and `merge_group` (no branch, type or path filter), and its
- * `push` trigger skips no main commit: a required check it produces would
+ * `pull_request` and `merge_group` (no branch or path filter), and its
+ * explicit PR activity set covers opened, synchronize, reopened and ready_for_review.
+ * Its `push` trigger skips no main commit: a required check it produces would
  * otherwise stay pending on every PR a filter skips.
  *
  * Contributions from forks are safe by design (github-only §10.1), judged
@@ -77,8 +79,8 @@ const PULL_REQUEST_ONLY = new Map([
 /**
  * The trigger filters a GATING workflow (one the merge queue runs) may not
  * carry. Its required checks must report on every pull request and every
- * merge group: a `branches`/`branches-ignore` filter (`[develop]`), a
- * `types` filter (`[labeled]`) or a `paths`/`paths-ignore` filter leaves the
+ * merge group: a `branches`/`branches-ignore` filter (`[develop]`), an
+ * incomplete PR activity set (`[labeled]`) or a `paths`/`paths-ignore` filter leaves the
  * check PENDING on the pull requests it skips, so they can never land. On
  * `push` (main's post-land run) only the path and excluded-branch filters
  * would skip a main commit; `branches: [main]` names the branch it guards.
@@ -142,7 +144,13 @@ function readWorkflow({ path, text }) {
       if (isMap(settings) && GATE_FILTERS.has(event)) {
         for (const filter of GATE_FILTERS.get(event)) {
           const node = settings.get(filter, true);
-          if (node !== undefined) filters.push({ event, filter, at: at(node) });
+          if (node !== undefined) {
+            const activities = resolved(node);
+            const completePullLifecycle = event === "pull_request" && filter === "types" && isSeq(activities) &&
+              ["opened", "synchronize", "reopened", "ready_for_review"].every((activity) =>
+                activities.items.some((item) => isScalar(resolved(item)) && resolved(item).value === activity));
+            if (!completePullLifecycle) filters.push({ event, filter, at: at(node) });
+          }
         }
       }
     }
@@ -719,13 +727,15 @@ test("anchors and aliases are judged as the nodes they name; a merge key is unre
   }
 });
 
-test("a gating workflow never filters its pull_request or merge_group trigger, nor main's push by path", () => {
+test("a gating workflow covers the pull-request lifecycle and never filters merge groups or main paths", () => {
   const planted = {
     "paths on pull_request": "on:\n  pull_request:\n    paths: ['src/**']\n  merge_group:\njobs: {}\n",
     "paths-ignore on push": "on:\n  push:\n    paths-ignore: ['docs/**']\n  pull_request:\n  merge_group:\njobs: {}\n",
     "branches-ignore, flow map": "on: {pull_request: {branches-ignore: [wip]}, merge_group: {}}\njobs: {}\n",
     "branches on pull_request": "on:\n  pull_request:\n    branches: [develop]\n  merge_group:\njobs: {}\n",
     "types on pull_request": "on:\n  pull_request:\n    types: [labeled]\n  merge_group:\njobs: {}\n",
+    "missing ready_for_review": "on:\n  pull_request:\n    types: [opened, synchronize, reopened]\n  merge_group:\njobs: {}\n",
+    "missing synchronize": "on:\n  pull_request:\n    types: [opened, reopened, ready_for_review]\n  merge_group:\njobs: {}\n",
     "types on merge_group": "on:\n  pull_request:\n  merge_group:\n    types: [checks_requested]\njobs: {}\n",
     "branches on merge_group, flow": "on: {pull_request: {}, merge_group: {branches: [main]}}\njobs: {}\n",
   };
@@ -736,6 +746,8 @@ test("a gating workflow never filters its pull_request or merge_group trigger, n
   }
   const nearMisses = {
     "unfiltered gate, main push named": "on:\n  push:\n    branches: [main]\n  pull_request:\n  merge_group:\njobs: {}\n",
+    "complete pull-request lifecycle": "on:\n  pull_request:\n    types: [opened, synchronize, reopened, ready_for_review]\n  merge_group:\njobs: {}\n",
+    "complete lifecycle and return to draft": "on:\n  pull_request:\n    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]\n  merge_group:\njobs: {}\n",
     "an empty settings map": "on: {pull_request: {}, merge_group: {}}\njobs: {}\n",
     "a path-filtered workflow outside the queue": "on:\n  push:\n    paths: ['docs/**']\njobs: {}\n",
   };
@@ -1015,4 +1027,74 @@ test("only the declared jobs hold issues: write, through the workflow token or a
   // A declared job is declared by its workflow AND its name: the same job name elsewhere is refused.
   assert.deepEqual(issuesWriteViolations({ path: ".github/workflows/community.yml", text: "on: issue_comment\njobs:\n  comment:\n    runs-on: x\n    permissions:\n      issues: write\n    steps:\n      - run: true\n" }), []);
   assert.equal(issuesWriteViolations({ path: ".github/workflows/other.yml", text: "on: issue_comment\njobs:\n  comment:\n    runs-on: x\n    permissions:\n      issues: write\n    steps:\n      - run: true\n" }).length, 1);
+});
+
+// Drafts deliberately leave an existing required context non-passing. Ready
+// candidates and merge groups retain the actual unchanged shard receipt.
+test("draft CI defers before checkout and keeps complete final qualification", () => {
+  const load = (name) => parseDocument(readFileSync(join(ROOT, WORKFLOW_DIRECTORY, name), "utf8")).toJS();
+  const ci = load("ci.yml"), shards = load("test-shards.yml");
+  const activity = ci.on.pull_request?.types;
+  assert.ok(Array.isArray(activity), "CI must explicitly declare the complete pull-request lifecycle");
+  for (const required of ["opened", "synchronize", "reopened", "ready_for_review", "converted_to_draft"]) assert.ok(activity.includes(required), "CI: missing " + required);
+  assert.equal(ci.on.merge_group, null, "merge groups must remain unfiltered");
+  assert.deepEqual(ci.on.push.branches, ["main"]);
+  assert.equal(ci.concurrency.group, "ci-${{ " + PER_RUN_GROUP + " }}");
+  assert.equal(ci.concurrency["cancel-in-progress"], PULL_REQUEST_ONLY_CANCEL);
+  const condition = "github.event_name != 'pull_request' || !github.event.pull_request.draft";
+  for (const [name, job] of Object.entries(ci.jobs)) {
+    if (name !== "gate") assert.equal(job.if, condition, name + ": every other CI job must defer drafts");
+  }
+  assert.equal(ci.jobs.gate.name, "Typecheck, public tests, build");
+  assert.equal(ci.jobs.gate.if, undefined, "the required gate must run on drafts");
+  assert.equal(ci.jobs.gate.needs, undefined, "keep the actual gate and shard receipt concurrent");
+  assert.ok(ci.jobs.gate["continue-on-error"] === undefined || ci.jobs.gate["continue-on-error"] === false, "a deferred draft must not produce a passing required gate");
+  assert.equal(ci.jobs.shards.uses, "./.github/workflows/test-shards.yml");
+  assert.deepEqual(ci.jobs.shards.with, { shards: "10", runner: "ubuntu-24.04" });
+  const prerequisite = ci.jobs.gate.steps[0];
+  assert.equal(prerequisite.uses, undefined, "defer before installing or checking out source");
+  assert.equal(prerequisite.if, undefined, "the first prerequisite must always execute");
+  assert.ok(prerequisite["continue-on-error"] === undefined || prerequisite["continue-on-error"] === false, "the draft prerequisite failure must stop the gate");
+  assert.equal(prerequisite.env.DRAFT, "${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}");
+  for (const [draft, status, text] of [["true", 1, /Draft qualification deferred/u], ["false", 0, /^$/u]]) {
+    const run = spawnSync("bash", ["-e", "-o", "pipefail", "-c", prerequisite.run], { encoding: "utf8", env: { ...process.env, DRAFT: draft, GITHUB_STEP_SUMMARY: "/dev/null" } });
+    assert.equal(run.error, undefined);
+    assert.equal(run.status, status, String(run.stderr));
+    assert.match(run.stdout, text);
+  }
+  assert.ok(ci.jobs.gate.steps[1].uses.startsWith("actions/checkout@"));
+  for (const step of ci.jobs.gate.steps.slice(1)) {
+    assert.ok(step.if === undefined || step.if === "success()", "later gate work must remain skipped after the draft prerequisite fails");
+  }
+  for (const command of ["npm run typecheck", "npm --prefix engine run typecheck", "npm run test:public", "npm run build", "npm --prefix engine run build:bundle", "make -C engine/guardian all"]) {
+    assert.ok(ci.jobs.gate.steps.some((step) => step.run === command), "retain actual required gate work: " + command);
+  }
+  const invokes = (job, script) => job.steps.some((step) => typeof step.run === "string" &&
+    shellCommands(step.run).some((command) => {
+      const words = shellWords(command);
+      return programName(words[0] ?? "") === "npm" && words[1] === "run" && words[2] === script;
+    }));
+  for (const script of ["test:list", "test:verify-shards"]) {
+    assert.equal(invokes({ steps: [{ run: "echo npm run " + script }] }, script), false, "diagnostic words do not execute discovery");
+    assert.equal(invokes({ steps: [{ run: "npm run " + script }] }, script), true);
+    assert.equal(invokes(ci.jobs.gate, script), false, "the gate must not repeat required prepare discovery");
+    assert.equal(invokes(shards.jobs.prepare, script), true, "required prepare retains independent discovery");
+  }
+  assert.equal(shards.jobs.prepare.if, undefined, "the called final qualification must not defer its plan");
+  assert.equal(shards.jobs.shard.if, undefined, "the called final qualification must not defer its shards");
+  assert.equal(shards.jobs.merge.name, "Merge one qualification receipt");
+  assert.equal(shards.jobs.merge.if, "always()");
+  assert.deepEqual(shards.jobs.merge.needs, ["prepare", "shard"]);
+  const requirePlan = shards.jobs.merge.steps[0];
+  assert.equal(requirePlan.env.PREPARE_RESULT, "${{ needs.prepare.result }}");
+  for (const [prepared, status] of [["success", 0], ["skipped", 1], ["failure", 1], ["cancelled", 1]]) {
+    const run = spawnSync("bash", ["-e", "-o", "pipefail", "-c", requirePlan.run], { encoding: "utf8", env: { ...process.env, PREPARE_RESULT: prepared } });
+    assert.equal(run.error, undefined);
+    assert.equal(run.status, status, String(run.stderr));
+  }
+  const receipt = shards.jobs.merge.steps.find((step) => step.name === "Merge and refuse missing, duplicate, failed, or wrong-commit shards");
+  assert.ok(receipt.run.includes("node scripts/test-shard-merge.mjs"));
+  assert.ok(receipt.run.includes('--head "$GITHUB_SHA"'));
+  assert.ok(receipt.run.includes('--expected-shards "$SHARDS"'));
+  assert.ok(receipt.run.includes("--require-timing"));
 });

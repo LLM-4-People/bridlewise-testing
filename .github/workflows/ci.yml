@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   merge_group:
   workflow_dispatch:
 
@@ -23,6 +24,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
+      - name: Require a ready candidate before qualification
+        env:
+          DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
+        run: |
+          if [ "$DRAFT" = "true" ]; then
+            echo "::notice::Draft qualification deferred. Mark this pull request ready for review to run the complete checks."
+            printf '%s\n' '### Draft qualification deferred' 'The expensive CI qualification has not run. Mark this pull request ready for review to run the complete checks; a merge group always runs them.' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -50,12 +61,6 @@ jobs:
 
       - name: Install the tracked hooks
         run: npm run bootstrap:hooks
-
-      - name: Verify the derived shard population is the runner's selection
-        run: |
-          npm run test:list -- --out "$RUNNER_TEMP/live-manifest.json"
-          npm run test:verify-shards -- \
-            --live "$RUNNER_TEMP/live-manifest.json"
 
       - name: Typecheck web, server, templates, and tests
         run: npm run typecheck
@@ -113,6 +118,7 @@ jobs:
   # check, and only when an engine file was staged. The gate job above owns
   # the typecheck, so the sync's check skips it.
   generated:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Generated values and harness check
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -187,6 +193,7 @@ jobs:
   # cockpit view the capture walk reaches and every page of the built site
   # are judged. A static guard reads spellings; this reads the result.
   rendered:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     # The check's name is what the trunk ruleset requires: it stays "Rendered
     # pages" whatever rows the table gains (rules.ts).
     name: Rendered pages
@@ -259,6 +266,7 @@ jobs:
         run: node --experimental-strip-types scripts/rendered/judge.ts site --site _site --baseurl /rendered --browser "$RENDERED_BROWSER"
 
   shards:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Full suite shards
     uses: ./.github/workflows/test-shards.yml
     with:
@@ -266,12 +274,14 @@ jobs:
       runner: ubuntu-24.04
 
   # The engine's own suite (engine/test, run by engine/scripts/tooling/
-  # run-tests.ts, the one engine test door). It runs on every pull request
-  # and main push and is NOT yet a required check: it becomes one (runbook
+  # run-tests.ts, the one engine test door). It runs on non-draft pull requests,
+  # merge groups, main pushes and manual dispatches. It is NOT yet a required
+  # check: it becomes one (runbook
   # P0.9) once it is green on hosted runners, with every red fixed or filed
   # as an owned record. Its setup mirrors a shard's: the hooks, the bundle
   # and the confinement supervisor the suite's guards exercise.
   engine-suite:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Engine suite
     runs-on: ubuntu-24.04
     timeout-minutes: 120
