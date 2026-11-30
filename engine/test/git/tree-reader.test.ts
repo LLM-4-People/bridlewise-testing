@@ -280,3 +280,23 @@ test("native Git status preserves raw index metadata despite a caller requesting
   assert.deepEqual(readFileSync(index), indexBefore, "native status cannot refresh raw index stat metadata");
   assert.deepEqual(gitOutput(native, ["ls-files", "--stage", "-z"]).stdout, stageBefore, "all staged object IDs and modes are preserved");
 });
+
+
+test("treeDiff includes directory objects only when explicitly requested and preserves its default file entries", () => {
+  const { root, repo, git } = repository();
+  const before = git("rev-parse", "HEAD");
+  mkdirSync(join(root, "nested"));
+  writeFileSync(join(root, "nested", "child.ts"), "export const child = true;\n");
+  git("add", "--", "nested/child.ts");
+  git("commit", "-q", "-m", "Add a nested native tree");
+  const after = git("rev-parse", "HEAD");
+  const files = treeDiff(repo, before, after);
+  assert.deepEqual(files.map(entry => entry.path), ["nested/child.ts"]);
+  assert.deepEqual(treeDiff(repo, before, after, { includeTrees: false }), files);
+  const withTrees = treeDiff(repo, before, after, { includeTrees: true });
+  const directory = withTrees.find(entry => entry.path === "nested");
+  assert.ok(directory);
+  assert.equal(directory.dstMode, "040000");
+  assert.equal(directory.dstOid, git("rev-parse", `${after}:nested`));
+  assert.deepEqual(withTrees.filter(entry => entry.srcMode !== "040000" && entry.dstMode !== "040000"), files);
+});

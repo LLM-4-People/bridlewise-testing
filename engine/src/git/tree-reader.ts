@@ -176,8 +176,8 @@ export function rawDiffEntries(records: readonly string[]): readonly RawDiffEntr
 }
 
 /** The raw tree diff (recursive, no renames) from `from` to `to` in `repository`, each path checked UTF-8 (`tree_reader_path_not_utf8`). */
-export function treeDiff(repository: GitRepository, from: string, to: string): readonly RawDiffEntry[] {
-  const records = nulRecords(gitBytes(repository, ["diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-renames", from, to]));
+export function treeDiff(repository: GitRepository, from: string, to: string, options: Readonly<{ includeTrees?: boolean }> = {}): readonly RawDiffEntry[] {
+  const records = nulRecords(gitBytes(repository, ["diff-tree", "-r", ...(options.includeTrees === true ? ["-t"] : []), "-z", "--raw", "--no-abbrev", "--no-renames", from, to]));
   return rawDiffEntries(records.map((record, index) => (index % 2 === 1 ? utf8Path(record, to) : record.toString("utf8"))));
 }
 
