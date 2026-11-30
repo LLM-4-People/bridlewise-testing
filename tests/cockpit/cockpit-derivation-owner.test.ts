@@ -18,11 +18,11 @@ import { describe, expect, test } from "vitest";
 import { assertDerivation, type Derivation } from "../../src/cockpit/computer/derivation.ts";
 import { read, relpath, walk } from "../helpers/source-scan.ts";
 
-const good: Derivation = {
+const good = {
   method: "joined a with b",
   steps: [{ source: "beats", sourceId: "cockpit.flow.log", count: 4 }],
   asOf: 1_000,
-};
+} satisfies Derivation;
 
 describe("runtime validator — assertDerivation", () => {
   test("a complete derivation passes and is returned unchanged", () => {
@@ -78,6 +78,31 @@ describe("runtime validator — assertDerivation", () => {
         "fills in ~12 — projection from your last 10 messages",
       ),
     ).not.toThrow();
+  });
+
+  test("explicit measured meaning keeps literal queries, names and paths as data", () => {
+    const measured = { ...good, kind: "measured" as const };
+    for (const sentence of [
+      "indexed matches returned for projection",
+      "first: projection at src/projection.ts:17",
+      "an ID named projection-result",
+    ]) {
+      expect(assertDerivation(measured, sentence)).toBe(measured);
+    }
+  });
+
+  test("explicit projections still require their measured window and visible label", () => {
+    const withoutWindow = { ...good, kind: "projection" } as unknown as Derivation;
+    expect(() => assertDerivation(withoutWindow, "context fills soon")).toThrow(/input window/);
+    expect(() => assertDerivation({ ...good, kind: "projection", window: "last 10 runs" }, "context fills soon")).toThrow(/label itself/);
+    expect(() => assertDerivation({ ...good, kind: "projection", window: "last 10 runs" }, "projection from last 10 runs")).not.toThrow();
+  });
+
+  test("unknown meaning and a measured finding with a projection window refuse", () => {
+    const unknown = { ...good, kind: "forecast" } as unknown as Derivation;
+    expect(() => assertDerivation(unknown, "a sentence")).toThrow(/meaning/);
+    const contradictory = { ...good, kind: "measured", window: "last 10 runs" } as unknown as Derivation;
+    expect(() => assertDerivation(contradictory, "projection from last 10 runs")).toThrow(/measured.*window/);
   });
 });
 

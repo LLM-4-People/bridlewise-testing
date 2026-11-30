@@ -16,7 +16,7 @@
  */
 
 import type { Beat, FindingBody, BeatVerb } from "../flow/types.ts";
-import type { Derivation } from "./derivation.ts";
+import type { ProducedDerivation } from "./derivation.ts";
 
 // ── Turn-seam rollup ────────────────────────────────────────────────────────
 
@@ -30,9 +30,8 @@ export type TurnRollupInput = Readonly<{
   asOf: number;
 }>;
 
-export type ComputedFinding = Readonly<{
-  sentence: string;
-  derivation: Derivation;
+export type ComputedFinding = Pick<FindingBody, "sentence" | "verbs"> & Readonly<{
+  derivation: ProducedDerivation;
 }>;
 
 /**
@@ -92,7 +91,8 @@ export function computeTurnRollup(input: TurnRollupInput): ComputedFinding {
       ? `turn ${turnIndex + 1} — ${clauses.join(" · ")}`
       : `turn ${turnIndex + 1} — no file effects, no check changes`;
 
-  const derivation: Derivation = {
+  const derivation: ProducedDerivation = {
+    kind: "measured",
     method:
       "counted this turn's recorded beats (effects, tool results, envelope token totals) and joined them with the check states observed for this conversation",
     steps: [
@@ -145,7 +145,8 @@ export function computeContextProjection(
   const sentence =
     `At this rate, context fills in ~${messagesLeft} more ${messagesLeft === 1 ? "message" : "messages"} — ` +
     `projection from ${windowLabel} (avg +${fmt(Math.round(growth))} tok per message)`;
-  const derivation: Derivation = {
+  const derivation: ProducedDerivation = {
+    kind: "projection",
     method:
       `took the measured context size of each of the last ${n} runs (served with each run's context event), ` +
       `averaged the growth between consecutive runs, and divided the measured remaining room ` +
@@ -169,6 +170,7 @@ export function asFinding(
     sentence: computed.sentence,
     derivation: computed.derivation,
     findingKind,
+    ...(computed.verbs === undefined ? {} : { verbs: computed.verbs }),
   };
 }
 
