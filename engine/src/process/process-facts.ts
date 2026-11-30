@@ -17,12 +17,13 @@
  * Never read here: another process's ENVIRONMENT. It holds that process's
  * secrets, and no yes/no question this repository asks needs it.
  */
-import { readdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, readlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { SecurityError } from "../kernel/errors.ts";
 import { ROOT_POLICY } from "../kernel/root-policy.ts";
 import { debugLog } from "../shared/debug/debug-system.ts";
+import { sameIdentity } from "../shared/identity.ts";
 
 const PROCFS = ROOT_POLICY.filesystemInfrastructure.procfsRoot;
 /** The suffix procfs appends to a link whose target was unlinked. */
@@ -51,8 +52,148 @@ export function procfsDocument(...segments: readonly string[]): string | undefin
 }
 
 /** THIS process's cgroup v2 path (the unified `0::` line of `/proc/self/cgroup`), or `undefined` when it cannot be read. */
+function cgroupPathIn(document: string | undefined): string | undefined {
+  return document?.split("\n").find((line) => line.startsWith("0::"))?.slice(3);
+}
 export function ownCgroupPath(): string | undefined {
-  return procfsDocument("self", "cgroup")?.split("\n").find((line) => line.startsWith("0::"))?.slice(3);
+  return cgroupPathIn(procfsDocument("self", "cgroup"));
+}
+
+const CGROUP_ROOT = "/sys/fs/cgroup";
+
+/** New observation authority requires a known-equal current start time; generic unreadable liveness is not authority. */
+function freshOwnProcessIdentity(identity: ProcessIdentity): boolean {
+  return identity.startTime !== null && startTimeOf(identity.pid) === identity.startTime && processUid(identity.pid) === process.getuid?.() && isProcessAlive(identity.pid);
+}
+
+/** A live same-user process's actual kernel cgroup, bound before and after by its full identity. */
+export function processCgroupPath(identity: ProcessIdentity): string | undefined {
+  if (!freshOwnProcessIdentity(identity)) return undefined;
+  const scope = cgroupPathIn(procfsDocument(String(identity.pid), "cgroup"));
+  return freshOwnProcessIdentity(identity) ? scope : undefined;
+}
+
+export type CgroupFileObservation = Readonly<{ status: "ok"; value: string }> | Readonly<{ status: "unavailable"; code: string }>;
+export type OwnedCgroupObservation = Readonly<{
+  scope: string;
+  ancestorDepth: number;
+  sourceProcessIdentity: ProcessIdentity;
+  directoryIdentity: Readonly<{ device: string; inode: string }>;
+  readFile: (name: string, maximumBytes: number) => CgroupFileObservation;
+  close: () => void;
+}>;
+
+export type KernelReadDiagnostic = Readonly<{ operation: "open" | "read"; kind: "interface" | "release" | "bootId" | "mountInfo"; maximumBytes: number; readChunkBytes: number; requestedBytes: number; completedBytes: number }>;
+const KERNEL_READ_DIAGNOSTICS = new WeakMap<object, KernelReadDiagnostic>();
+/** Known owner-created operation facts only; native error code/message remain untouched. */
+export function kernelReadDiagnostic(error: unknown): KernelReadDiagnostic | undefined {
+  return error !== null && (typeof error === "object" || typeof error === "function") ? KERNEL_READ_DIAGNOSTICS.get(error) : undefined;
+}
+
+/** Bounded kernel text: a total output ceiling is not a single syscall/allocation size. */
+function boundedKernelText(path: string, maximumBytes: number, readChunkBytes = maximumBytes, kind: KernelReadDiagnostic["kind"] = "interface"): CgroupFileObservation {
+  if (!Number.isSafeInteger(maximumBytes) || maximumBytes < 1 || !Number.isSafeInteger(readChunkBytes) || readChunkBytes < 1) throw new SecurityError("a kernel observation needs positive byte and chunk budgets", "cgroup_observation_budget_invalid");
+  const limit = Math.min(maximumBytes, ROOT_POLICY.receipts.immutableExecution.maximumBytes);
+  const chunkBytes = Math.min(readChunkBytes, limit + 1);
+  let descriptor: number | undefined;
+  let operation: KernelReadDiagnostic["operation"] = "open";
+  let requestedBytes = 0;
+  let used = 0;
+  try {
+    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const chunk = Buffer.alloc(chunkBytes);
+    const chunks: Buffer[] = [];
+    while (used <= limit) {
+      requestedBytes = Math.min(chunk.length, limit + 1 - used);
+      operation = "read";
+      const count = readSync(descriptor, chunk, 0, requestedBytes, null);
+      if (count === 0) break;
+      used += count;
+      if (used > limit) return Object.freeze({ status: "unavailable", code: "kernel_observation_output_exceeded" });
+      chunks.push(Buffer.from(chunk.subarray(0, count)));
+    }
+    return Object.freeze({ status: "ok", value: Buffer.concat(chunks, used).toString("utf8").trim() });
+  } catch (error) {
+    if (error !== null && (typeof error === "object" || typeof error === "function")) KERNEL_READ_DIAGNOSTICS.set(error, Object.freeze({ operation, kind, maximumBytes: limit, readChunkBytes: chunkBytes, requestedBytes, completedBytes: used }));
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENODEV" || code === "ESTALE" || code === "EACCES" || code === "EPERM" || code === "ESRCH") return Object.freeze({ status: "unavailable", code });
+    throw error;
+  } finally { if (descriptor !== undefined) closeSync(descriptor); }
+}
+
+/** Bounded acquisition uses the measured kernel-page chunk size, independently of total output budget. */
+export function kernelIdentityObservation(maximumBytes: number, readChunkBytes: number): Readonly<{ release: CgroupFileObservation; bootId: CgroupFileObservation; mountInfo: CgroupFileObservation }> {
+  if (!Number.isSafeInteger(readChunkBytes) || readChunkBytes < 1) throw new SecurityError("kernel identity observation needs an explicit read chunk budget", "kernel_observation_chunk_budget_missing");
+  return Object.freeze({
+    release: boundedKernelText(procfsPath("sys", "kernel", "osrelease"), maximumBytes, readChunkBytes, "release"),
+    bootId: boundedKernelText(procfsPath("sys", "kernel", "random", "boot_id"), maximumBytes, readChunkBytes, "bootId"),
+    mountInfo: boundedKernelText(procfsPath("self", "mountinfo"), maximumBytes, readChunkBytes, "mountInfo"),
+  });
+}
+
+/**
+ * Read-only observation of a group a live owned descendant actually occupies.
+ * The held directory remains the same observation after that process migrates;
+ * it grants no write/migration descriptor and cannot preserve a collected group.
+ */
+export function openOwnedCgroupObservation(owned: OwnedProcess, ancestorDepth = 0): OwnedCgroupObservation {
+  if (!OWNED.has(owned) || !freshOwnProcessIdentity(owned) || (owned.pid !== process.pid && !ancestorsOf(owned.pid).includes(process.pid))) {
+    throw new TerminationNotOwned("a cgroup observation needs a live full-identity process owned by this run");
+  }
+  const processScope = processCgroupPath(owned);
+  if (processScope === undefined || !processScope.startsWith("/") || processScope.split("/").some((part) => part === "." || part === "..")) throw new SecurityError("the owned process's cgroup path is unavailable", "cgroup_process_unavailable");
+  const components = processScope.split("/").filter((part) => part.length > 0);
+  if (!Number.isSafeInteger(ancestorDepth) || ancestorDepth < 0 || ancestorDepth > components.length) throw new SecurityError("a cgroup observation needs an actual ancestor depth", "cgroup_ancestor_unavailable");
+  const scope = ancestorDepth === 0 ? processScope : `/${components.slice(0, components.length - ancestorDepth).join("/")}`;
+  const path = scope === "/" ? CGROUP_ROOT : `${CGROUP_ROOT}${scope}`;
+  const before = lstatSync(path, { bigint: true });
+  if (!before.isDirectory() || before.isSymbolicLink()) throw new SecurityError("the observed cgroup is not a plain directory", "cgroup_directory_changed");
+  const descriptor = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const identity = fstatSync(descriptor, { bigint: true });
+    if (!sameIdentity(before, identity) || processCgroupPath(owned) !== processScope || (owned.pid !== process.pid && !ancestorsOf(owned.pid).includes(process.pid))) throw new SecurityError("the owned process or directory changed during observation acquisition", "cgroup_directory_changed");
+    let closed = false;
+    return Object.freeze({
+      scope,
+      ancestorDepth,
+      sourceProcessIdentity: Object.freeze({ pid: owned.pid, startTime: owned.startTime }),
+      directoryIdentity: Object.freeze({ device: String(identity.dev), inode: String(identity.ino) }),
+      readFile: (name: string, maximumBytes: number): CgroupFileObservation => {
+        if (closed) throw new SecurityError("the cgroup observation is closed", "cgroup_observation_closed");
+        if (name.length === 0 || name === "." || name === ".." || name.includes("/") || name.includes("\0")) throw new SecurityError("a cgroup observation reads one interface basename", "cgroup_interface_invalid");
+        return boundedKernelText(join(procfsPath("self", "fd", String(descriptor)), name), maximumBytes);
+      },
+      close: (): void => { if (!closed) { closed = true; closeSync(descriptor); } },
+    });
+  } catch (error) { closeSync(descriptor); throw error; }
+}
+
+export type OwnedChildrenObservation = Readonly<{ status: "ok" | "partial" | "unavailable"; children: readonly OwnedProcess[]; unknownEntries: number }>;
+
+/** Direct children through live threads, with missing facts explicit; an empty partial list proves no absence. */
+export function ownedDirectChildren(parent: OwnedProcess, maximumBytes: number): OwnedChildrenObservation {
+  if (!OWNED.has(parent)) throw new TerminationNotOwned("only an owned process can supply child identities");
+  const unavailable = (): OwnedChildrenObservation => Object.freeze({ status: "unavailable", children: Object.freeze([]), unknownEntries: 1 });
+  if (!freshOwnProcessIdentity(parent)) return unavailable();
+  const names = new Set<number>();
+  let tids: readonly string[];
+  try { tids = readdirSync(procfsPath(String(parent.pid), "task")); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT" || (error as NodeJS.ErrnoException).code === "EACCES") return unavailable(); throw error; }
+  let unknownEntries = 0;
+  for (const tid of tids) {
+    const observed = boundedKernelText(procfsPath(String(parent.pid), "task", tid, "children"), maximumBytes);
+    if (observed.status !== "ok") { unknownEntries += 1; continue; }
+    for (const raw of observed.value.split(/\s+/u).filter((part) => part.length > 0)) {
+      const pid = Number(raw);
+      if (Number.isInteger(pid) && pid > 1) names.add(pid); else unknownEntries += 1;
+    }
+  }
+  const children: OwnedProcess[] = [];
+  for (const pid of names) {
+    const child = processIdentity(pid);
+    if (child.startTime !== null && freshOwnProcessIdentity(child) && parentOf(pid) === parent.pid) children.push(own(child)); else unknownEntries += 1;
+  }
+  return freshOwnProcessIdentity(parent) ? Object.freeze({ status: unknownEntries === 0 ? "ok" : "partial", children: Object.freeze(children), unknownEntries }) : unavailable();
 }
 
 /**
@@ -65,7 +206,7 @@ export function ownCgroupFile(name: string): string | undefined {
   const path = ownCgroupPath();
   if (path === undefined) return undefined;
   try {
-    return readFileSync(`/sys/fs/cgroup${path}/${name}`, "utf8").trim();
+    return readFileSync(`${CGROUP_ROOT}${path}/${name}`, "utf8").trim();
   } catch (error) {
     // Absent is an answer (the caller refuses on it); any other failure is loud.
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
