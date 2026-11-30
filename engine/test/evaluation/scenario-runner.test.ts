@@ -15,6 +15,7 @@ import { sha256 } from "../../src/kernel/integrity.ts";
 import { ROOT_POLICY } from "../../src/kernel/root-policy.ts";
 import { runBoundedTestProcess } from "../../src/process/supervised-run.ts";
 import type { ChatStreamEvent, ProviderAdapter } from "../../src/runtime/provider-adapter.ts";
+import { getDebugSignals } from "../../src/shared/debug/debug-system.ts";
 import { makeMockProvider as sharedMakeMockProvider } from "../support/mock-provider.ts";
 import { makeTimelineRecorder } from "../support/timeline.ts";
 import { devMatrix } from "../support/matrix.ts";
@@ -155,6 +156,30 @@ test("evaluation/scenario-runner: training data and insufficient run budget exec
   const unfunded = createScenarioRunner({ maxRuns: 1 }).compareOfflineTrial({ ...request, execute });
   assert.equal(unfunded.decision, "inconclusive");
   assert.deepEqual(calls, []);
+});
+
+test("evaluation/scenario-runner: a failed host operation reports once and preserves the measured arm", () => {
+  const request = offlineRequest();
+  const runner = createScenarioRunner();
+  for (const failing of ["execute", "verify"] as const) {
+    const reports = getDebugSignals().bestEffortFailures;
+    const result = runner.compareOfflineTrial({
+      ...request,
+      execute(strategy, input) {
+        if (failing === "execute" && strategy === request.candidate) throw new Error("execution unavailable");
+        return request.execute(strategy, input);
+      },
+      verify(artifact) {
+        if (failing === "verify" && artifact === request.candidate) throw new Error("verification unavailable");
+        return request.verify(artifact);
+      },
+    });
+    assert.equal(getDebugSignals().bestEffortFailures, reports + 1);
+    assert.equal(result.decision, "inconclusive");
+    assert.equal(result.baseline?.outcome, "measured");
+    assert.equal(result.candidate?.outcome, failing === "execute" ? "unavailable" : "unverified");
+    assert.equal(result.candidate?.artifactHash, failing === "execute" ? null : sha256(request.candidate));
+  }
 });
 
 test("evaluation/scenario-runner: a trial admits the full manifest before executing either strategy", () => {

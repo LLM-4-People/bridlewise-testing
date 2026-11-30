@@ -1,4 +1,5 @@
 import { canonicalHash, deepFreeze, sha256, SHA256_HEX_REGEX } from "../kernel/integrity.ts";
+import { bestEffort } from "../shared/best-effort.ts";
 
 export type OfflineCheck = Readonly<{ id: string; kind: "target" | "control" }>;
 type OfflineFinding = Readonly<{ id: string; passed: boolean }>;
@@ -91,11 +92,7 @@ export function compareOfflineTrial(trial: OfflineTrial, options: OfflineBudget 
   }
   let halted = false;
   function stopped(): boolean {
-    try {
-      halted ||= options.signal?.aborted === true || options.budgetExceeded?.() === true;
-    } catch {
-      halted = true;
-    }
+    halted ||= bestEffort(() => options.signal?.aborted === true || options.budgetExceeded?.() === true) !== false;
     return halted;
   }
   function readChecks(observed: readonly OfflineFinding[] | null): readonly OfflineFinding[] | null {
@@ -114,18 +111,13 @@ export function compareOfflineTrial(trial: OfflineTrial, options: OfflineBudget 
   }
   function observe(strategy: string): OfflineArm {
     const strategyHash = sha256(strategy);
-    let artifactHash: string | null = null;
-    let findings: readonly OfflineFinding[] | null = null;
-    try {
-      const artifact = execute(strategy, input);
-      if (typeof artifact === "string" && fits(artifact, maxBytes)) {
-        artifactHash = sha256(artifact);
-        if (!stopped()) findings = readChecks(verify(artifact));
-      }
-    } catch {
-      // A missing artifact or verifier outcome is recorded per arm. The other arm remains evidence.
+    const artifact = bestEffort(() => execute(strategy, input));
+    if (typeof artifact !== "string" || !fits(artifact, maxBytes)) {
+      return { strategyHash, artifactHash: null, checks: null, outcome: "unavailable" };
     }
-    return { strategyHash, artifactHash, checks: findings, outcome: findings !== null ? "measured" : artifactHash !== null ? "unverified" : "unavailable" };
+    const artifactHash = sha256(artifact);
+    const findings = stopped() ? null : bestEffort(() => readChecks(verify(artifact))) ?? null;
+    return { strategyHash, artifactHash, checks: findings, outcome: findings === null ? "unverified" : "measured" };
   }
   const before = stopped() ? null : observe(baseline);
   const after = stopped() ? null : observe(candidate);
