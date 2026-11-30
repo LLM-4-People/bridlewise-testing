@@ -241,7 +241,7 @@ export const ARCHITECTURE_MODULES: readonly ArchitectureModuleEntry[] = [
   { path: "src/intelligence/tree-sitter-extractor.ts", owner: "intelligence" },
   { path: "src/kernel/config-contracts.ts", authorityFamilies: ["configuration"], authorityIdentifiers: ["getConfigDocumentSchema","ConfigDocument"] },
   { path: "src/kernel/contracts.ts", authorityFamilies: ["events"], authorityIdentifiers: ["MODEL_EVENT_SCHEMA","ModelEvent"] },
-  { path: "src/kernel/errors.ts", authorityFamilies: ["errors"], authorityIdentifiers: ["HarnessError","InputError","SecurityError"] },
+  { path: "src/kernel/error-types.ts", authorityFamilies: ["errors"], authorityIdentifiers: ["HarnessError","InputError","SecurityError"] },
   { path: "src/kernel/execution-closure.ts", authorityFamilies: ["events"], authorityIdentifiers: ["EXECUTION_CLOSURE_SCHEMA_VERSION","EXECUTION_CLOSURE_REVISION"] },
   { path: "src/memory/attempt-history.ts", id: "memory-attempt-history", ports: {"requires":["memory-search","memory-types"],"provides":["attempt-history"]}, effects: ["cryptography"] },
   { path: "src/memory/memory-search.ts", id: "memory-memory-search", ports: {"requires":[],"provides":["memory-search"]} },
