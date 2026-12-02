@@ -29,7 +29,7 @@ export const PROJECTION_INPUT_SCHEMA = schemaId("projection-input", 2);
  * only CARRIES its lane's label, which the store refuses to write unless it
  * already exists (`projection_label_missing`, never created on the way).
  */
-export const PROJECTION_CLASSES = Object.freeze(["milestone", "issue"] as const);
+export const PROJECTION_CLASSES = Object.freeze(["milestone", "issue", "project-item"] as const);
 export type ProjectionClass = typeof PROJECTION_CLASSES[number];
 
 export type Json = null | boolean | number | string | readonly Json[] | { readonly [field: string]: Json };
@@ -41,10 +41,10 @@ export type ProjectedObject = Readonly<{
   key: string;
   fields: Fields;
   /**
-   * An issue only: the GitHub issue its record names (the item's `gh:
-   * issue-<n>`, set by the IssueOps record writer). The projector ADOPTS
-   * that issue as the item's face instead of opening one: it is trusted
-   * because the record at S says so, never because of a marker in it.
+   * The GitHub issue its record names (the item's `gh: issue-<n>`, set by
+   * the IssueOps record writer). An issue adopts that face instead of
+   * opening one; a project-item resolves the same existing face. Both trust
+   * the record at S, never a marker or a title on GitHub.
    */
   adopt?: number;
 }>;
@@ -80,6 +80,7 @@ export const FIELD_PHASES: Readonly<Record<ProjectionClass, Readonly<Record<stri
     /** Pinned to the repository's issue list (only MAIN-RED while red carries it). */
     pinned: "state",
   }),
+  "project-item": Object.freeze({ projectId: "create", issueKey: "create" }),
 });
 
 /**
@@ -92,12 +93,14 @@ export const FIELD_PHASES: Readonly<Record<ProjectionClass, Readonly<Record<stri
 export const PROJECTOR_OWNED_FIELDS: Readonly<Record<ProjectionClass, readonly string[]>> = Object.freeze({
   milestone: Object.freeze(["description", "state"]),
   issue: Object.freeze(["block", "pinned"]),
+  "project-item": Object.freeze([]),
 });
 
 /** What GitHub holds for a just-created object before its `link` and `state` writes: a field D gives this value needs no write. */
 export const BORN_FIELDS: Readonly<Record<ProjectionClass, Fields>> = Object.freeze({
   milestone: Object.freeze({ state: "open" }),
   issue: Object.freeze({ parent: null, blockedBy: Object.freeze([]), state: "open", stateReason: null, pinned: false }),
+  "project-item": Object.freeze({}),
 });
 
 /** A tracker item as the projection reads it (the parser's `TrackerItem`, src/workflow/failure-owners.ts, plus its path); a Milestone has no state or lane. */
@@ -122,10 +125,13 @@ export type InputItem = Readonly<{
 }>;
 
 
+/** An existing Project's opaque native ID, verified and bound by the normal host before it serializes the input. */
+export type ProjectTarget = Readonly<{ id: string }>;
+
 /**
- * Everything D is computed from — read from the two trees (the source at S,
- * the ledger at L) by the host (`inputs.ts`), and nothing else: no clock, no
- * randomness, no network, no GitHub state.
+ * Everything D is computed from — the source at S, the ledger at L and an
+ * optional explicit existing Project target admitted by the host. No clock,
+ * randomness, network or implicit GitHub lookup reaches the pure projector.
  */
 export type ProjectionInput = Readonly<{
   schema: typeof PROJECTION_INPUT_SCHEMA;
@@ -133,6 +139,8 @@ export type ProjectionInput = Readonly<{
   ledger: string | null;
   /** `https://github.com/<owner>/<repository>`: the base of every permalink. */
   repositoryUrl: string;
+  /** Absent means no Project membership projection; never discover or create a Project here. */
+  projectTarget?: ProjectTarget;
   items: readonly InputItem[];
   /** The decision records' progress facts (an item's state reads them, src/workflow/tracker-status.ts). */
   decisions: readonly Readonly<{ id: string; status: string; implementation: string }>[];
