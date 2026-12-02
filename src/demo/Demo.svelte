@@ -10,7 +10,7 @@
   import { applyLocalPrefDefault, cockpitTheme, setLocalPref, THEME_ID } from "../cockpit/settings/local-prefs.ts";
   import { REPLAY_NOTICE, isReplayMapping, validatePublicReplay, type PublicReplay } from "./replay.ts";
   import { replayBeats } from "./projection.ts";
-  import { createJourneyProjection, initialJourney, journeyView, transitionJourney, type JourneyAction } from "./journey.ts";
+  import { createJourneyProjection, initialJourney, journeyHash, journeyView, transitionJourney, type JourneyAction } from "./journey.ts";
   import { becauseChanged, moves, type MovesParam } from "../cockpit/motion/motion.ts";
   import "../cockpit/tokens.css";
 
@@ -67,8 +67,7 @@
 
   function syncHash(): void {
     if (typeof history === "undefined") return;
-    const id = journey.phase === "ready" ? null : journey.selectedBeatId;
-    history.replaceState(null, "", id === null ? `${location.pathname}${location.search}` : `#${encodeURIComponent(id)}`);
+    history.replaceState(null, "", journeyHash(journey, projection) || `${location.pathname}${location.search}`);
   }
   function revealWhenSized(): void {
     // The existing embed owner must finish resizing before native scrolling;

@@ -8,7 +8,7 @@ import { CODING_EXAMPLE, publicFixture } from "../../src/demo/fixture.ts";
 import { replayBeats } from "../../src/demo/projection.ts";
 import { PUBLIC_REPLAY_LIMITS, REPLAY_NOTICE, validatePublicReplay, type PublicReplay } from "../../src/demo/replay.ts";
 import { beatIdFor, projectRecordedTranscript } from "../../src/cockpit/flow/ingest.ts";
-import { createJourneyProjection, initialJourney, journeyView, transitionJourney, type JourneyState } from "../../src/demo/journey.ts";
+import { createJourneyProjection, initialJourney, journeyHash, journeyView, transitionJourney, type JourneyState } from "../../src/demo/journey.ts";
 import { activateLog, appendBeat, beatById, beatCount, displayedLogId, dropLog, windowSlice } from "../../src/cockpit/flow/log.ts";
 import * as beatRequests from "../../src/cockpit/flow/beat-request.ts";
 import { cockpitTheme, setLocalPref, THEME_ID } from "../../src/cockpit/settings/local-prefs.ts";
@@ -393,9 +393,44 @@ describe("public guide links resolve through canonical indexes", () => {
     const beatId = recordedMessageBeatId(messageId);
     expect(initialJourney(`#message=${encodeURIComponent(messageId)}`, projection)).toEqual({ phase: "active", selectedBeatId: beatId });
     expect(initialJourney(`#${encodeURIComponent(beatId)}`, projection)).toEqual({ phase: "active", selectedBeatId: beatId });
-    for (const hash of ["", "#message=absent", "#absent", "#message=%E0%A4%A", "#%E0%A4%A"]) {
+    for (const hash of ["", "#message=absent", "#absent", "#message=%E0%A4%A", "#%E0%A4%A",
+      "#complete=", "#complete=absent", "#complete=%E0%A4%A", `#complete=${projection.focusBeatIds[0]}`,
+      `#complete=${beatId}&complete=${beatId}`]) {
       expect(initialJourney(hash, projection)).toEqual({ phase: "ready" });
     }
+  });
+
+  test("ready, active and completed links round-trip every eligible projected selection", () => {
+    const { projection } = journeyFixture();
+    expect(journeyHash({ phase: "ready" }, projection)).toBe("");
+    for (const [selectedBeatId, stage] of projection.stageByBeatId) {
+      const active = { phase: "active", selectedBeatId } as const;
+      const complete = { phase: "complete", selectedBeatId } as const;
+      expect(initialJourney(journeyHash(active, projection), projection)).toEqual(active);
+      if (stage === projection.steps.length - 1) {
+        expect(initialJourney(journeyHash(complete, projection), projection)).toEqual(complete);
+      } else {
+        expect(() => journeyHash(complete, projection)).toThrowError(expect.objectContaining({ code: "validation_failed" }));
+      }
+    }
+  });
+
+  test("serializing an unencodable projected address reports a typed validation failure", () => {
+    const { record, beats } = journeyFixture();
+    const effect = { ...beats.find((beat) => beat.kind === "effect")!, id: "\ud800" };
+    const projection = createJourneyProjection(record, [...beats, effect], recordedMessageBeatId);
+    expect(() => journeyHash({ phase: "complete", selectedBeatId: effect.id }, projection))
+      .toThrowError(expect.objectContaining({ code: "validation_failed" }));
+  });
+
+  test("restoring a completion link propagates unexpected projection errors", () => {
+    const { projection } = journeyFixture();
+    const failure = new Error("Projection lookup failed");
+    vi.spyOn(projection.stageByBeatId, "get").mockImplementation(() => { throw failure; });
+    let thrown: unknown;
+    try { initialJourney(`#complete=${projection.focusBeatIds.at(-1)}`, projection); }
+    catch (error) { thrown = error; }
+    expect(thrown).toBe(failure);
   });
 });
 
@@ -436,14 +471,20 @@ describe("the guided replay owns one exact canonical selection", () => {
     const { record, beats } = journeyFixture();
     const producing = beats.find((beat) => beat.kind === "tool")!;
     const effect: Beat = {
-      id: "derived-address-with-no-format-assumption", kind: "effect", parentId: producing.id,
+      id: "complete=foo", kind: "effect", parentId: producing.id,
       turnIndex: producing.turnIndex, at: producing.at, abnormal: false, bleed: true, verbs: [],
       effect: { path: "public-example.txt", producedBy: producing.id },
     };
     const projection = createJourneyProjection(record, [...beats, effect], recordedMessageBeatId);
     const state = transitionJourney({ phase: "ready" }, { type: "select", beatId: effect.id }, projection);
     expect(journeyView(state, projection)).toMatchObject({ selectedBeatId: effect.id, stageIndex: 1 });
-    expect(transitionJourney(state, { type: "next" }, projection)).toEqual({ phase: "complete", selectedBeatId: effect.id });
+    const complete = transitionJourney(state, { type: "next" }, projection);
+    expect(complete).toEqual({ phase: "complete", selectedBeatId: effect.id });
+    expect(journeyHash(state, projection)).toBe("#complete%3Dfoo");
+    expect(initialJourney("#complete%3Dfoo", projection)).toEqual(state);
+    expect(journeyHash(complete, projection)).toBe("#complete=complete%3Dfoo");
+    expect(initialJourney("#complete=complete%3Dfoo", projection)).toEqual(complete);
+    expect(initialJourney("#complete=complete=foo", projection)).toEqual({ phase: "ready" });
     expect(() => createJourneyProjection(record, [...beats, { ...effect, parentId: "absent-parent" }], recordedMessageBeatId)).toThrowError(ClientError);
     expect(() => createJourneyProjection(record, [...beats, { ...effect, parentId: "absent-parent" }], recordedMessageBeatId)).toThrowError(expect.objectContaining({ code: "validation_failed" }));
     expect(() => createJourneyProjection(record, [...beats, { ...effect, parentId: "absent-parent" }], recordedMessageBeatId)).toThrowError(/no covered source message/u);
@@ -451,6 +492,7 @@ describe("the guided replay owns one exact canonical selection", () => {
 
   test("unknown selections and impossible completion refuse with typed validation failures", () => {
     const { projection } = journeyFixture();
+    expect(() => journeyHash({ phase: "active", selectedBeatId: "not-a-fact" }, projection)).toThrowError(expect.objectContaining({ code: "validation_failed" }));
     expect(() => transitionJourney({ phase: "ready" }, { type: "select", beatId: "not-a-fact" }, projection)).toThrowError(ClientError);
     expect(() => transitionJourney({ phase: "ready" }, { type: "select", beatId: "not-a-fact" }, projection)).toThrowError(expect.objectContaining({ code: "validation_failed" }));
     expect(() => transitionJourney({ phase: "ready" }, { type: "select", beatId: "not-a-fact" }, projection)).toThrowError(/outside this public guide/u);
@@ -509,6 +551,26 @@ describe("guide admission and lifecycle", () => {
     await fireEvent.click(within(navigator).getByRole("button", { name: "1 Request" }));
     expect(view.getByRole("heading", { name: changed.guide.steps[0]!.title })).toBeTruthy();
     expect(location.hash).toBe("#" + replayBeats(changed).find((beat) => beat.kind === "effect")!.id);
+  });
+
+  test("reopening a finished guide restores completion and Back returns to the selected record", async () => {
+    const record = fixture();
+    const finalStep = record.guide.steps.at(-1)!;
+    const beatId = recordedMessageBeatId(finalStep.focusMessageId);
+    history.replaceState(null, "", `/run-preview/?view=embedded#message=${finalStep.focusMessageId}`);
+    const first = render(Demo, { props: { record, embedded: true } });
+    await fireEvent.click(first.getByRole("button", { name: "Finish the example" }));
+    first.unmount();
+
+    const restored = render(Demo, { props: { record, embedded: true } });
+    expect(restored.getByText("Example complete")).toBeTruthy();
+    expect(restored.queryByRole("button", { name: "Finish the example" })).toBeNull();
+    await fireEvent.click(restored.getByRole("button", { name: "Back" }));
+    expect(restored.getByRole("heading", { name: finalStep.title })).toBeTruthy();
+    expect(location.hash).toBe(`#${beatId}`);
+    await fireEvent.click(restored.getByRole("button", { name: "Restart" }));
+    expect(restored.getByRole("button", { name: "Start the example" })).toBeTruthy();
+    expect(location.pathname + location.search + location.hash).toBe("/run-preview/?view=embedded");
   });
 
   test("Restart and completion navigate a stable log and retain the visible fixture boundary", async () => {

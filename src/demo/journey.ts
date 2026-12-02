@@ -96,17 +96,26 @@ export function createJourneyProjection(
   });
 }
 
-/** Public message links and existing exact beat links resolve through admitted indexes. */
+const COMPLETE_PREFIX = "complete=";
+
+/** Public message links, exact beat links and completed journeys use the same projection. */
 export function initialJourney(hash: string, projection: JourneyProjection): JourneyState {
   const fragment = hash.replace(/^#/u, "");
   if (fragment.length === 0) return { phase: "ready" };
   let selectedBeatId: string | undefined;
   try {
+    if (fragment.startsWith(COMPLETE_PREFIX)) {
+      const complete = { phase: "complete", selectedBeatId: decodeURIComponent(fragment.slice(COMPLETE_PREFIX.length)) } as const;
+      return journeyHash(complete, projection) === `#${fragment}` ? complete : { phase: "ready" };
+    }
     selectedBeatId = fragment.startsWith("message=")
       ? projection.messageToBeat.get(decodeURIComponent(fragment.slice("message=".length)))
       : decodeURIComponent(fragment);
-  } catch {
-    return { phase: "ready" };
+  } catch (error) {
+    if (error instanceof URIError || (error instanceof ClientError && error.code === "validation_failed")) {
+      return { phase: "ready" };
+    }
+    throw error;
   }
   return selectedBeatId !== undefined && projection.stageByBeatId.has(selectedBeatId)
     ? { phase: "active", selectedBeatId }
@@ -123,6 +132,19 @@ function stageOf(state: JourneyState, projection: JourneyProjection): number | n
   }
   return index;
 }
+
+export function journeyHash(state: JourneyState, projection: JourneyProjection): string {
+  stageOf(state, projection);
+  if (state.phase === "ready") return "";
+  const prefix = state.phase === "complete" ? COMPLETE_PREFIX : "";
+  try {
+    return `#${prefix}${encodeURIComponent(state.selectedBeatId)}`;
+  } catch (error) {
+    if (error instanceof URIError) throw new ClientError("validation_failed", "The selected fact has no encodable journey address");
+    throw error;
+  }
+}
+
 function focusAt(index: number, projection: JourneyProjection): JourneyState {
   const selectedBeatId = projection.focusBeatIds[index];
   if (selectedBeatId === undefined) throw new ClientError("validation_failed", "The journey has no focus at this stage");
