@@ -51,12 +51,16 @@
  * other read is a conditional REST list (an unchanged page costs no rate
  * limit). A relation longer than one page is refused typed, never truncated.
  */
+import { isPlainObject } from "../../../shared/type-guards.ts";
+import { deepFreeze } from "../../../kernel/integrity.ts";
+import { readProjectMembership } from "../project-reads.ts";
 import { HarnessError } from "../../../kernel/errors.ts";
 import { compareUtf8Bytes } from "../../../kernel/ordered.ts";
 import type { ForgeClient } from "../port.ts";
 import { FORGE_APPS } from "../app-registry.ts";
+import { isForgeError } from "../codes.ts";
 import { repositoryPath } from "../repository-reads.ts";
-import { FIELD_PHASES, findItemMarker, generatedRegion, regionBody, type Fields, type Json, type ProjectionClass } from "./model.ts";
+import { FIELD_PHASES, PROJECTION_CLASSES, findItemMarker, generatedRegion, regionBody, type Fields, type Json, type ProjectionClass } from "./model.ts";
 import type { Adoptions, LiveObject, ProjectionStore, ProjectionWrite } from "./store.ts";
 
 export type GithubStoreOptions = Readonly<{
@@ -64,7 +68,93 @@ export type GithubStoreOptions = Readonly<{
   repository: string;
   /** The most pages any one list read takes (`forge.request.maxPages`); a longer list is the adapter's typed refusal. */
   maxPages: number;
+  /** An explicitly bound existing Project. Absence leaves legacy issue/milestone projection unchanged. */
+  project?: ProjectMembershipTarget & Readonly<{
+    /** Sanitized observations at the actual boundary; the normal host records these through its immutable operation journal. */
+    observe?: (observation: ProjectMembershipObservation) => void | Promise<void>;
+    /** Only actual prior intent's parsed native returns, authenticated and Project/source-bound by the normal host. */
+    restoreExpectedReturnedItems?: readonly Readonly<{ issueKey: string; itemId: string }>[];
+  }>;
 }>;
+
+export type ProjectMembershipTarget = Readonly<{
+  id: string; title: string; organizationId: string; repositoryId: number; repositoryNodeId: string;
+}>;
+type MembershipFace = Readonly<{ key: string; number: number; id: number; nodeId: string }>;
+export type ProjectMembershipRepository = Readonly<{ id: number; nodeId: string; fullName: string; organizationId: string }>;
+/** Native identity evidence only: no issue titles/bodies, custom field values or manual progress. */
+export type ProjectMembershipObservation =
+  | Readonly<{
+      phase: "membership-read"; purpose: "read" | "prewrite" | "read-after-known-write";
+      requestedProjectId: string; project: Readonly<{ id: string; organizationId: string; public: boolean }> | null;
+      repository: ProjectMembershipRepository; sourceFaces: readonly MembershipFace[];
+      items: readonly Readonly<{ itemId: string; issueKey: string | null; contentKind: string; contentId: string | null; repositoryNodeId: string | null; archived: boolean }>[];
+      exhausted: boolean; semanticComplete: boolean; failureCode: string | null;
+    }>
+  | Readonly<{
+      phase: "membership-write-requested"; projectId: string; issueKey: string; requestedIssueNodeId: string;
+      sourceFace: MembershipFace; repository: ProjectMembershipRepository;
+    }>
+  | Readonly<{
+      phase: "membership-write-returned"; projectId: string; issueKey: string; requestedIssueNodeId: string; returnedItemId: string;
+    }>
+  | Readonly<{
+      phase: "membership-reused"; projectId: string; issueKey: string; requestedIssueNodeId: string; observedItemId: string;
+    }>
+  | Readonly<{
+      phase: "membership-write-refused"; projectId: string; issueKey: string; requestedIssueNodeId: string; forgeCode: string | null;
+    }>;
+
+
+/** An exact retained record has enumerable own data fields; cloning must never erase a required identity. */
+function membershipRecord(candidate: unknown, keys: readonly string[]): candidate is Record<string, unknown> {
+  return isPlainObject(candidate) && Reflect.ownKeys(candidate).length === keys.length
+    && keys.every((key) => { const descriptor = Object.getOwnPropertyDescriptor(candidate, key); return descriptor?.enumerable === true && Object.hasOwn(descriptor, "value") && descriptor.value !== undefined; })
+    && Reflect.ownKeys(candidate).every((key) => typeof key === "string" && keys.includes(key));
+}
+function membershipText(candidate: unknown): candidate is string {
+  return typeof candidate === "string" && candidate.length > 0 && candidate.trim() === candidate && !/[\u0000-\u001f\u007f]/u.test(candidate);
+}
+function membershipArray(candidate: unknown, entry: (item: unknown) => boolean): boolean {
+  return Array.isArray(candidate) && Object.getPrototypeOf(candidate) === Array.prototype && Reflect.ownKeys(candidate).length === candidate.length + 1
+    && [...candidate.keys()].every((index) => { const descriptor = Object.getOwnPropertyDescriptor(candidate, String(index)); return descriptor?.enumerable === true && Object.hasOwn(descriptor, "value"); }) && candidate.every(entry);
+}
+
+/** The ONE retention schema for membership evidence: exact identity fields, never an arbitrary upstream body. */
+export function parseProjectMembershipObservation(value: unknown): ProjectMembershipObservation {
+  const invalid = (): never => refuse("projection_store_observation_invalid", "membership evidence is not an exact sanitized phase observation");
+  const object = membershipRecord, text = membershipText, array = membershipArray;
+  const positive = (candidate: unknown) => typeof candidate === "number" && Number.isSafeInteger(candidate) && candidate > 0;
+  const nullableText = (candidate: unknown) => candidate === null || text(candidate);
+  const face = (candidate: unknown): boolean => object(candidate, ["key", "number", "id", "nodeId"])
+    && text(candidate.key) && positive(candidate.number) && positive(candidate.id) && text(candidate.nodeId);
+  const repository = (candidate: unknown): boolean => object(candidate, ["id", "nodeId", "fullName", "organizationId"])
+    && positive(candidate.id) && text(candidate.nodeId) && text(candidate.fullName) && text(candidate.organizationId);
+  const project = (candidate: unknown): boolean => candidate === null || (object(candidate, ["id", "organizationId", "public"])
+    && text(candidate.id) && text(candidate.organizationId) && typeof candidate.public === "boolean");
+  const item = (candidate: unknown): boolean => object(candidate, ["itemId", "issueKey", "contentKind", "contentId", "repositoryNodeId", "archived"])
+    && text(candidate.itemId) && nullableText(candidate.issueKey) && typeof candidate.contentKind === "string" && ["issue", "pull-request", "draft", "redacted", "unknown"].includes(candidate.contentKind)
+    && nullableText(candidate.contentId) && nullableText(candidate.repositoryNodeId) && typeof candidate.archived === "boolean";
+  if (!isPlainObject(value) || Reflect.ownKeys(value).some((key) => !Object.hasOwn(Object.getOwnPropertyDescriptor(value, key) ?? {}, "value"))) return invalid();
+  if (value.phase === "membership-read") {
+    if (!object(value, ["phase", "purpose", "requestedProjectId", "project", "repository", "sourceFaces", "items", "exhausted", "semanticComplete", "failureCode"])
+      || (typeof value.purpose !== "string" || !["read", "prewrite", "read-after-known-write"].includes(value.purpose)) || !text(value.requestedProjectId) || !project(value.project)
+      || !repository(value.repository) || !array(value.sourceFaces, face) || !array(value.items, item)
+      || typeof value.exhausted !== "boolean" || typeof value.semanticComplete !== "boolean" || !nullableText(value.failureCode)) return invalid();
+  } else {
+    const common = ["phase", "projectId", "issueKey", "requestedIssueNodeId"];
+    const extra = value.phase === "membership-write-requested" ? ["sourceFace", "repository"]
+      : value.phase === "membership-write-returned" ? ["returnedItemId"]
+      : value.phase === "membership-reused" ? ["observedItemId"] : value.phase === "membership-write-refused" ? ["forgeCode"] : null;
+    if (extra === null || !object(value, [...common, ...extra]) || !text(value.projectId) || !text(value.issueKey) || !text(value.requestedIssueNodeId)) return invalid();
+    if ((value.phase === "membership-write-requested" && (!face(value.sourceFace) || !repository(value.repository)))
+      || (value.phase === "membership-write-returned" && !text(value.returnedItemId))
+      || (value.phase === "membership-reused" && !text(value.observedItemId))
+      || (value.phase === "membership-write-refused" && !nullableText(value.forgeCode))) return invalid();
+  }
+  return deepFreeze(structuredClone(value)) as ProjectMembershipObservation;
+}
+
 
 /** GitHub's largest page. */
 const PAGE_SIZE = 100;
@@ -97,8 +187,19 @@ type RelationsPage = Readonly<{ repository: Readonly<{ issues: Readonly<{ pageIn
 /** What the store knows of one projected issue between its reads and writes. */
 type IssueFacts = { number: number; id: number; nodeId: string; body: string; above: string; parent: number | null; blockedBy: number[] };
 
-function refuse(code: string, message: string): never {
-  throw new HarnessError(`${code}: ${message}`, code);
+function refuse(code: string, message: string, details: Readonly<Record<string, string | number | boolean>> = {}): never {
+  throw new HarnessError(`${code}: ${message}`, code, false, details);
+}
+
+/** Read the repository's native identity ONCE for plan discovery and effect revalidation, through the existing client. */
+export async function readProjectMembershipRepository(client: ForgeClient, repository: string): Promise<ProjectMembershipRepository> {
+  const answer = (await client.rest<unknown>({ method: "GET", path: repositoryPath(repository) })).data;
+  if (!isPlainObject(answer) || !isPlainObject(answer.owner) || !Number.isSafeInteger(answer.id) || (answer.id as number) < 1
+    || typeof answer.node_id !== "string" || answer.node_id.length === 0 || answer.full_name !== repository
+    || typeof answer.owner.node_id !== "string" || answer.owner.node_id.length === 0) {
+    refuse("projection_store_subject_invalid", "the repository read has no complete matching native identity");
+  }
+  return Object.freeze({ id: answer.id as number, nodeId: answer.node_id, fullName: repository, organizationId: answer.owner.node_id });
 }
 
 /** The ProjectionStore on `client` for `options.repository`. */
@@ -113,6 +214,26 @@ export function githubProjectionStore(client: ForgeClient, options: GithubStoreO
   const regionWritten = new Set<string>();
   /** Each label's name as GitHub holds it, by its case-insensitive key. */
   const labelNames = new Map<string, string>();
+  const project = options.project === undefined ? undefined : Object.freeze({ ...options.project });
+  if (project !== undefined && (![project.id, project.title, project.organizationId, project.repositoryNodeId].every((value) => typeof value === "string" && value.length > 0) || !Number.isSafeInteger(project.repositoryId) || project.repositoryId < 1)) {
+    refuse("projection_store_project_invalid", "a Project requires explicit native Project, organization and repository identities");
+  }
+  let memberAdoptions: Adoptions | null = null, membershipRead = false, readIssueObjects = false;
+  const memberIds = new Map<string, string>();
+  /** A successful mutation returned this native identity; the shared apply readback must verify it, not just logical fields. */
+  const returnedMemberIds = new Map<string, string>();
+  const restored = project?.restoreExpectedReturnedItems;
+  if (restored !== undefined) {
+    if (!membershipArray(restored, (entry) => membershipRecord(entry, ["issueKey", "itemId"]) && membershipText(entry.issueKey) && membershipText(entry.itemId))) {
+      refuse("projection_store_membership_restore_invalid", "restored native returns require exact sanitized issue keys and item identities");
+    }
+    const itemIds = new Set<string>();
+    for (const entry of restored) {
+      if (returnedMemberIds.has(entry.issueKey) || itemIds.has(entry.itemId)) refuse("projection_store_membership_restore_invalid", "restored native returns must be unique by source key and item identity");
+      returnedMemberIds.set(entry.issueKey, entry.itemId); itemIds.add(entry.itemId);
+    }
+  }
+
 
   const list = <T>(path: string, query: Readonly<Record<string, string>> = {}): Promise<readonly T[]> =>
     client.paginate<T>({ path: `${base}/${path}`, query }, { maxPages: options.maxPages, perPage: PAGE_SIZE });
@@ -150,7 +271,7 @@ export function githubProjectionStore(client: ForgeClient, options: GithubStoreO
     }
   }
 
-  async function readIssues(adoptions: Adoptions): Promise<LiveObject[]> {
+  async function readIssues(adoptions: Adoptions, includeIssueObjects = true): Promise<LiveObject[]> {
     issues.clear();
     keyOfNumber.clear();
     const all = await list<RestIssue>("issues", { state: "all" });
@@ -187,6 +308,8 @@ export function githubProjectionStore(client: ForgeClient, options: GithubStoreO
       keyOfNumber.set(issue.number, key);
       issues.set(key, { number: issue.number, id: issue.id, nodeId: issue.node_id, body: issue.body ?? "", above, parent: null, blockedBy: [] });
     }
+    // Membership needs the complete REST adoption/marker census and native faces, not issue relationships or field objects.
+    if (!includeIssueObjects) return [];
     const related = await relations();
     return marked.map(({ issue, key, block, above, adopted }) => {
       const relation = related.get(issue.number);
@@ -305,9 +428,132 @@ export function githubProjectionStore(client: ForgeClient, options: GithubStoreO
     }
   }
 
+  function boundProject(): NonNullable<GithubStoreOptions["project"]> {
+    return project ?? refuse("projection_store_project_unbound", "membership was requested without an explicit existing Project binding");
+  }
+
+  async function observeMembership(observation: ProjectMembershipObservation): Promise<void> {
+    const parsed = parseProjectMembershipObservation(observation);
+    try { await boundProject().observe?.(parsed); }
+    catch {
+      const knownItemId = parsed.phase === "membership-write-returned" ? parsed.returnedItemId
+        : parsed.phase === "membership-reused" ? parsed.observedItemId : undefined;
+      const nativeRefusal = parsed.phase === "membership-write-refused" ? parsed.forgeCode : null;
+      return refuse("projection_store_observation_failed", "the normal host could not retain Project membership evidence", {
+        phase: parsed.phase, projectId: project!.id,
+        ...(knownItemId === undefined ? {} : { knownItemId }),
+        ...(nativeRefusal === null ? {} : { nativeRefusal }),
+      });
+    }
+  }
+
+  async function membershipRepository(): Promise<ProjectMembershipRepository> {
+    const target = boundProject(), repository = await readProjectMembershipRepository(client, options.repository);
+    if (repository.id !== target.repositoryId || repository.nodeId !== target.repositoryNodeId || repository.organizationId !== target.organizationId) {
+      refuse("projection_store_subject_changed", "the current repository does not match the bound native Project membership subject");
+    }
+    return repository;
+  }
+
+  function membershipFaces(adoptions: Adoptions): readonly MembershipFace[] {
+    const nativeIds = new Set<string>();
+    return [...adoptions].sort(([left], [right]) => compareUtf8Bytes(left, right)).map(([key, adoption]) => {
+      const facts = issueFacts(key);
+      if (!Number.isSafeInteger(facts.number) || facts.number !== adoption.number || !Number.isSafeInteger(facts.id) || facts.id < 1 || typeof facts.nodeId !== "string" || facts.nodeId.length === 0 || nativeIds.has(facts.nodeId)) {
+        refuse("projection_store_adopt_conflict", "membership source faces have no unique native issue identity");
+      }
+      nativeIds.add(facts.nodeId);
+      return { key, number: facts.number, id: facts.id, nodeId: facts.nodeId };
+    });
+  }
+
+  /** Read identity once through the existing all-archive Project owner; unknown is never absence. */
+  async function readMembers(adoptions: Adoptions, purpose: Extract<ProjectMembershipObservation, { phase: "membership-read" }>["purpose"]): Promise<LiveObject[]> {
+    const target = boundProject(), repository = await membershipRepository(), faces = membershipFaces(adoptions);
+    const byNode = new Map(faces.map((face) => [face.nodeId, face]));
+    const membership = await readProjectMembership({ client, organization: owner, maxPages: options.maxPages }, target.id, target.title);
+    const classified = membership.items.nodes.map((item) => {
+      const content = item.content, candidate = "id" in content ? byNode.get(content.id) : undefined;
+      const matches = candidate !== undefined && content.kind === "issue" && content.number === candidate.number && content.repository.id === repository.nodeId && content.repository.nameWithOwner === repository.fullName;
+      return { item, candidate, key: matches ? candidate.key : null };
+    });
+    await observeMembership({
+      phase: "membership-read", purpose, requestedProjectId: target.id,
+      project: membership.project === null ? null : { id: membership.project.id, organizationId: membership.project.owner.id, public: membership.project.public },
+      repository, sourceFaces: faces, items: classified.map(({ item, key }) => ({ itemId: item.id, issueKey: key, contentKind: item.content.kind,
+        contentId: "id" in item.content ? item.content.id : null, repositoryNodeId: "repository" in item.content ? item.content.repository.id : null, archived: item.isArchived })),
+      exhausted: membership.items.exhausted, semanticComplete: membership.semanticComplete, failureCode: membership.items.failureCode,
+    });
+    if (membership.failure !== null) throw membership.failure;
+    if (!membership.items.exhausted || !membership.semanticComplete) refuse("projection_store_membership_unknown", "Project membership is partial or holds unreadable content; absence is unknown");
+    if (membership.project?.id !== target.id || membership.project.owner.id !== target.organizationId) refuse("projection_store_subject_changed", "the native Project owner differs from the bound membership subject");
+    memberIds.clear();
+    const result = classified.map(({ item, candidate, key }): LiveObject => {
+      if (candidate !== undefined && key === null) refuse("projection_store_subject_changed", "a source issue's Project content changed kind, repository or number");
+      if (key === null) return { class: "project-item", key: `#${item.id}`, owned: false, fields: { projectId: target.id, issueKey: `#${item.id}` } };
+      if (memberIds.has(key)) refuse("projection_store_membership_duplicate", `more than one Project item names the source face ${key}`);
+      memberIds.set(key, item.id);
+      const returned = returnedMemberIds.get(key);
+      if (returned !== undefined && item.id !== returned) refuse("projection_store_membership_readback_changed", "the returned Project item identity did not read back", { knownItemId: returned, observedItemId: item.id, projectId: target.id, issueKey: key });
+      return { class: "project-item", key, owned: true, fields: { projectId: target.id, issueKey: key } };
+    });
+    for (const [key, returned] of returnedMemberIds) if (memberIds.get(key) === returned) returnedMemberIds.delete(key);
+    membershipRead = true;
+    return result;
+  }
+
+  async function writeMember(write: ProjectionWrite): Promise<void> {
+    const target = boundProject();
+    if (write.phase !== "create" || write.kind !== "create" || write.fields.projectId !== target.id || write.fields.issueKey !== write.key || Object.keys(write.fields).length !== 2) {
+      refuse("projection_store_membership_write_invalid", "membership only ensures a bound source issue in an existing Project; it never moves, edits or deletes an item");
+    }
+    if (!membershipRead || memberAdoptions === null || !memberAdoptions.has(write.key)) refuse("projection_store_unknown", "read the bound source membership before ensuring it");
+    const before = membershipFaces(memberAdoptions).find((face) => face.key === write.key)!;
+    await readIssues(memberAdoptions, readIssueObjects);
+    const current = membershipFaces(memberAdoptions).find((face) => face.key === write.key)!;
+    if (before.id !== current.id || before.nodeId !== current.nodeId || before.number !== current.number) refuse("projection_store_subject_changed", "the source issue changed native identity before the membership write");
+    await readMembers(memberAdoptions, "prewrite");
+    const existing = memberIds.get(write.key);
+    if (existing !== undefined) {
+      await observeMembership({ phase: "membership-reused", projectId: target.id, issueKey: write.key, requestedIssueNodeId: current.nodeId, observedItemId: existing });
+      return;
+    }
+    const knownItemId = returnedMemberIds.get(write.key);
+    if (knownItemId !== undefined) refuse("projection_store_membership_return_unobserved", "a prior native returned item is still absent; a new add cannot replace that unresolved identity", { knownItemId, projectId: target.id, issueKey: write.key });
+    await observeMembership({ phase: "membership-write-requested", projectId: target.id, issueKey: write.key, requestedIssueNodeId: current.nodeId, sourceFace: current, repository: await membershipRepository() });
+    let answer: unknown;
+    try {
+      answer = await client.graphql<unknown>(`mutation ProjectMembershipAdd($projectId: ID!, $contentId: ID!) { addProjectV2ItemById(input: { projectId: $projectId, contentId: $contentId }) { item { id } } }`, { projectId: target.id, contentId: current.nodeId });
+    } catch (error) {
+      await observeMembership({ phase: "membership-write-refused", projectId: target.id, issueKey: write.key, requestedIssueNodeId: current.nodeId, forgeCode: isForgeError(error) ? error.forgeCode : null });
+      throw error;
+    }
+    if (!isPlainObject(answer) || !isPlainObject(answer.addProjectV2ItemById) || !isPlainObject(answer.addProjectV2ItemById.item) || typeof answer.addProjectV2ItemById.item.id !== "string" || answer.addProjectV2ItemById.item.id.length === 0) {
+      refuse("projection_store_membership_outcome_unknown", "the mutation may have linked the source issue but returned no native item identity", { projectId: target.id, issueKey: write.key, requestedIssueNodeId: current.nodeId });
+    }
+    // Parse before caching or exposing a native ID; malformed provider data never reappears in error details.
+    const returned = parseProjectMembershipObservation({ phase: "membership-write-returned", projectId: target.id, issueKey: write.key, requestedIssueNodeId: current.nodeId, returnedItemId: answer.addProjectV2ItemById.item.id });
+    if (returned.phase !== "membership-write-returned") refuse("projection_store_observation_invalid", "the returned membership phase changed");
+    returnedMemberIds.set(write.key, returned.returnedItemId);
+    await observeMembership(returned);
+    // applyProjection owns the complete readback. Its next read verifies the returned identity as well as D's fields.
+  }
+
+  const writers: Readonly<Record<ProjectionClass, (write: ProjectionWrite) => Promise<void>>> = {
+    milestone: writeMilestone, issue: writeIssue, "project-item": writeMember,
+  };
+
   return Object.freeze({
     read: async (classes: readonly ProjectionClass[], adoptions: Adoptions) => {
       const objects: LiveObject[] = [];
+      if (classes.some((name) => !PROJECTION_CLASSES.includes(name))) refuse("projection_store_class_unknown", "an unknown projection class was requested");
+      if (classes.includes("project-item")) boundProject();
+      if (returnedMemberIds.size > 0 && (!classes.includes("project-item") || [...returnedMemberIds.keys()].some((key) => !adoptions.has(key)))) {
+        refuse("projection_store_membership_restore_invalid", "known native returns are not bound to the selected source faces");
+      }
+      memberAdoptions = new Map([...adoptions].map(([key, value]) => [key, { ...value }]));
+      membershipRead = false;
+      readIssueObjects = classes.includes("issue");
       // Labels and milestones are read whenever issues are: an issue's labels and milestone are spelled through them.
       if (classes.includes("issue")) {
         labelNames.clear();
@@ -317,15 +563,20 @@ export function githubProjectionStore(client: ForgeClient, options: GithubStoreO
         const live = await readMilestones();
         if (classes.includes("milestone")) objects.push(...live);
       }
-      if (classes.includes("issue")) objects.push(...await readIssues(adoptions));
+      if (classes.includes("issue") || classes.includes("project-item")) {
+        const live = await readIssues(adoptions, readIssueObjects);
+        if (classes.includes("issue")) objects.push(...live);
+      }
+      if (classes.includes("project-item")) objects.push(...await readMembers(adoptions, returnedMemberIds.size > 0 ? "read-after-known-write" : "read"));
       return objects;
     },
     write: async (write: ProjectionWrite) => {
-      const unknown = Object.keys(write.fields).filter((field) => write.kind !== "notice" && FIELD_PHASES[write.class][field] === undefined);
+      const phases = FIELD_PHASES[write.class], writer = writers[write.class];
+      if (!PROJECTION_CLASSES.includes(write.class) || phases === undefined || writer === undefined) refuse("projection_store_class_unknown", "an unknown projection class was requested");
+      const unknown = Object.keys(write.fields).filter((field) => write.kind !== "notice" && phases[field] === undefined);
       if (unknown.length > 0) refuse("projection_store_field_unknown", `${write.class}/${write.key}: ${unknown.join(", ")} is not a git-owned field`);
       if (write.kind === "notice" && write.class !== "issue") refuse("projection_store_notice_unsupported", `a notice is an issue comment; ${write.class}/${write.key} has none`);
-      if (write.class === "milestone") return writeMilestone(write);
-      return writeIssue(write);
+      return writer(write);
     },
   });
 }

@@ -76,7 +76,7 @@
   },
   "runtime": {
     "defaultToolChoice": "auto",
-    "systemPrompt": "You are a helpful coding assistant integrated into the Code Harness project. Provide concise, accurate, and actionable responses.",
+    "systemPrompt": "You are a helpful coding assistant. Provide concise, accurate, and actionable responses.",
     "limits": {
       "maximumToolIterations": 10,
       "sseLimits": {
