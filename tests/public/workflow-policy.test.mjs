@@ -105,15 +105,17 @@ const GATE_FILTERS = new Map([
   ["push", ["paths", "paths-ignore", "branches-ignore"]],
 ]);
 
+/** The YAML payload is read whole for the workflow parser. */
+function workflowFile(root, path) {
+  return { path, text: readFileSync(join(root, path), "utf8") };
+}
+
 /** Every workflow file of the tree, as `{ path, text }`. */
 function liveWorkflows(root = ROOT) {
   return readdirSync(join(root, WORKFLOW_DIRECTORY))
     .filter((name) => /\.ya?ml$/u.test(name))
     .sort()
-    .map((name) => {
-      const path = `${WORKFLOW_DIRECTORY}/${name}`;
-      return { path, text: readFileSync(join(root, path), "utf8") };
-    });
+    .map((name) => workflowFile(root, `${WORKFLOW_DIRECTORY}/${name}`));
 }
 
 /**
@@ -314,7 +316,7 @@ function requiredHostViolations(workflow, required = declaredRequiredChecks(), r
       continue;
     }
     if (job.uses !== null && job.uses.startsWith("./")) {
-      const called = readWorkflow({ path: job.uses.slice(2), text: readFileSync(join(root, job.uses.slice(2)), "utf8") });
+      const called = readWorkflow(workflowFile(root, job.uses.slice(2)));
       for (const inner of called.jobs) {
         if (names(inner).some((name) => required.has(name) || names(job).some((caller) => required.has(`${caller} / ${name}`)))) {
           violations.push(`${job.at}: "${job.name}" calls ${job.uses}, which hosts the required job "${inner.name}", from a workflow with auxiliary pull_request activities (${added})`);
@@ -342,17 +344,21 @@ const NOT_IN_MERGE_GROUP = /github\.event_name\s*!=\s*'merge_group'/u;
  * CodeQL `analyze` step sets `upload` to {@link UPLOAD_EXCEPT_MERGE_GROUP}, and
  * an `upload-sarif` step carries a condition that excludes merge groups.
  */
-function codeScanningUploadViolations(workflow) {
+function codeScanningUploadPolicy(workflow) {
   const { events, unreadable } = readWorkflow(workflow);
-  if (unreadable.length > 0) return unreadable;
-  if (!events.has("merge_group")) return [];
+  if (unreadable.length > 0) return { hasAnalysis: false, violations: unreadable };
+  const runsInMergeGroup = events.has("merge_group");
+  let hasAnalysis = false;
   const root = parseDocument(workflow.text).toJS({ maxAliasCount: 100 }) ?? {};
   const violations = [];
   for (const [jobName, job] of Object.entries(root.jobs ?? {})) {
     for (const [index, step] of (Array.isArray(job?.steps) ? job.steps : []).entries()) {
       const uses = typeof step?.uses === "string" ? step.uses : "";
+      const isAnalysis = CODEQL_ANALYZE.test(uses);
+      if (isAnalysis) hasAnalysis = true;
+      if (!runsInMergeGroup) continue;
       const at = `${workflow.path}: jobs.${jobName}.steps[${String(index)}]`;
-      if (CODEQL_ANALYZE.test(uses) && step.with?.upload !== UPLOAD_EXCEPT_MERGE_GROUP) {
+      if (isAnalysis && step.with?.upload !== UPLOAD_EXCEPT_MERGE_GROUP) {
         violations.push(`${at}: a CodeQL analysis in a merge-queue workflow uploads from merge groups (upload is ${JSON.stringify(step.with?.upload ?? "always")}; set it to ${UPLOAD_EXCEPT_MERGE_GROUP})`);
       }
       if (CODEQL_UPLOAD_SARIF.test(uses) && !NOT_IN_MERGE_GROUP.test(String(step.if ?? ""))) {
@@ -360,7 +366,7 @@ function codeScanningUploadViolations(workflow) {
       }
     }
   }
-  return violations;
+  return { hasAnalysis, violations };
 }
 
 /**
@@ -736,8 +742,14 @@ test("every live workflow that gates a pull request also runs in the merge queue
 });
 
 test("no merge-queue workflow uploads code scanning results from a merge group: the live CodeQL workflow, and planted shapes", () => {
-  for (const workflow of liveWorkflows()) assert.deepEqual(codeScanningUploadViolations(workflow), [], workflow.path);
-  assert.ok(liveWorkflows().some((workflow) => /github\/codeql-action\/analyze@/u.test(workflow.text)), "the CodeQL analysis is still a live workflow");
+  const workflows = liveWorkflows().map(codeScanningUploadPolicy);
+  for (const { violations } of workflows) assert.deepEqual(violations, []);
+  assert.ok(workflows.some(({ hasAnalysis }) => hasAnalysis), "a live workflow uses the CodeQL analyze action");
+  const mentionOnly = {
+    path: "planted/mention.yml",
+    text: "on: [push, merge_group]\njobs:\n  scan:\n    runs-on: x\n    steps:\n      # uses: github/codeql-action/analyze@v4\n      - run: echo github/codeql-action/analyze@v4\n",
+  };
+  assert.deepEqual(codeScanningUploadPolicy(mentionOnly), { hasAnalysis: false, violations: [] });
   const analyze = (withBlock) => `on:\n  pull_request:\n  merge_group:\njobs:\n  analyze:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: github/codeql-action/analyze@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee\n${withBlock}`;
   const refused = {
     "upload left at its default": analyze(""),
@@ -746,7 +758,7 @@ test("no merge-queue workflow uploads code scanning results from a merge group: 
     "a SARIF upload in merge groups": "on: [pull_request, merge_group]\njobs:\n  scan:\n    runs-on: x\n    steps:\n      - uses: github/codeql-action/upload-sarif@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee\n",
   };
   for (const [shape, text] of Object.entries(refused)) {
-    assert.equal(codeScanningUploadViolations({ path: `planted/${shape}.yml`, text }).length, 1, shape);
+    assert.equal(codeScanningUploadPolicy({ path: `planted/${shape}.yml`, text }).violations.length, 1, shape);
   }
   const passing = {
     "upload except in merge groups": analyze(`        with:\n          upload: ${UPLOAD_EXCEPT_MERGE_GROUP}\n`),
@@ -754,7 +766,7 @@ test("no merge-queue workflow uploads code scanning results from a merge group: 
     "no merge queue at all": "on: [push]\njobs:\n  analyze:\n    runs-on: x\n    steps:\n      - uses: github/codeql-action/analyze@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee\n",
   };
   for (const [shape, text] of Object.entries(passing)) {
-    assert.deepEqual(codeScanningUploadViolations({ path: `planted/${shape}.yml`, text }), [], shape);
+    assert.deepEqual(codeScanningUploadPolicy({ path: `planted/${shape}.yml`, text }).violations, [], shape);
   }
 });
 
@@ -896,20 +908,18 @@ test("CI qualification transitions can host required checks and auxiliary events
   const required = declaredRequiredChecks();
   const gate = "Typecheck, public tests, build";
   assert.ok(required.has(gate), "exercise a required check from the forge declaration");
-  const path = `${WORKFLOW_DIRECTORY}/ci.yml`;
-  const text = readFileSync(join(ROOT, path), "utf8");
-  assert.deepEqual(requiredHostViolations({ path, text }, required), []);
+  const ci = workflowFile(ROOT, `${WORKFLOW_DIRECTORY}/ci.yml`);
+  assert.deepEqual(requiredHostViolations(ci, required), []);
   for (const activity of ["labeled", "edited"]) {
-    const document = parseDocument(text);
+    const document = parseDocument(ci.text);
     document.addIn(["on", "pull_request", "types"], activity);
-    const extended = { path, text: document.toString() };
+    const extended = { path: ci.path, text: document.toString() };
     assert.deepEqual(mergeQueueViolations(extended), [], activity);
     const violations = requiredHostViolations(extended, required);
     assert.ok(violations.some((line) => line.includes('the job "gate" has a computed name') && line.includes(`(${activity})`)), activity);
   }
 
-  const pagesPath = `${WORKFLOW_DIRECTORY}/pages.yml`;
-  const pages = { path: pagesPath, text: readFileSync(join(ROOT, pagesPath), "utf8") };
+  const pages = workflowFile(ROOT, `${WORKFLOW_DIRECTORY}/pages.yml`);
   const { auxiliaryTypes } = readWorkflow(pages);
   assert.ok(auxiliaryTypes.includes("labeled") && auxiliaryTypes.includes("unlabeled"), "Pages rejudges both label actions");
   assert.deepEqual(mergeQueueViolations(pages), []);
@@ -1220,7 +1230,7 @@ test("only the declared jobs hold issues: write, through the workflow token or a
 
 // Only a qualifying event names the required CI checks and invokes the shard workflow.
 test("draft CI defers before checkout and keeps complete final qualification", () => {
-  const load = (name) => parseDocument(readFileSync(join(ROOT, WORKFLOW_DIRECTORY, name), "utf8")).toJS();
+  const load = (name) => parseDocument(workflowFile(ROOT, `${WORKFLOW_DIRECTORY}/${name}`).text).toJS();
   const ci = load("ci.yml"), shards = load("test-shards.yml");
   const activity = ci.on.pull_request?.types;
   assert.ok(Array.isArray(activity), "CI must explicitly declare the complete pull-request lifecycle");
