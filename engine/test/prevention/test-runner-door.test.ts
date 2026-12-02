@@ -113,6 +113,7 @@ test("a vitest run rooted in the engine dead-ends clean (live drive)", () => {
   // the engine, outside the web root), never in the live source tree.
   const scratch = createRepositoryLocalTemporaryDirectory("vitest-dead-end-");
   try {
+    const startedAt = performance.now();
     const run = spawnSync(
       process.execPath,
       [
@@ -122,15 +123,24 @@ test("a vitest run rooted in the engine dead-ends clean (live drive)", () => {
       ],
       { cwd: scratch, encoding: "utf8", timeout: 120_000 },
     );
+    const elapsedMs = Math.round(performance.now() - startedAt);
+    const code = run.error && "code" in run.error ? run.error.code : null;
+    const diagnostic = JSON.stringify({
+      status: run.status,
+      signal: run.signal,
+      errorCode: typeof code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/u.test(code) ? code : null,
+      elapsedMs,
+    });
     const output = `${run.stdout}\n${run.stderr}`;
+    const detail = `${diagnostic}\n${output.slice(-600)}`;
     assert.equal(
       run.status,
       0,
-      `vitest rooted in the engine exited ${run.status} (expected 0 — a clean dead-end): ${output.slice(-600)}`,
+      `vitest rooted in the engine exited ${run.status} (expected 0 — a clean dead-end): ${detail}`,
     );
     assert.ok(
       /No test files found/i.test(output),
-      `the dead-end should report an empty suite, got: ${output.slice(-600)}`,
+      `the dead-end should report an empty suite, got: ${detail}`,
     );
   } finally {
     removeRepositoryLocalTemporaryDirectory(scratch);
