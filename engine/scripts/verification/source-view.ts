@@ -908,10 +908,18 @@ export function sourceViewOf(text: string, path: string): SourceView {
         for (const span of readSpans()) {
           if (!isComment(span.kind)) continue;
           const raw = text.slice(span.start, span.end);
-          const body = span.kind === "line-comment" ? raw.replace(/^\/\/ ?/u, "")
-            : span.kind === "html-comment" ? raw.replace(/^<!-- ?/u, "").replace(/-->$/u, "")
+          let body: string;
+          if (span.kind === "html-comment") {
+            // The lexer already owns this span. Extract its interior; this
+            // source view does not filter or sanitize rendered HTML.
+            const interior = raw.slice(4);
+            const content = interior.endsWith("-->") ? interior.slice(0, -3) : interior;
+            body = content.startsWith(" ") ? content.slice(1) : content;
+          } else {
+            body = span.kind === "line-comment" ? raw.replace(/^\/\/ ?/u, "")
               : raw.replace(/^\/\*\*? ?/u, "").replace(/\*\/$/u, "").split("\n")
                 .map((line, index) => index === 0 ? line : line.replace(/^[ \t]*\* ?/u, "")).join("\n");
+          }
           const line = this.lineAt(span.start);
           const last = out.at(-1);
           if (span.kind === "line-comment" && previous?.kind === "line-comment" && last !== undefined

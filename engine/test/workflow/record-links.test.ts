@@ -26,6 +26,7 @@ import { repositoryReferenceChanges } from "../../scripts/verification/ratchet-b
 import { commitTreeReader, workingTreeReader } from "../../src/git/tree-reader.ts";
 import { configuredGitRepository } from "../../src/git/worktree-port.ts";
 import { ARCHITECTURE_SOURCE_EXTENSIONS } from "../../src/shared/source-extensions.ts";
+import { sourceViewOf } from "../../scripts/verification/source-view.ts";
 
 const POLICY = ROOT_POLICY.workflow.evidenceStore;
 
@@ -224,6 +225,28 @@ test("lexical comment references cover the shared executable population and temp
   const stale = scan(root);
   assert.equal(stale.length, ARCHITECTURE_SOURCE_EXTENSIONS.length + 3);
   assert.equal(new Set(stale.map((finding) => finding.key.split(": ")[0])).size, stale.length);
+});
+
+test("lexed markup comment prose preserves its interior and line offsets without filtering its text", () => {
+  for (const [source, expected] of [
+    ["<!--server/owner.ts::owner-->", "server/owner.ts::owner"],
+    ["<!---->", ""],
+    ["<!-- -->", ""],
+    ["<!-- server/owner.ts::owner -->", "server/owner.ts::owner "],
+    ["<!--  server/owner.ts::owner -->", " server/owner.ts::owner "],
+    ["<!-- server/owner.ts::owner", "server/owner.ts::owner"],
+    ["<!-->", ">"],
+    ["<!--->", "->"],
+    ["<!-- body --!>", "body --!>"],
+    ["<!-- outer <!-- inner -->", "outer <!-- inner "],
+  ] as const) {
+    assert.deepEqual(sourceViewOf(source, "client/example.svelte").markdownProse(), [
+      { line: 1, text: expected, kind: "html-comment" },
+    ]);
+  }
+  assert.deepEqual(sourceViewOf("\n<!--\n`server/owner.ts::owner`\n-->\n", "client/example.html").markdownProse(), [
+    { line: 2, text: "\n`server/owner.ts::owner`\n", kind: "html-comment" },
+  ]);
 });
 
 test("decorated comment fences preserve examples while adjacent line fences cannot swallow a later statement's references", () => {
