@@ -316,7 +316,8 @@ function buildWebUiOwnedManifestEntries(): readonly ToolManifestEntry[] {
       inputSchema: Object.freeze({
         type: "object",
         properties: Object.freeze({
-          query: { type: "string", minLength: 1, description: "Symbol name or signature hint to find reuse candidates for." },
+          query: { type: "string", minLength: 1, description: "Symbol name to find reuse candidates for." },
+          signature: { type: "string", description: "Optional signature hint for the shared reuse ranking, such as '2 params' or 'async'." },
           limit: { type: "integer", minimum: 1, maximum: getIntelligenceSearchMaxLimit(), description: `Maximum results (default ${getIntelligenceSearchDefaultLimit()}).` },
         }),
         required: ["query"],

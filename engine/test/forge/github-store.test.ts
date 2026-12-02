@@ -32,14 +32,17 @@ import { FORGE_APPS } from "../../src/workflow/forge/app-registry.ts";
 import { githubClient } from "../../src/workflow/forge/github.ts";
 import { applyProjection, projectionFailure, type ProjectionReceipt } from "../../src/workflow/forge/projector/apply.ts";
 import { configuredConfinement, type ProjectorConfinement } from "../../src/workflow/forge/projector/confined.ts";
-import { githubProjectionStore } from "../../src/workflow/forge/projector/github-store.ts";
-import { PROJECTION_CLASSES, PROJECTION_INPUT_SCHEMA, type Projection, type ProjectionInput } from "../../src/workflow/forge/projector/model.ts";
+import { githubProjectionStore, parseProjectMembershipObservation, readProjectMembershipRepository, type ProjectMembershipObservation } from "../../src/workflow/forge/projector/github-store.ts";
+import { PROJECTION_CLASSES, PROJECTION_SCHEMA, PROJECTION_INPUT_SCHEMA, type Projection, type ProjectionInput } from "../../src/workflow/forge/projector/model.ts";
 import { computeProjection } from "../../src/workflow/forge/projector/projection.ts";
 import { emptyKeepOutFacts } from "../support/keep-out-facts.ts";
 import { fakeGithub } from "./fake-github.ts";
+import { projectGithub } from "./fake-github-projects.ts";
 import { installIssues, type FakeIssuesOptions } from "./fake-github-issues.ts";
 
 const REPOSITORY = "owner/repo";
+/** These existing cases exercise the legacy issue/milestone surface; Project binding is explicit below. */
+const LEGACY_CLASSES = PROJECTION_CLASSES.filter((name) => name !== "project-item");
 /** The publisher App's bot: the one author whose issues and milestones are the projector's (the client runs as it). */
 const PROJECTOR = `${FORGE_APPS.publisher.name}[bot]`;
 const SOURCE = "0123456789abcdef0123456789abcdef01234567";
@@ -154,13 +157,13 @@ test("a person's issue and label are never the projector's; a duplicate marker a
   const first = await run(project(), store);
   assert.deepEqual([first.verified, first.orphans], [true, []], "a person's label is not an orphan");
   assert.deepEqual([person.title, person.body, person.labels, person.parent], ["A person's report", "It broke.", [], null], "a person's issue is never touched");
-  const read = async (): Promise<unknown> => store.read(PROJECTION_CLASSES, new Map());
+  const read = async (): Promise<unknown> => store.read(LEGACY_CLASSES, new Map());
   const blockers = Array.from({ length: 101 }, (_, index) => issues.open({ title: `blocker ${String(index)}`, body: "" }).number);
   issue("T-B").blockedBy.push(...blockers);
   await assert.rejects(read, (error: HarnessError) => error.code === "projection_store_relation_truncated");
   issue("T-B").blockedBy = [issue("T-C").number];
   issues.open({ title: "Quoting a marker", body: "It reads `<!-- bridlewise:item=T-B digest=not-a-digest -->`." });
-  assert.equal((await store.read(PROJECTION_CLASSES, new Map())).filter((object) => object.key === "T-B").length, 1, "a malformed marker is a person's text, not a second T-B");
+  assert.equal((await store.read(LEGACY_CLASSES, new Map())).filter((object) => object.key === "T-B").length, 1, "a malformed marker is a person's text, not a second T-B");
   // Two of the projector's OWN issues carrying one marker are its own mistake, refused typed.
   issues.open({ title: "A copy", body: issue("T-B").body ?? "", login: PROJECTOR });
   await assert.rejects(read, (error: HarnessError) => error.code === "projection_store_duplicate_marker" && !isForgeError(error));
@@ -190,7 +193,7 @@ test("milestones are the projector's only by its own creation: a person's M1 is 
   const doubled = github();
   doubled.issues.milestone({ title: "M1 · one", login: PROJECTOR });
   doubled.issues.milestone({ title: "M1 · two", login: PROJECTOR });
-  await assert.rejects(doubled.store.read(PROJECTION_CLASSES, new Map()), (error: HarnessError) => error.code === "projection_store_duplicate_milestone");
+  await assert.rejects(doubled.store.read(LEGACY_CLASSES, new Map()), (error: HarnessError) => error.code === "projection_store_duplicate_milestone");
 });
 
 test("a label is the forge's: an existing `Lane:Floor` is carried as GitHub spells it and never written; a missing one is refused typed, never created", async () => {
@@ -319,13 +322,13 @@ test("an adoption is refused typed when the record names no issue, a pull reques
 test("the store's edges: a list past maxPages is refused typed, a pull request is no issue, an unchanged parent or dependency sends nothing, an unknown field is refused", async () => {
   const bounded = github({}, 1);
   for (let index = 0; index < 101; index += 1) bounded.issues.open({ title: `a person's ${String(index)}`, body: "" });
-  await assert.rejects(bounded.store.read(PROJECTION_CLASSES, new Map()), (error: unknown) => isForgeError(error, "forge_list_oversized"));
+  await assert.rejects(bounded.store.read(LEGACY_CLASSES, new Map()), (error: unknown) => isForgeError(error, "forge_list_oversized"));
   const { fake, issues, store, issue } = github();
   const first = await run(project(), store);
   // A pull request opened by the projector's own App, carrying a marker, is still no issue of the projection.
   const pull = issues.open({ title: "A pull request", body: issue("T-C").body ?? "", login: PROJECTOR });
   pull.pull_request = { url: "https://api.github.com/repos/owner/repo/pulls/1" };
-  assert.equal((await store.read(PROJECTION_CLASSES, new Map())).filter((object) => object.key === "T-C").length, 1);
+  assert.equal((await store.read(LEGACY_CLASSES, new Map())).filter((object) => object.key === "T-C").length, 1);
   const sent = fake.requests.length;
   await store.write({ phase: "link", kind: "update", class: "issue", key: "T-B", fields: { parent: "WS-A", blockedBy: ["T-C"] } });
   assert.deepEqual(fake.requests.slice(sent).map((request) => `${request.method} ${request.path}`), [], "the parent and the dependency are already so");
@@ -341,6 +344,278 @@ test("the GraphQL relations read is bounded by maxPages: a repository whose rela
     served += 1;
     return { status: 200, body: { data: { repository: { issues: { pageInfo: { hasNextPage: served < 6, endCursor: String(served) }, nodes: [] } } } } };
   }));
-  await assert.rejects(store.read(PROJECTION_CLASSES, new Map()), (error: HarnessError) => error.code === "projection_store_too_many_issues");
+  await assert.rejects(store.read(LEGACY_CLASSES, new Map()), (error: HarnessError) => error.code === "projection_store_too_many_issues");
   assert.equal(served, 2, "the read stopped at its bound: no third page was asked for");
+});
+
+
+/** Membership shares the existing fake GitHub/issue owner; no second issue registry or transport. */
+function membershipWorld(observe?: (event: ProjectMembershipObservation) => void | Promise<void>, maxPages = 10) {
+  const fake = fakeGithub(), issues = installIssues(fake, REPOSITORY);
+  const reported = issues.open({ title: "A person's source issue", body: "KEEP reporter text and history exactly." });
+  const projects = projectGithub(fake, "empty");
+  projects.project.public = false;
+  fake.objects.set(`/repos/${REPOSITORY}`, { id: 42, node_id: "R_1", full_name: REPOSITORY, owner: { node_id: "O_1" } });
+  const content = (nodeId: string): Record<string, unknown> | undefined => {
+    const issue = [...issues.issues.values()].find((candidate) => candidate.node_id === nodeId);
+    return issue === undefined ? undefined : { __typename: issue.pull_request === undefined ? "Issue" : "PullRequest", id: issue.node_id,
+      number: issue.number, title: issue.title, url: `https://github.com/${REPOSITORY}/issues/${String(issue.number)}`,
+      repository: { id: "R_1", nameWithOwner: REPOSITORY } };
+  };
+  projects.controls.contentById = content;
+  const events: ProjectMembershipObservation[] = [];
+  const client = githubClient(fake.endpoint(), memoryCredential(PROJECTOR, fake.userToken(PROJECTOR)));
+  const binding = {
+    id: projects.project.id, title: projects.project.title, organizationId: "O_1", repositoryId: 42, repositoryNodeId: "R_1",
+    observe: async (event: ProjectMembershipObservation) => { events.push(event); await observe?.(event); },
+  };
+  const store = githubProjectionStore(client, { repository: REPOSITORY, maxPages, project: binding });
+  const restoredStore = (expected: readonly Readonly<{ issueKey: string; itemId: string }>[]) => githubProjectionStore(client, {
+    repository: REPOSITORY, maxPages, project: { ...binding, restoreExpectedReturnedItems: expected },
+  });
+  const relationReads = () => fake.requests.filter((request) => request.path === "/graphql" && String((request.body as { query?: string }).query).includes("issues(first:"));
+  const projection: Projection = { schema: PROJECTION_SCHEMA, source: SOURCE, ledger: null, objects: [
+    { class: "project-item", key: "TASK-A", adopt: reported.number, fields: { projectId: projects.project.id, issueKey: "TASK-A" } },
+  ] };
+  const member = (id: string, archived = false): typeof projects.project.items[number] => ({ id, type: "ISSUE", isArchived: archived, content: content(reported.node_id)!, values: { F_status: "O_todo", F_manual: "Keep manual progress" }, fieldValues: [], note: "Manual history" });
+  const adds = () => projects.writes.filter((entry) => entry.query.includes("addProjectV2ItemById("));
+  return { fake, issues, reported, projects, client, store, restoredStore, relationReads, projection, content, member, events, adds };
+}
+
+test("membership-only ensure links the adopted issue without any issue/schema/value/visibility write; a second run is empty", async () => {
+  const world = membershipWorld();
+  const { fake, issues, reported, projects, store, projection, events, adds } = world;
+  projects.project.items.push({ id: "PVTI_person", type: "DRAFT_ISSUE", content: { __typename: "DraftIssue", id: "DI_person", title: "Keep person's draft" }, values: { F_manual: "Keep draft values" }, note: "Keep history" });
+  const sourceBefore = structuredClone([...issues.issues.values()]);
+  const manualBefore = structuredClone(projects.project.items);
+  const layoutBefore = structuredClone({ fields: projects.project.fields, views: projects.project.views, public: projects.project.public });
+  const first = await run(projection, store);
+  assert.equal(first.verified, true, JSON.stringify(first.refusals));
+  assert.equal(first.writes.length, 1, "one logical Store ensure");
+  assert.equal(adds().length, 1, "one native membership mutation");
+  assert.deepEqual([...issues.issues.values()], sourceBefore, "the existing issue and its full reporter text/history are unchanged");
+  assert.deepEqual(projects.project.items.slice(0, manualBefore.length), manualBefore);
+  assert.deepEqual({ fields: projects.project.fields, views: projects.project.views, public: projects.project.public }, layoutBefore);
+  assert.equal(projects.project.items.at(-1)!.content!.id, reported.node_id);
+  assert.equal(fake.requests.filter((request) => request.path.startsWith(`/repos/${REPOSITORY}/`) && request.method !== "GET").length, 0, "no REST issue/relationship writes");
+  assert.ok(projects.reads.every((read) => read.kind === "items"), "membership never reads custom field values/schema");
+  assert.equal(world.relationReads().length, 0, "all membership reads and the ensure preflight skip unrelated issue relationships");
+  assert.ok(fake.requests.some((request) => request.method === "GET" && request.path === `/repos/${REPOSITORY}/issues`), "the REST issue census still enforces native adoption and marker conflicts");
+  const returned = events.find((event) => event.phase === "membership-write-returned");
+  assert.equal(returned?.phase === "membership-write-returned" ? returned.returnedItemId : null, projects.project.items.at(-1)!.id);
+  assert.ok(events.findIndex((event) => event.phase === "membership-write-returned") < events.findIndex((event) => event.phase === "membership-read" && event.purpose === "read-after-known-write"), "API-returned identity is retained before canonical readback");
+  assert.equal(JSON.stringify(events).includes("KEEP reporter text"), false);
+  assert.equal(JSON.stringify(events).includes("Keep manual progress"), false);
+  const second = await run(projection, store, first);
+  assert.deepEqual([second.verified, second.writes, adds().length], [true, [], 1]);
+});
+
+test("membership skips relations but keeps the bounded issue census; legacy and mixed projections retain issue semantics", async () => {
+  const bounded = membershipWorld(undefined, 1);
+  for (let index = 0; index < 101; index++) bounded.issues.open({ title: `Manual issue ${String(index)}`, body: "Unmanaged" });
+  await assert.rejects(run(bounded.projection, bounded.store), (error: unknown) => isForgeError(error, "forge_list_oversized"));
+  assert.deepEqual([bounded.relationReads().length, bounded.adds().length], [0, 0], "skipping relations never skips an incomplete REST adoption census");
+
+  const mixed = membershipWorld();
+  const parent = mixed.issues.open({ title: "A person's parent", body: "Keep parent" });
+  mixed.reported.parent = parent.number;
+  mixed.reported.pinned = true;
+  const adoptions = new Map([["TASK-A", { number: mixed.reported.number, established: false }]]);
+  const legacy = await mixed.store.read(["issue"], adoptions);
+  const issue = legacy.find((object) => object.class === "issue" && object.key === "TASK-A")!;
+  assert.deepEqual([issue.fields.parent, issue.fields.pinned], [`#${String(parent.number)}`, true]);
+  assert.equal(mixed.relationReads().length, 1, "legacy issue projection still reads actual relationships");
+  const projection: Projection = { ...mixed.projection, objects: [
+    { class: "issue", key: "TASK-A", adopt: mixed.reported.number, fields: { parent: null, pinned: false } }, ...mixed.projection.objects,
+  ] };
+  const beforeRelations = mixed.relationReads().length;
+  const receipt = await run(projection, mixed.store);
+  assert.equal(receipt.verified, true, JSON.stringify(receipt.refusals));
+  assert.deepEqual([mixed.reported.parent, mixed.reported.pinned, mixed.adds().length], [null, false, 1], "member preflight preserves issue facts needed by later link/state writes");
+  assert.equal(mixed.relationReads().length - beforeRelations, 3, "mixed initial read, member preflight and shared final read all preserve the full issue path");
+});
+
+test("already present active and archived issue membership preserves native item identity and all manual values without a write", async () => {
+  for (const archived of [false, true]) {
+    const world = membershipWorld();
+    const prior = world.member("PVTI_existing", archived);
+    prior.fieldValues = [{ __typename: "FutureUnknownFieldValue", id: "PVTFV_manual", secretProgress: "not projected" }];
+    world.projects.project.items.push(prior);
+    const before = structuredClone(world.projects.project);
+    const receipt = await run(world.projection, world.store);
+    assert.deepEqual([receipt.verified, receipt.writes, world.adds().length], [true, [], 0]);
+    assert.deepEqual(world.projects.project, before, "no archive or field-value edit");
+    assert.ok(world.projects.itemScopes.every((scope) => scope.archivedStates.includes("ARCHIVED") && scope.archivedStates.includes("NOT_ARCHIVED")));
+    assert.equal(world.projects.reads.some((read) => read.kind === "values"), false);
+  }
+});
+
+test("a concurrent ensure before prewrite reuses the observed item; a race after prewrite uses GitHub's idempotent content add", async () => {
+  const before = membershipWorld();
+  let inserted = false;
+  before.projects.controls.onRead = (read) => {
+    if (read.kind === "items" && !inserted) { inserted = true; before.projects.project.items.push(before.member("PVTI_before_prewrite")); }
+  };
+  const reused = await run(before.projection, before.store);
+  assert.equal(reused.verified, true);
+  assert.deepEqual([reused.writes.length, before.adds().length], [1, 0], "logical ensure is distinct from native API calls");
+  assert.ok(before.events.some((event) => event.phase === "membership-reused" && event.observedItemId === "PVTI_before_prewrite"));
+
+  const during = membershipWorld();
+  during.projects.controls.beforeAdd = (project) => { project.items.push(during.member("PVTI_concurrent")); };
+  const raced = await run(during.projection, during.store);
+  assert.equal(raced.verified, true);
+  assert.deepEqual([during.adds().length, during.projects.project.items.length], [1, 1]);
+  assert.ok(during.events.some((event) => event.phase === "membership-write-returned" && event.returnedItemId === "PVTI_concurrent"));
+});
+
+test("explicit membership binding and its adopted source face are mandatory before effects; no unknown class falls through to issue writes", async () => {
+  const unbound = github();
+  const requests = unbound.fake.requests.length;
+  await assert.rejects(unbound.store.read(["project-item"], new Map()), (error: HarnessError) => error.code === "projection_store_project_unbound");
+  assert.equal(unbound.fake.requests.length, requests, "unbound membership refuses before any network read");
+  const world = membershipWorld();
+  const wanted = world.projection.objects[0]!;
+  for (const kind of ["update", "notice"] as const) await assert.rejects(world.store.write({ phase: "create", kind, class: "project-item", key: wanted.key, fields: wanted.fields }));
+  await assert.rejects(world.store.write({ phase: "state", kind: "create", class: "project-item", key: wanted.key, fields: wanted.fields }), (error: HarnessError) => error.code === "projection_store_membership_write_invalid");
+  await assert.rejects(world.store.write({ phase: "create", kind: "create", class: "project-item", key: wanted.key, fields: { ...wanted.fields, status: "Done" } }), (error: HarnessError) => error.code === "projection_store_field_unknown");
+  await assert.rejects(world.store.write({ phase: "create", kind: "create", class: "project-item", key: wanted.key, fields: { ...wanted.fields, projectId: "PVT_other" } }), (error: HarnessError) => error.code === "projection_store_membership_write_invalid");
+  for (const unknown of ["mystery", "toString", "constructor"]) {
+    await assert.rejects(world.store.read([unknown as never], new Map()), (error: HarnessError) => error.code === "projection_store_class_unknown");
+    await assert.rejects(world.store.write({ phase: "create", kind: "create", class: unknown as never, key: "TASK-A", fields: {} }), (error: HarnessError) => error.code === "projection_store_class_unknown");
+  }
+  for (const bad of ["missing", "pull-request", "duplicate-face"] as const) {
+    const current = membershipWorld();
+    if (bad === "missing") current.issues.issues.delete(current.reported.number);
+    if (bad === "pull-request") current.reported.pull_request = { url: "https://github.com/owner/repo/pull/1" };
+    const adoptions = new Map([["TASK-A", { number: current.reported.number, established: false }], ...(bad === "duplicate-face" ? [["TASK-B", { number: current.reported.number, established: false }] as const] : [])]);
+    await assert.rejects(current.store.read(["project-item"], adoptions), (error: HarnessError) => error.code === (bad === "missing" ? "projection_store_adopt_missing" : bad === "pull-request" ? "projection_store_adopt_pull_request" : "projection_store_adopt_conflict"));
+    assert.equal(current.adds().length, 0);
+  }
+  assert.equal(world.adds().length, 0);
+});
+
+test("partial, redacted, duplicate and changed native subjects are unknown or refused before a membership mutation", async () => {
+  for (const bad of ["partial", "redacted", "duplicate", "repository", "project-owner"] as const) {
+    const world = membershipWorld(undefined, 1);
+    if (bad === "partial") { world.projects.controls.itemsPageSize = 1; world.projects.project.items.push(world.member("PVTI_a"), { ...world.member("PVTI_b"), content: { __typename: "DraftIssue", id: "DI_other", title: "Manual" }, type: "DRAFT_ISSUE" }); }
+    if (bad === "redacted") world.projects.project.items.push({ ...world.member("PVTI_redacted"), content: null, type: "REDACTED" });
+    if (bad === "duplicate") world.projects.project.items.push(world.member("PVTI_a"), world.member("PVTI_b"));
+    if (bad === "repository") world.fake.objects.set(`/repos/${REPOSITORY}`, { id: 99, node_id: "R_wrong", full_name: REPOSITORY, owner: { node_id: "O_1" } });
+    if (bad === "project-owner") world.projects.controls.onRead = (read) => { (read.data.node as { owner: { id: string } }).owner.id = "O_wrong"; };
+    await assert.rejects(run(world.projection, world.store));
+    assert.equal(world.adds().length, 0, bad);
+  }
+});
+
+test("silent absence is unverified and a different API-returned native item cannot be verified by equal logical fields", async () => {
+  const dropped = membershipWorld();
+  dropped.projects.controls.dropMembershipAdd = true;
+  const unverified = await run(dropped.projection, dropped.store);
+  assert.equal(unverified.verified, false);
+  assert.equal(projectionFailure(unverified)?.code, "projection_unverified");
+  assert.equal(dropped.adds().length, 1);
+  const unresolved = await run(dropped.projection, dropped.store, unverified);
+  assert.deepEqual([unresolved.verified, unresolved.refusals[0]?.code, dropped.adds().length], [false, "projection_store_membership_return_unobserved", 1], "the same Store never overwrites an unresolved native return by adding again");
+  const changed = membershipWorld();
+  changed.projects.controls.addResponseItemId = "PVTI_foreign_return";
+  await assert.rejects(run(changed.projection, changed.store), (error: HarnessError) => error.code === "projection_store_membership_readback_changed");
+  assert.equal(changed.adds().length, 1, "no retry after a readback identity conflict");
+});
+
+test("observation failure stops the write; after native return the callback retains known ID while the generic receipt remains refused", async () => {
+  const before = membershipWorld((event) => { if (event.phase === "membership-write-requested") throw new Error("synthetic journal failure"); });
+  const noEffect = await run(before.projection, before.store);
+  assert.deepEqual([noEffect.verified, noEffect.refusals[0]?.code, before.adds().length], [false, "projection_store_observation_failed", 0]);
+  let knownItemId: string | undefined;
+  const after = membershipWorld((event) => {
+    if (event.phase === "membership-write-returned") { knownItemId = event.returnedItemId; throw new Error("synthetic post-return journal failure"); }
+  });
+  const refused = await run(after.projection, after.store);
+  assert.equal(knownItemId, after.projects.project.items[0]!.id, "normal host receives sanitized actual ID before its durable write can fail");
+  assert.deepEqual([refused.verified, refused.refusals[0]?.code, refused.writes.length, after.adds().length], [false, "projection_store_observation_failed", 0, 1]);
+  assert.equal("safeDetails" in refused.refusals[0]!, false, "generic refusal never copies arbitrary upstream details; host owns known-native terminal evidence");
+});
+
+test("fresh read-only settlement restores the prior native returned ID through the same Store readback owner", async () => {
+  for (const actualId of ["PVTI_returned_A", "PVTI_replacement_B"]) {
+    const world = membershipWorld();
+    world.projects.project.items.push(world.member(actualId));
+    const fresh = world.restoredStore([{ issueKey: "TASK-A", itemId: "PVTI_returned_A" }]);
+    if (actualId === "PVTI_returned_A") {
+      const settled = await run(world.projection, fresh);
+      assert.deepEqual([settled.verified, settled.writes, world.adds().length], [true, [], 0]);
+    } else {
+      await assert.rejects(run(world.projection, fresh), (error: HarnessError) => error.code === "projection_store_membership_readback_changed" && error.safeDetails.knownItemId === "PVTI_returned_A" && error.safeDetails.observedItemId === "PVTI_replacement_B");
+      assert.equal(world.adds().length, 0, "equal logical fields never authorize replacing a known native identity");
+    }
+  }
+  const missing = membershipWorld();
+  const fresh = missing.restoredStore([{ issueKey: "TASK-A", itemId: "PVTI_returned_A" }]);
+  const live = await fresh.read(["project-item"], new Map([["TASK-A", { number: missing.reported.number, established: false }]]));
+  assert.equal(live.some((object) => object.key === "TASK-A"), false, "a missing returned item produces no fabricated live match for shared verification");
+  assert.equal(missing.adds().length, 0, "read-only settlement performs no repair mutation");
+  const unresolved = await run(missing.projection, fresh);
+  assert.deepEqual([unresolved.verified, unresolved.refusals[0]?.code, missing.adds().length], [false, "projection_store_membership_return_unobserved", 0], "even a mutating ensure cannot replace an unresolved restored ID");
+  missing.projects.project.items.push(missing.member("PVTI_returned_A"));
+  const settled = await run(missing.projection, fresh);
+  assert.deepEqual([settled.verified, settled.writes, missing.adds().length], [true, [], 0], "the original A expectation survives the refused repair and settles only by matching readback");
+});
+
+test("restored native expectations are exact, unique and bound to the selected source keys before acquisition", async () => {
+  const world = membershipWorld();
+  for (const entries of [
+    [{ issueKey: "TASK-A", itemId: "PVTI_A" }, { issueKey: "TASK-A", itemId: "PVTI_B" }],
+    [{ issueKey: "TASK-A", itemId: "PVTI_A" }, { issueKey: "TASK-B", itemId: "PVTI_A" }],
+    [{ issueKey: "TASK-A", itemId: "PVTI_A", token: "private synthetic marker" }],
+  ]) assert.throws(() => world.restoredStore(entries), (error: HarnessError) => error.code === "projection_store_membership_restore_invalid");
+  const mismatched = world.restoredStore([{ issueKey: "OTHER-TASK", itemId: "PVTI_A" }]);
+  const before = world.fake.requests.length;
+  await assert.rejects(mismatched.read(["project-item"], new Map([["TASK-A", { number: world.reported.number, established: false }]])), (error: HarnessError) => error.code === "projection_store_membership_restore_invalid");
+  assert.equal(world.fake.requests.length, before);
+});
+
+test("a malformed native return never enters known-ID error details or the retained returned event", async () => {
+  const world = membershipWorld();
+  const rawId = " PVTI_invalid\nidentity";
+  world.projects.controls.addResponseItemId = rawId;
+  await world.store.read(["project-item"], new Map([["TASK-A", { number: world.reported.number, established: false }]]));
+  await assert.rejects(world.store.write({ phase: "create", kind: "create", class: "project-item", key: "TASK-A", fields: world.projection.objects[0]!.fields }), (error: HarnessError) => error.code === "projection_store_observation_invalid" && !Object.values(error.safeDetails).includes(rawId));
+  assert.equal(world.adds().length, 1);
+  assert.equal(world.events.some((event) => event.phase === "membership-write-returned"), false);
+});
+
+test("native membership refusal is retained once without a blind retry or issue fallback", async () => {
+  const world = membershipWorld();
+  world.projects.controls.refuseMembershipAdd = true;
+  const receipt = await run(world.projection, world.store);
+  assert.deepEqual([receipt.verified, receipt.refusals[0]?.code, world.adds().length, world.projects.project.items.length], [false, "github_validation_failed", 1, 0]);
+  assert.ok(world.events.some((event) => event.phase === "membership-write-refused" && event.forgeCode === "github_validation_failed"));
+  assert.equal(world.fake.requests.filter((request) => request.method !== "GET" && request.path.startsWith(`/repos/${REPOSITORY}/`)).length, 0);
+});
+
+test("plan discovery and membership effects share the same native repository identity decoder", async () => {
+  const world = membershipWorld();
+  assert.deepEqual(await readProjectMembershipRepository(world.client, REPOSITORY), { id: 42, nodeId: "R_1", fullName: REPOSITORY, organizationId: "O_1" });
+  for (const missing of ["id", "node_id", "full_name", "owner"] as const) {
+    const body: Record<string, unknown> = { id: 42, node_id: "R_1", full_name: REPOSITORY, owner: { node_id: "O_1" } };
+    if (missing === "id") body.id = null; else delete body[missing];
+    world.fake.objects.set(`/repos/${REPOSITORY}`, body);
+    await assert.rejects(readProjectMembershipRepository(world.client, REPOSITORY), (error: HarnessError) => error.code === "projection_store_subject_invalid");
+  }
+});
+
+test("the one retained observation parser rejects extra secrets, unsupported phases, accessors and sparse arrays", () => {
+  const observation: ProjectMembershipObservation = { phase: "membership-write-returned", projectId: "PVT_1", issueKey: "TASK-A", requestedIssueNodeId: "I_1", returnedItemId: "PVTI_1" };
+  assert.deepEqual(parseProjectMembershipObservation(observation), observation);
+  assert.equal(Object.isFrozen(parseProjectMembershipObservation(observation)), true);
+  const read: ProjectMembershipObservation = { phase: "membership-read", purpose: "read", requestedProjectId: "PVT_1", project: { id: "PVT_1", organizationId: "O_1", public: false }, repository: { id: 42, nodeId: "R_1", fullName: REPOSITORY, organizationId: "O_1" }, sourceFaces: [{ key: "TASK-A", number: 1, id: 42, nodeId: "I_1" }], items: [], exhausted: true, semanticComplete: true, failureCode: null };
+  assert.deepEqual(parseProjectMembershipObservation(read), read);
+  const hiddenIndex = [...read.sourceFaces];
+  Object.defineProperty(hiddenIndex, "0", { enumerable: false, value: read.sourceFaces[0] });
+  for (const invalid of [{ ...observation, token: "private synthetic marker" }, { ...read, repository: { ...read.repository, body: "private synthetic marker" } }, { ...observation, phase: "membership-created" }, { ...read, sourceFaces: new Array(1) }, Object.defineProperty({ ...observation }, "returnedItemId", { enumerable: true, get: () => "PVTI_hidden" }),
+    Object.defineProperty({ ...observation }, "returnedItemId", { enumerable: false, value: "PVTI_hidden" }),
+    { ...read, repository: Object.defineProperty({ ...read.repository }, "nodeId", { enumerable: false, value: "R_hidden" }) }, { ...read, sourceFaces: hiddenIndex }]) {
+    assert.throws(() => parseProjectMembershipObservation(invalid), (error: HarnessError) => error.code === "projection_store_observation_invalid");
+  }
 });
