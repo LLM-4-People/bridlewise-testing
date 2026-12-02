@@ -95,7 +95,7 @@ function execute(fixture, step = STEP, options = {}) {
     else if (options.tmpdir !== undefined) env.TMPDIR = options.tmpdir;
     if (options.runnerTemp === null) delete env.RUNNER_TEMP;
     else if (options.runnerTemp !== undefined) env.RUNNER_TEMP = options.runnerTemp;
-    const result = spawnSync("bash", ["-c", step], { encoding: "utf8", cwd: directory, env });
+    const result = spawnSync("bash", ["-c", step, "bash", ...(options.args ?? [])], { encoding: "utf8", cwd: directory, env });
     const calls = readFileSync(join(directory, "calls.jsonl"), "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
     return { ...result, calls, state: JSON.parse(readFileSync(join(directory, "fixture.json"), "utf8")), writes: calls.filter((args) => args[0] === "issue") };
   } finally { removeRepositoryLocalTemporaryDirectory(directory); }
@@ -153,12 +153,24 @@ test("invalid temporary roots refuse before the first authenticated API read", (
 });
 
 test("the published Bash fixture keeps large synthetic here-string spill files in its private root", () => {
-  const script = `payload="$(printf '%262144s' x)"\nnode --input-type=module -e 'import {readlinkSync} from "node:fs"; process.stdout.write(JSON.stringify({root:process.env.TMPDIR,runner:process.env.RUNNER_TEMP,input:readlinkSync("/proc/self/fd/0")}))' <<< "$payload"`;
-  const result = execute(successFixture(), script); passed(result);
+  const facts = new URL("../../engine/src/process/process-facts.ts", import.meta.url);
+  const probe = `
+    import { closeSync, fstatSync } from "node:fs";
+    import { openFileTargetsOf } from ${JSON.stringify(facts.href)};
+    const before = openFileTargetsOf(process.pid);
+    const links = fstatSync(0).nlink;
+    closeSync(0);
+    const after = new Set(openFileTargetsOf(process.pid));
+    const closed = before.filter((target) => !after.has(target));
+    console.log(JSON.stringify({ root: process.env.TMPDIR, runner: process.env.RUNNER_TEMP, closed, links }));
+  `;
+  const script = `payload="$(printf '%262144s' x)"\nnode --input-type=module -e "$1" <<< "$payload"`;
+  const result = execute(successFixture(), script, { args: [probe] }); passed(result);
   const descriptor = JSON.parse(result.stdout);
   assert.equal(descriptor.root, descriptor.runner);
-  assert.ok(descriptor.input.startsWith(`${descriptor.root}/sh-thd.`), descriptor.input);
-  assert.ok(descriptor.input.endsWith(" (deleted)"), descriptor.input);
+  assert.equal(descriptor.closed.length, 1, "closing stdin released exactly one file target");
+  assert.ok(descriptor.closed[0].startsWith(`${descriptor.root}/sh-thd.`), descriptor.closed[0]);
+  assert.equal(descriptor.links, 0, "the spill file was unlinked while stdin was open");
 });
 
 for (const [name, fixture, cause] of [
