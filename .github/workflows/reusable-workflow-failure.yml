@@ -17,6 +17,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
       RUN_NAME: ${{ github.event.workflow_run.name }}
       RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
       RUN_URL: ${{ github.event.workflow_run.html_url }}
@@ -72,6 +73,17 @@ jobs:
             if [ -z "$existing" ]; then
               echo "No open failure issue for: $title"
               exit 0
+            fi
+            # Pages label events can succeed after running only the visual check.
+            # Close a Docs site PR incident only after its site build succeeds too.
+            if [ "$RUN_NAME" = "Docs site" ] && [ "$EVENT" = "pull_request" ]; then
+              build="$(gh api --paginate \
+                "repos/${GH_REPO}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs?per_page=100" \
+                --jq '.jobs[] | select(.name == "Build the site") | .conclusion')"
+              if [ "$build" != "success" ]; then
+                echo "Keeping issue #${existing} open: this Pages attempt did not verify the site build."
+                exit 0
+              fi
             fi
             gh issue comment "$existing" --body "Recovered by ${RUN_URL} at ${HEAD_SHA}."
             gh issue close "$existing"
