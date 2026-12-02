@@ -46,8 +46,12 @@
  * its baseline in the receipt, so it stays foreign until one side meets the
  * other, and the receipt is not verified while anything is held.
  */
+import { z } from "zod";
+
 import { HarnessError } from "../../../kernel/errors.ts";
-import { canonicalHash, canonicalJson, deepFreeze } from "../../../kernel/integrity.ts";
+import { GIT_OBJECT_NAME } from "../../../git/git-port.ts";
+import { JSON_OBJECT_SCHEMA } from "../../../kernel/contracts.ts";
+import { canonicalHash, canonicalJson, deepFreeze, sha256HexSchema } from "../../../kernel/integrity.ts";
 import { schemaId } from "../../../kernel/product-identity.ts";
 import { auditEvent, debugLog } from "../../../shared/debug/debug-system.ts";
 import { BORN_FIELDS, FIELD_PHASES, PROJECTION_CLASSES, PROJECTOR_OWNED_FIELDS, WRITE_PHASES, type Fields, type Json, type ProjectedObject, type Projection, type ProjectionClass } from "./model.ts";
@@ -59,7 +63,7 @@ const PROJECTION_RECEIPT_SCHEMA = schemaId("projection-receipt", 1);
 export type UnverifiedField = Readonly<{ class: ProjectionClass; key: string; field: string; expected: Json; observed: Json | undefined }>;
 
 /** How a foreign edit to a git-owned field is handled (`forge.projection.foreignEdit`). */
-const FOREIGN_EDIT_MODES = Object.freeze(["approval", "auto", "manual"] as const);
+export const FOREIGN_EDIT_MODES = Object.freeze(["approval", "auto", "manual"] as const);
 export type ForeignEditMode = typeof FOREIGN_EDIT_MODES[number];
 
 /** One foreign change on GitHub: the fields someone edited (or the object they deleted), and what the run did. */
@@ -96,11 +100,67 @@ export type ProjectionReceipt = Readonly<{
   verified: boolean;
 }>;
 
+/** Observed field history only; a derived union is a baseline, never a fabricated wire receipt. */
+export type ProjectionBaseline = Pick<ProjectionReceipt, "objects">;
+
+const RECEIPT_OBJECT_ID = z.string().min(1).refine((value) => PROJECTION_CLASSES.some((klass) => value.startsWith(`${klass}/`) && value.length > klass.length + 1));
+const RECEIPT_CLASS = z.enum(PROJECTION_CLASSES);
+const RECEIPT_KEY = z.string().min(1);
+const RECEIPT_SOURCE = z.string().regex(GIT_OBJECT_NAME);
+const RECEIPT_IDENTITY = { class: RECEIPT_CLASS, key: RECEIPT_KEY };
+const RECEIPT_PROPOSAL = z.discriminatedUnion("change", [
+  z.strictObject({ ...RECEIPT_IDENTITY, change: z.literal("edited"), fields: JSON_OBJECT_SCHEMA }),
+  z.strictObject({ ...RECEIPT_IDENTITY, change: z.literal("deleted") }),
+]);
+
+/** The existing receipt wire shape, validated at immutable-history reads; no runtime Task mirror. */
+const projectionReceiptSchema = z.strictObject({
+  schema: z.literal(PROJECTION_RECEIPT_SCHEMA), source: RECEIPT_SOURCE, ledger: RECEIPT_SOURCE.nullable(),
+  digest: sha256HexSchema, observedDigest: sha256HexSchema,
+  writes: z.array(z.strictObject({ phase: z.enum(WRITE_PHASES), kind: z.enum(["create", "update", "notice"]), ...RECEIPT_IDENTITY, fields: z.array(RECEIPT_KEY) })),
+  refusals: z.array(z.strictObject({ code: RECEIPT_KEY, message: z.string(), class: RECEIPT_CLASS.optional(), key: RECEIPT_KEY.optional(), retryable: z.boolean() }).refine((value) => (value.class === undefined) === (value.key === undefined))),
+  pending: z.array(RECEIPT_OBJECT_ID), orphans: z.array(RECEIPT_OBJECT_ID),
+  unverified: z.array(z.strictObject({ ...RECEIPT_IDENTITY, field: RECEIPT_KEY, expected: z.json(), observed: z.json().optional() })),
+  foreignEdits: z.array(z.strictObject({ ...RECEIPT_IDENTITY, change: z.enum(["edited", "deleted"]), fields: z.array(RECEIPT_KEY), mode: z.enum(FOREIGN_EDIT_MODES), action: z.enum(["proposed", "restored", "reported"]) })),
+  proposals: z.array(RECEIPT_PROPOSAL),
+  objects: z.record(RECEIPT_OBJECT_ID, z.record(RECEIPT_KEY, sha256HexSchema)), verified: z.boolean(),
+}).superRefine((receipt, context) => {
+  const owned = (klass: ProjectionClass, field: string): boolean => Object.hasOwn(FIELD_PHASES[klass] ?? {}, field);
+  const invalid = (): void => context.addIssue({ code: "custom", message: "Receipt field or verification is inconsistent with the projection model" });
+  for (const write of receipt.writes) {
+    if (write.kind === "notice") {
+      if (write.class !== "issue" || write.phase !== "state" || write.fields.some((field) => field !== "text")) invalid();
+    } else if (write.fields.some((field) => !owned(write.class, field) || FIELD_PHASES[write.class][field] !== write.phase)) invalid();
+  }
+  for (const field of receipt.unverified) if (!owned(field.class, field.field)) invalid();
+  for (const edit of receipt.foreignEdits) if (edit.fields.some((field) => !owned(edit.class, field) && !(edit.class === "issue" && field === ABOVE))) invalid();
+  for (const proposal of receipt.proposals) if (proposal.change === "edited" && Object.keys(proposal.fields).some((field) => !owned(proposal.class, field))) invalid();
+  for (const [object, fields] of Object.entries(receipt.objects)) {
+    const klass = object.slice(0, object.indexOf("/")) as ProjectionClass;
+    if (Object.keys(fields).some((field) => !owned(klass, field) && !(klass === "issue" && field === ABOVE))) invalid();
+  }
+  if (receipt.verified && (receipt.refusals.length !== 0 || receipt.pending.length !== 0 || receipt.unverified.length !== 0 || receipt.foreignEdits.some((edit) => edit.action !== "restored"))) invalid();
+});
+
+export type ProjectionReceiptContext = Readonly<Partial<Pick<ProjectionReceipt, "source" | "ledger" | "digest">>>;
+
+/** Parse an actual receipt, optionally bound to the admitted source/ledger/selected-D digest. */
+export function parseProjectionReceipt(value: unknown, expected: ProjectionReceiptContext = {}): ProjectionReceipt {
+  const parsed = projectionReceiptSchema.safeParse(value);
+  if (!parsed.success) throw new HarnessError("projection_receipt_invalid: immutable evidence is not a projection receipt", "projection_receipt_invalid");
+  const admitted = z.strictObject({ source: RECEIPT_SOURCE.optional(), ledger: RECEIPT_SOURCE.nullable().optional(), digest: sha256HexSchema.optional() }).safeParse(expected);
+  if (!admitted.success) throw new HarnessError("projection_receipt_context_invalid: expected receipt context is malformed", "projection_receipt_context_invalid");
+  for (const field of ["source", "ledger", "digest"] as const) {
+    if (Object.hasOwn(admitted.data, field) && parsed.data[field] !== admitted.data[field]) throw new HarnessError(`projection_receipt_context_mismatch: ${field} differs from the admitted operation`, "projection_receipt_context_mismatch");
+  }
+  return deepFreeze(parsed.data) as ProjectionReceipt;
+}
+
 export type ApplyOptions = Readonly<{
   /** How many writes this run may make (the content-creation budget left in the window, src: the ledger's receipts). */
   allowance: number;
-  /** The previous run's receipt (the ledger's last), whose object digests tell a foreign edit from a record change; `null` on a first run. */
-  previous: ProjectionReceipt | null;
+  /** The actual observed field baseline; a full prior receipt is structurally valid, or the journal derives its scope-preserving object history. `null` on a first run. */
+  previous: ProjectionBaseline | null;
   /** How a foreign edit is handled (`forge.projection.foreignEdit`). */
   foreignEdit: ForeignEditMode;
   /** Awaited before each write (the content-creation pacing; the tests pass none). */
@@ -115,6 +175,23 @@ const same = (left: Json | undefined, right: Json | undefined): boolean => left 
 /** The digest of one field's value (an absent field reads as null). */
 function valueDigest(value: Json | undefined): string {
   return canonicalHash(value ?? null);
+}
+
+/** Source issue faces, shared by issue objects and their Project memberships. */
+function projectionAdoptions(projection: Projection, previous: ProjectionBaseline | null): Adoptions {
+  const adoptions = new Map<string, { number: number; established: boolean }>();
+  for (const object of projection.objects) {
+    if (object.adopt === undefined) continue;
+    const existing = adoptions.get(object.key);
+    if (existing !== undefined) {
+      if (existing.number !== object.adopt) throw new HarnessError(`projection_store_adopt_conflict: ${object.key} names both #${String(existing.number)} and #${String(object.adopt)}`, "projection_store_adopt_conflict");
+      continue;
+    }
+    // A member shares the ISSUE's reporter region, never a project-item receipt's fields.
+    const established = previous?.objects[id({ class: "issue", key: object.key })]?.[ABOVE] !== undefined;
+    adoptions.set(object.key, { number: object.adopt, established });
+  }
+  return adoptions;
 }
 
 /** The git-owned fields of `object` that belong to `phase`. */
@@ -167,7 +244,7 @@ function verifyProjection(projection: Projection, observed: readonly LiveObject[
   return deepFreeze(unverified);
 }
 
-function observedDigest(projection: Projection, observed: readonly LiveObject[]): string {
+export function observedDigest(projection: Projection, observed: readonly LiveObject[]): string {
   const byId = new Map(observed.map((object) => [id(object), object]));
   return canonicalHash(projection.objects.map((object: ProjectedObject) => {
     const live = byId.get(id(object));
@@ -185,13 +262,16 @@ function refusalOf(error: unknown, write: ProjectionWrite | undefined): Projecti
   });
 }
 
+/** The shared first read from native b74d156e: only D's classes and the one canonical source-adoption builder. */
+export async function readProjection(projection: Projection, store: Pick<ProjectionStore, "read">, previous: ProjectionBaseline | null = null): Promise<Readonly<{ classes: readonly ProjectionClass[]; adoptions: Adoptions; live: readonly LiveObject[] }>> {
+  const classes = PROJECTION_CLASSES.filter((name) => projection.objects.some((object) => object.class === name));
+  const adoptions = projectionAdoptions(projection, previous);
+  return { classes, adoptions, live: await store.read(classes, adoptions) };
+}
+
 /** Steps 2–6 of the algorithm for `projection` against `store`; the receipt says what happened (see {@link projectionFailure}). */
 export async function applyProjection(projection: Projection, store: ProjectionStore, options: ApplyOptions): Promise<ProjectionReceipt> {
-  const classes = PROJECTION_CLASSES.filter((name) => projection.objects.some((object) => object.class === name));
-  // An adoption is established once a receipt recorded the reporter's text: only then are the projector's markers honoured there.
-  const adoptions: Adoptions = new Map(projection.objects.flatMap((object) => (object.adopt === undefined ? []
-    : [[object.key, { number: object.adopt, established: options.previous?.objects[id(object)]?.[ABOVE] !== undefined }] as const])));
-  const live = await store.read(classes, adoptions);
+  const { classes, adoptions, live } = await readProjection(projection, store, options.previous);
   const liveById = new Map(live.map((object) => [id(object), object]));
   // Foreign changes, field by field: live differs from D and from what the previous run recorded for that field.
   const foreignEdits: ForeignEdit[] = [];
