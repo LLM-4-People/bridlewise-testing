@@ -17,6 +17,7 @@ import test from "node:test";
 import { buildCommandRecord } from "../../src/self-improving/command-log.ts";
 import { SelfImprovingWorkflow } from "../../src/self-improving/index.ts";
 import { type CleanOperation } from "../../src/self-improving/learner.ts";
+import { IMPROVEMENT_SCHEMA } from "../../src/self-improving/config.ts";
 
 function buildLogForTask(taskId: number, numMistakes: number) {
   // Build a log with `numMistakes` command_failed mistakes (same cause) +
@@ -79,7 +80,7 @@ test("integration: self-improving workflow — full loop, 5 tasks, decreasing mi
   assert.ok(postErrorRates.every((r) => r >= 0 && r <= 1));
 });
 
-test("integration: self-improving workflow — workflow improver identifies inefficiencies", () => {
+test("integration: workflow recommendations do not claim an application", () => {
   const wf = new SelfImprovingWorkflow();
   // Add 5 duplicate calls across runs
   for (let i = 0; i < 5; i++) {
@@ -91,12 +92,42 @@ test("integration: self-improving workflow — workflow improver identifies inef
       result: { ok: true, output: "ok", durationMs: 10 },
     }));
   }
+  for (let i = 0; i < 15; i++) {
+    wf.log.record(buildCommandRecord({
+      runId: `tool-run-${i}`, turn: 1, taskIndex: 0,
+      command: "custom_tool_v2", type: "tool",
+      args: { item: i }, task: "test",
+      result: { ok: true, output: "ok", durationMs: 10 },
+    }));
+  }
   const result = wf.runRound({ source: "test-inefficiency" });
   assert.ok(result.inefficiencies.length > 0,
     "expected inefficiencies to be detected");
   // At least one should be a duplicate_calls or missing_cache.
   assert.ok(result.inefficiencies.some((f) =>
     f.type === "duplicate_calls" || f.type === "missing_cache"));
+  assert.equal(wf.improvementCount(), result.inefficiencies.length);
+  const next = wf.runRound({ source: "next-analysis" });
+  for (const [round, source, analysis] of [
+    [1, "test-inefficiency", result],
+    [2, "next-analysis", next],
+  ] as const) {
+    assert.ok(analysis.inefficiencies.some((finding) => finding.safe));
+    assert.ok(analysis.inefficiencies.some((finding) => !finding.safe));
+    assert.deepEqual(analysis.improvementsApplied, [], "analysis invoked no application effect");
+    assert.equal(analysis.improvementsRecommended.length, analysis.inefficiencies.length);
+    for (const finding of analysis.inefficiencies) {
+      assert.ok(analysis.improvementsRecommended.some((recommendation) =>
+        recommendation.type === finding.type && recommendation.evidence === finding.evidence &&
+        recommendation.suggestion === finding.suggestion && recommendation.safe === finding.safe));
+    }
+    for (const recommendation of analysis.improvementsRecommended) {
+      assert.deepEqual(IMPROVEMENT_SCHEMA.parse(recommendation), recommendation);
+      assert.equal(recommendation.source, source);
+      assert.equal(recommendation.admittedAt, round);
+    }
+  }
+  assert.equal(wf.improvementCount(), result.inefficiencies.length + next.inefficiencies.length);
 });
 
 test("integration: self-improving workflow — LLM boundary measures generation", () => {

@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { buildCommandRecord, CommandLog } from "../../src/self-improving/command-log.ts";
-import { analyzeInefficiencies, applyImprovements, SAFE_ACTIONS } from "../../src/self-improving/workflow-improver.ts";
+import { analyzeInefficiencies, applyImprovements, SAFE_ACTIONS, type InefficiencyFinding } from "../../src/self-improving/workflow-improver.ts";
 import { loadSelfImprovingConfig } from "../../src/self-improving/config.ts";
 
 const config = loadSelfImprovingConfig({
@@ -125,7 +125,7 @@ test("workflow improver: 10 inefficiency types identified", () => {
   }
 });
 
-test("workflow improver: applyImprovements — safe applied, unsafe recommended", () => {
+test("workflow improver: all findings remain recommendations without an application", () => {
   const log = new CommandLog();
   // 3 duplicate calls
   for (let i = 0; i < 3; i++) {
@@ -139,16 +139,17 @@ test("workflow improver: applyImprovements — safe applied, unsafe recommended"
   }
   const findings = analyzeInefficiencies(log, config);
   const { applied, recommended } = applyImprovements(findings, 1, "test");
-  // Applied improvements must all have safe=true.
-  for (const a of applied) assert.equal(a.safe, true);
-  // Recommended improvements must all have safe=false.
-  for (const r of recommended) assert.equal(r.safe, false);
+  assert.deepEqual(applied, []);
+  assert.equal(recommended.length, findings.length);
   // missing_tool should be in recommended (its action is "add_tool", not whitelisted).
   assert.ok(recommended.some((r) => r.type === "missing_tool"),
     "missing_tool should be recommended (not safe)");
-  // duplicate_calls should be in applied (its action "add_cache" is whitelisted).
-  assert.ok(applied.some((a) => a.type === "duplicate_calls"),
-    "duplicate_calls should be applied (safe)");
+  assert.ok(recommended.some((r) => r.type === "duplicate_calls" && r.safe),
+    "a safe cache suggestion remains a recommendation");
+});
+
+test("workflow improver: sparse findings do not become unvalidated recommendations", () => {
+  assert.throws(() => applyImprovements(new Array<InefficiencyFinding>(1), 1, "sparse-input"));
 });
 
 test("workflow improver: SAFE_ACTIONS whitelist is curated", () => {
