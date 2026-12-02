@@ -11,7 +11,7 @@ import { configuredExecutionAuthority, loadTestResultFromExecution } from "./tes
 import { candidateFormatErrorViolations } from "../verification/candidate-format.ts";
 import { loadTestInventory } from "../test-inventory.ts";
 import { validateTestReceipt } from "./test-receipt.ts";
-import { analyzeArchitectureSource, architectureSourcePaths, readExternalCommandSources, repositoryArchitectureManifest, verifyArchitectureSources } from "../verification/architecture.ts";
+import { analyzeArchitectureSource, architectureSourcePaths, readExternalCommandSources, verifyArchitectureSources } from "../verification/architecture.ts";
 import { verifyArtifactAdmission } from "../tooling/verification/artifact-admission.ts";
 import {
   inspectSafeRepositoryRootBoundary,
@@ -40,9 +40,9 @@ import { canonicalHash, canonicalJson, deepFreeze, sha256 } from "../../src/kern
 import { atomicWriteFile } from "../../src/filesystem/atomic-write.ts";
 import { bestEffort } from "../../src/shared/best-effort.ts";
 import { reportBestEffortFailure } from "../../src/shared/debug/debug-system.ts";
-import { ARCHITECTURE_MANIFEST, architectureManifestOf } from "../../src/architecture-manifest.ts";
-import { ARCHITECTURE_DIRECTORY_DEFAULTS, ARCHITECTURE_MODULES } from "../../src/architecture-modules.ts";
-import { ARCHITECTURE_MODULES_PATH } from "../../src/workflow/architecture-module-entries.ts";
+import { ARCHITECTURE_MANIFEST, architectureManifestOf, type ArchitectureManifest } from "../../src/architecture-manifest.ts";
+import { ARCHITECTURE_MODULES } from "../../src/architecture-modules.ts";
+import { architectureModuleDecisionSources, readArchitectureModuleDecisionFamily, type ArchitectureModuleDecisions } from "../../src/workflow/architecture-module-entries.ts";
 import { DATA_CLASSIFICATION, FORENSIC_CLASSIFICATIONS } from "../../src/privacy/classification-catalog.ts";
 import { configDocumentPath, getConfigDocumentSchema, inspectConfigDocument } from "../../src/kernel/config.ts";
 import {
@@ -50,7 +50,7 @@ import {
   buildConfigContract,
   type ConfigContractPolicyProjection,
 } from "../../src/kernel/config-contracts.ts";
-import { extractErrorMessage } from "../../src/kernel/errors.ts";
+import { extractErrorMessage, InputError } from "../../src/kernel/errors.ts";
 import { assertNoDuplicateJsonObjectKeys } from "../../src/kernel/json-integrity.ts";
 import { sameOrderedValues } from "../../src/kernel/ordered.ts";
 import {
@@ -440,6 +440,17 @@ export function clearVerifyS1StructureCache(): void {
 // Metadata cannot certify bytes from another verification or candidate root.
 type ManifestFileContent = { bytes: Uint8Array; text?: string };
 type ManifestFileContents = Map<string, ManifestFileContent>;
+type CandidateArchitectureDecisions = Readonly<{ decisions: ArchitectureModuleDecisions; paths: ReadonlySet<string>; manifest: ArchitectureManifest }>;
+
+/** One validated family over this verification's existing safe byte cache. */
+function candidateArchitectureDecisions(root: string, paths: readonly string[], contents: ManifestFileContents): CandidateArchitectureDecisions {
+  const census = architectureCensusPaths(paths);
+  const sources = architectureModuleDecisionSources(census, (path) => cachedReadFileText(root, path, contents) ?? null);
+  const family = readArchitectureModuleDecisionFamily(sources);
+  const manifest = architectureManifestOf(census, family.decisions.entries, family.decisions.defaults);
+  return { decisions: family.decisions, paths: new Set(sources.map((source) => source.path)), manifest };
+}
+
 
 function cachedReadFileText(root: string, path: string, contents: ManifestFileContents): string | undefined {
   let content = contents.get(path);
@@ -488,8 +499,19 @@ export function verifyS1Structure(candidateRoot: string): S1Verification {
     s1VerificationCache.set(manifest.hash, filesystemCached);
     return filesystemCached;
   }
+  let architectureRegistry: CandidateArchitectureDecisions | undefined;
+  try {
+    architectureRegistry = candidateArchitectureDecisions(root, manifest.paths, contents);
+  } catch (error) {
+    if (!(error instanceof InputError) ||
+      error.code !== "architecture_modules_invalid" && error.code !== "architecture_module_unclassified") throw error;
+    violations.push("architecture-module-registration-drift");
+  }
+  // Invalid decisions grant neither effect permissions nor historical-data
+  // projection, and never reach the factory's module lookup.
+  const architectureDecisions = architectureRegistry?.decisions ?? { defaults: [], entries: [] };
   verifyArtifactAdmission({ root, paths: manifest.paths }, violations);
-  verifyStandaloneProductBoundary(root, manifest.paths, violations, contents);
+  verifyStandaloneProductBoundary(root, manifest.paths, violations, contents, architectureDecisions, architectureRegistry?.paths ?? new Set());
   verifyEvidenceGraphAuthority(root, manifest.paths, violations, contents);
   verifyUniversalPolicyArchitecture(root, manifest.paths, violations);
   verifyAdditionalRootPolicyAuthorities(root, violations);
@@ -497,12 +519,12 @@ export function verifyS1Structure(candidateRoot: string): S1Verification {
   verifyConfigContract(root, violations);
   verifyConfigurationSurface(root, manifest.paths, violations);
   verifySourceManifest(manifest.paths, violations);
-  verifyArchitecture(root, manifest.paths, violations, contents);
+  verifyArchitecture(root, violations, contents, architectureRegistry?.manifest);
   verifyTrustedBootstrapSurface(root, manifest.paths, violations);
-  verifyPackageAndLock(root, violations);
-  verifyProductionGraph(root, violations);
+  verifyPackageAndLock(root, violations, architectureDecisions);
+  verifyProductionGraph(root, violations, contents, architectureRegistry?.manifest);
   verifyStaticConfigurationSources(root, violations);
-  verifyNoProductionEffects(root, violations);
+  verifyNoProductionEffects(root, violations, architectureDecisions);
   const requirementsRegistry = verifyRequirementsRegistry(root, manifest.paths, violations);
   try {
     loadTestInventory(root);
@@ -565,13 +587,17 @@ function cacheS1Verification(manifestHash: string, result: S1Verification): void
   writeS1FilesystemCache(manifestHash, result);
 }
 
-function verifyArchitecture(root: string, paths: readonly string[], violations: string[], contents: ManifestFileContents): void {
-  const sources = paths
-    // The census's own rules (`architectureSourcePaths`): an experiment-excluded path is not a module.
-    .filter((path) => ARCHITECTURE_MANIFEST.sourceRoots.some((prefix) => path.startsWith(prefix)) &&
-      ARCHITECTURE_SOURCE_EXTENSIONS.some((extension) => path.endsWith(extension)) &&
-      !isTransientSourcePath(path) && !shouldExcludeExperiment(path))
-    .map((path) => {
+/** Apply the existing candidate source-census rules to the same cached population. */
+function architectureCensusPaths(paths: readonly string[]): readonly string[] {
+  return paths.filter((path) => ARCHITECTURE_MANIFEST.sourceRoots.some((prefix) => path.startsWith(prefix)) &&
+    ARCHITECTURE_SOURCE_EXTENSIONS.some((extension) => path.endsWith(extension)) &&
+    !isTransientSourcePath(path) && !shouldExcludeExperiment(path));
+}
+
+function verifyArchitecture(root: string, violations: string[], contents: ManifestFileContents, manifest: ArchitectureManifest | undefined): void {
+  if (manifest === undefined) return;
+  const sources = manifest.modules
+    .map(({ path }) => {
       const source = cachedReadFileText(root, path, contents);
       if (source === undefined) {
         violations.push(`architecture-source-unreadable:${path}`);
@@ -581,12 +607,8 @@ function verifyArchitecture(root: string, paths: readonly string[], violations: 
     })
     .filter((entry): entry is { path: string; source: string } => entry !== undefined);
   const externalCommandSources = readExternalCommandSources(root, ARCHITECTURE_MANIFEST, violations);
-  // The manifest of exactly the sources judged: the census is the candidate's own source list.
-  violations.push(...verifyArchitectureSources(
-    sources,
-    architectureManifestOf(sources.map((entry) => entry.path)),
-    externalCommandSources,
-  ).violations);
+  // Both graph consumers share the one classified candidate manifest and safe byte cache.
+  violations.push(...verifyArchitectureSources(sources, manifest, externalCommandSources).violations);
 }
 
 function isTransientSourcePath(path: string): boolean {
@@ -1014,6 +1036,8 @@ function verifyStandaloneProductBoundary(
   paths: readonly string[],
   violations: string[],
   contents: ManifestFileContents,
+  registry: ArchitectureModuleDecisions,
+  registryPaths: ReadonlySet<string>,
 ): void {
   const candidateRootPolicy = readSafeCandidateText(
     root,
@@ -1066,10 +1090,10 @@ function verifyStandaloneProductBoundary(
       if (isGovernedTypeScriptPath(path)) {
         verifyGovernedTypeScriptSource(
           path,
-          architectureRegistryProductBoundaryProjection(path, source),
+          architectureRegistryProductBoundaryProjection(path, source, registry, registryPaths),
           violations,
           path.startsWith("src/"),
-          allowedEffectIdentifiersForPath(path),
+          allowedEffectIdentifiersForPath(path, registry),
         );
       }
       continue;
@@ -1086,9 +1110,9 @@ function verifyStandaloneProductBoundary(
   }
 }
 
-function allowedEffectIdentifiersForPath(path: string): ReadonlySet<string> {
+function allowedEffectIdentifiersForPath(path: string, decisions: ArchitectureModuleDecisions): ReadonlySet<string> {
   // A module's effects are a decision: a module with none recorded has none.
-  const module = { effects: ARCHITECTURE_MODULES.find((entry) => entry.path === path)?.effects ?? [] };
+  const module = { effects: decisions.entries.find((entry) => entry.path === path)?.effects ?? [] };
   const allowed = new Set<string>();
   if (module.effects.includes("filesystem-write")) {
     for (const api of FILESYSTEM_WRITE_APIS) allowed.add(api);
@@ -1111,16 +1135,16 @@ function allowedEffectIdentifiersForPath(path: string): ReadonlySet<string> {
   return allowed;
 }
 
-function architectureRegistryProductBoundaryProjection(path: string, source: string): string {
-  if (path !== ARCHITECTURE_MODULES_PATH) return source;
+function architectureRegistryProductBoundaryProjection(path: string, source: string, decisions: ArchitectureModuleDecisions, registryPaths: ReadonlySet<string>): string {
+  if (!registryPaths.has(path)) return source;
   let projected = source;
   // The decisions name registered historical research sources by path (a module line), by folder (a folder
   // default), and by the values a research module's own line carries (its id, owner, responsibilities):
   // each is the registry's own reference to a registered research source, never product content.
   const stringsOf = (value: unknown): readonly string[] =>
     typeof value === "string" ? [value] : Array.isArray(value) ? value.flatMap(stringsOf) : isPlainObject(value) ? Object.values(value).flatMap(stringsOf) : [];
-  const researchModules = ARCHITECTURE_MODULES.filter((module) => isHistoricalResearchEvidencePath(module.path));
-  const researchFolders = ARCHITECTURE_DIRECTORY_DEFAULTS.filter((entry) => isHistoricalResearchEvidencePath(entry.directory));
+  const researchModules = decisions.entries.filter((module) => isHistoricalResearchEvidencePath(module.path));
+  const researchFolders = decisions.defaults.filter((entry) => isHistoricalResearchEvidencePath(entry.directory));
   const allowedReferences = [...new Set([...researchModules.flatMap(stringsOf), ...researchFolders.flatMap(stringsOf)])]
     .filter((reference) => containsExternalApplicationReference(reference));
   for (const reference of allowedReferences) {
@@ -1866,7 +1890,7 @@ function verifyTrustedBootstrapSurface(root: string, paths: readonly string[], v
   }
 }
 
-function verifyPackageAndLock(root: string, violations: string[]): void {
+function verifyPackageAndLock(root: string, violations: string[], decisions: ArchitectureModuleDecisions): void {
   const packageDocument = parseJson(join(root, "package.json"), violations);
   const lockDocument = parseJson(join(root, "package-lock.json"), violations);
   if (!isPlainObject(packageDocument) || !isPlainObject(lockDocument)) return;
@@ -1912,7 +1936,7 @@ function verifyPackageAndLock(root: string, violations: string[]): void {
   if (!isPlainObject(packageDocument.scripts) || canonicalHash(packageDocument.scripts) !== canonicalHash(expectedScripts)) {
     violations.push("package-script-surface");
   }
-  verifyPackageCompositionRoots(packageDocument, violations);
+  verifyPackageCompositionRoots(packageDocument, violations, decisions);
   if (packageDocument.name !== "bridlewise" || packageDocument.version !== "0.1.0" ||
     packageDocument.private !== true || packageDocument.type !== "module" ||
     !isPlainObject(packageDocument.engines) || packageDocument.engines.node !== ">=24.18.0 <25.0.0") {
@@ -1973,6 +1997,7 @@ function verifyPackageAndLock(root: string, violations: string[]): void {
 function verifyPackageCompositionRoots(
   packageDocument: Readonly<Record<string, unknown>>,
   violations: string[],
+  decisions: ArchitectureModuleDecisions,
 ): void {
   const commandPaths = new Set<string>();
   if (isPlainObject(packageDocument.scripts)) {
@@ -1987,13 +2012,15 @@ function verifyPackageCompositionRoots(
     commandPaths.add(packageDocument.exports["."].replace(/^\.\//u, ""));
   }
   // A composition root is a decision: the modules whose decision declares the role.
-  const compositionRoots = new Set(ARCHITECTURE_MODULES.filter((module) => module.compositionRoot === true).map((module) => module.path));
+  const compositionRoots = new Set(decisions.entries.filter((module) => module.compositionRoot === true).map((module) => module.path));
   for (const path of commandPaths) {
     if (!compositionRoots.has(path)) violations.push(`architecture-package-command-root-unregistered:${path}`);
   }
 }
 
-function verifyProductionGraph(root: string, violations: string[]): void {
+function verifyProductionGraph(root: string, violations: string[], contents: ManifestFileContents, manifest: ArchitectureManifest | undefined): void {
+  // A refused family grants no manifest to either production-graph oracle.
+  if (manifest === undefined) return;
   const entry = join(root, "src", "cli.ts");
   const visited = new Set<string>();
   const pending = [entry];
@@ -2001,10 +2028,8 @@ function verifyProductionGraph(root: string, violations: string[]): void {
     const path = pending.pop()!;
     if (visited.has(path)) continue;
     visited.add(path);
-    let source: string;
-    try {
-      source = readFileSync(path, "utf8");
-    } catch {
+    const source = cachedReadFileText(root, relative(root, path).split(sep).join("/"), contents);
+    if (source === undefined) {
       violations.push(`production-import-unreadable:${relative(root, path)}`);
       continue;
     }
@@ -2014,7 +2039,7 @@ function verifyProductionGraph(root: string, violations: string[]): void {
     }
   }
   const reached = [...visited].map((path) => relative(join(root, "src"), path).split(sep).join("/")).toSorted();
-  if (!sameOrderedValues(reached, [...registeredRuntimeProductionSourceFiles(root)].toSorted())) {
+  if (!sameOrderedValues(reached, [...registeredRuntimeProductionSourceFiles(root, manifest, contents)].toSorted())) {
     violations.push("production-graph-incomplete-or-extra");
   }
 }
@@ -2067,7 +2092,7 @@ function verifyStaticConfigurationSources(root: string, violations: string[]): v
   }
 }
 
-function verifyNoProductionEffects(root: string, violations: string[]): void {
+function verifyNoProductionEffects(root: string, violations: string[], decisions: ArchitectureModuleDecisions): void {
   for (const name of topLevelSourceFiles(root)) {
     const path = join(root, "src", name);
     let source: string;
@@ -2077,7 +2102,7 @@ function verifyNoProductionEffects(root: string, violations: string[]): void {
       continue;
     }
     const tokens = tokenize(source, path);
-    const allowedIds = allowedEffectIdentifiersForPath(`src/${name}`);
+    const allowedIds = allowedEffectIdentifiersForPath(`src/${name}`, decisions);
     const forbidden = [...new Set(
       tokens
         .filter((token, index) =>
@@ -2275,8 +2300,7 @@ function sameRecord(left: Record<string, string> | undefined, right: Record<stri
  * analyzer (babel) — the independent oracle of the lexical walk in
  * {@link verifyProductionGraph}.
  */
-function registeredRuntimeProductionSourceFiles(root: string): readonly string[] {
-  const manifest = repositoryArchitectureManifest(root);
+function registeredRuntimeProductionSourceFiles(root: string, manifest: ArchitectureManifest, contents: ManifestFileContents): readonly string[] {
   const moduleByPath = new Map(manifest.modules.map((module) => [module.path, module]));
   const pending = [...manifest.compositionRoots.runtime];
   const reached = new Set<string>();
@@ -2291,7 +2315,9 @@ function registeredRuntimeProductionSourceFiles(root: string): readonly string[]
     // architecture verifier the second (`architecture-source-parse`).
     let dependencies: readonly string[];
     try {
-      dependencies = analyzeArchitectureSource(path, readFileSync(join(root, path), "utf8")).dependencies;
+      const source = cachedReadFileText(root, path, contents);
+      if (source === undefined) continue;
+      dependencies = analyzeArchitectureSource(path, source).dependencies;
     } catch {
       continue;
     }

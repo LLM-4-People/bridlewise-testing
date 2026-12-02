@@ -16,13 +16,13 @@ import { DECISION_INDEX, FRONT_DOOR_GENERATOR, ROADMAP_PAGE, SERVICE_WORKER_DIGE
 import { frontDoorInput } from "./messaging.ts";
 import { collectTestResults, readTestExecutionConfig, writeTestResultCollection, type TestResultCollection } from "./test-result-collector.ts";
 import { generateModuleRegistrarReport, type ModuleRegistrarReport } from "./module-registrar.ts";
-import { ARCHITECTURE_MODULES_PATH } from "./architecture-module-entries.ts";
+import { ARCHITECTURE_MODULES_PATH, architectureModuleDecisionSources } from "./architecture-module-entries.ts";
 import { ARCHITECTURE_MANIFEST } from "../architecture-manifest.ts";
 import {
   externalCommandSourceFinding,
   PUBLISHED_EXTERNAL_COMMAND_POPULATION_SHA256,
 } from "../kernel/architecture-external-commands.ts";
-import { readExternalCommandSources, repositoryArchitectureManifest, verifyExternalCommands } from "../../scripts/verification/architecture.ts";
+import { architectureSourcePaths, readExternalCommandSources, repositoryArchitectureManifest, verifyExternalCommands } from "../../scripts/verification/architecture.ts";
 import { currentConfigContractArtifact, generateAutoGeneratorReport, type AutoGeneratorReport } from "./auto-generator.ts";
 import {
   generatedOutputPaths,
@@ -1606,8 +1606,16 @@ export async function harnessSync(
   options: Readonly<{ withBundle?: boolean; prune?: readonly string[]; onProgress?: (message: string) => void }> = {},
 ): Promise<HarnessCommandResult<HarnessSyncOutput>> {
   const repositoryRoot = repositoryToplevel(root, "directory") ?? resolve(root, "..");
-  const outputs = [...generatedOutputPaths()];
-  const fingerprint = (): ReadonlyMap<string, string> => new Map(outputs.map((path) => {
+  // The registrar may activate physical decision leaves in its subprocess.
+  // A loaded module namespace stays cached: observe the current family from
+  // the same source census as registration for every convergence fingerprint.
+  const outputPaths = (): readonly string[] => [...new Set([
+    ...generatedOutputPaths(),
+    ...architectureModuleDecisionSources(architectureSourcePaths(root), (path) => readFileSync(join(root, path), "utf8"))
+      .map((source) => `engine/${source.path}`),
+  ])].toSorted();
+  const outputs = outputPaths();
+  const fingerprint = (): ReadonlyMap<string, string> => new Map(outputPaths().map((path) => {
     const absolute = join(repositoryRoot, path);
     return [path, existsSync(absolute) ? sha256(readFileSync(absolute)) : "absent"] as const;
   }));
