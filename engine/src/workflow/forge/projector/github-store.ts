@@ -35,9 +35,12 @@
  *     its `blockedBy` the issue dependencies, its `pinned` the repository's
  *     pinned issues; another person's issue in a relation is spelled
  *     `#<number>`, which no key ever is, so it always differs from D.
- *     Its `labels` are names the projector never creates or claims: every
- *     label is declared in `docs/community/labels.json` and applied by
- *     `harness forge apply`. GitHub would create a missing label it is asked
+ *     Its projected `labels` are only the tracker's lane assignments, derived
+ *     from `TRACKER_LANES`. Other assignments, including writer-lane labels,
+ *     are GitHub-owned: reads exclude them and updates use named removal and
+ *     additive assignment, never replacement of the complete label array.
+ *     Label definitions are declared in `docs/community/labels.json` and applied
+ *     by `harness forge apply`. GitHub would create a missing label it is asked
  *     to put on an issue, so the store refuses that write typed
  *     (`projection_label_missing`) and sends each name as GitHub spells it
  *     (its names are case-insensitive). An adoption is refused typed when the
@@ -53,10 +56,11 @@
  */
 import { HarnessError } from "../../../kernel/errors.ts";
 import { compareUtf8Bytes } from "../../../kernel/ordered.ts";
+import { TRACKER_LANES } from "../../failure-owners.ts";
 import type { ForgeClient } from "../port.ts";
 import { FORGE_APPS } from "../app-registry.ts";
 import { repositoryPath } from "../repository-reads.ts";
-import { FIELD_PHASES, findItemMarker, generatedRegion, regionBody, type Fields, type Json, type ProjectionClass } from "./model.ts";
+import { FIELD_PHASES, findItemMarker, generatedRegion, laneLabel, regionBody, type Fields, type Json, type ProjectionClass } from "./model.ts";
 import type { Adoptions, LiveObject, ProjectionStore, ProjectionWrite } from "./store.ts";
 
 export type GithubStoreOptions = Readonly<{
@@ -72,6 +76,8 @@ const PAGE_SIZE = 100;
 const MILESTONE_TITLE = /^([A-Z][A-Z0-9-]*) · /u;
 /** The login GitHub gives the publisher App's installation: the one author whose issues and milestones are the projector's. */
 const PROJECTOR_LOGIN = `${FORGE_APPS.publisher.name}[bot]`;
+/** Only the tracker's lane labels belong to this projection; writer lanes and other labels are GitHub-owned. */
+const TRACKER_LABELS = new Set(Object.keys(TRACKER_LANES).map(laneLabel));
 
 /** The relations and the pin of every issue, a page at a time. */
 const RELATIONS_QUERY = `query($owner: String!, $name: String!, $cursor: String) {
@@ -198,7 +204,7 @@ export function githubProjectionStore(client: ForgeClient, options: GithubStoreO
         title: issue.title,
         block,
         type: issue.type?.name ?? null,
-        labels: issue.labels.map((label) => (typeof label === "string" ? label : label.name).toLowerCase()).sort(compareUtf8Bytes),
+        labels: issue.labels.map((label) => (typeof label === "string" ? label : label.name).toLowerCase()).filter((label) => TRACKER_LABELS.has(label)).sort(compareUtf8Bytes),
         milestone: issue.milestone === null ? null : keyOfMilestone.get(issue.milestone.number) ?? `%${String(issue.milestone.number)}`,
         parent: facts.parent === null ? null : spell(facts.parent),
         blockedBy: facts.blockedBy.map(spell).sort(compareUtf8Bytes),
@@ -221,10 +227,27 @@ export function githubProjectionStore(client: ForgeClient, options: GithubStoreO
 
   /** Each label as GitHub spells it; one that does not exist is refused, never created by the issue write (labels.json and `forge apply` own them). */
   function existingLabels(value: Json, key: string): readonly string[] {
-    const wanted = (value as readonly Json[]).map(String);
+    if (!Array.isArray(value) || !value.every((name) => typeof name === "string")) refuse("projection_label_invalid", `issue/${key}'s labels must be an array of names`);
+    const wanted = [...new Set((value as readonly string[]).map((name) => name.toLowerCase()))];
+    const unowned = wanted.filter((name) => !TRACKER_LABELS.has(name));
+    if (unowned.length > 0) refuse("projection_label_unowned", `issue/${key} cannot project GitHub-owned labels: ${unowned.join(", ")}`);
     const missing = wanted.filter((name) => !labelNames.has(name.toLowerCase()));
     if (missing.length > 0) refuse("projection_label_missing", `issue/${key} carries ${missing.join(", ")}, which ${options.repository} does not have: declare it in docs/community/labels.json and run harness forge apply (the projector creates no label)`);
     return wanted.map((name) => labelNames.get(name.toLowerCase())!);
+  }
+
+  /** Reconcile only our lane assignments. Named removals and additive writes cannot replace a concurrent foreign-label edit. */
+  async function writeIssueLabels(number: number, wanted: readonly string[]): Promise<void> {
+    const path = `issues/${String(number)}/labels`;
+    const current = await list<RestLabel>(path);
+    const wantedNames = new Set(wanted.map((name) => name.toLowerCase()));
+    for (const label of current) {
+      const name = label.name.toLowerCase();
+      if (TRACKER_LABELS.has(name) && !wantedNames.has(name)) await client.rest({ method: "DELETE", path: `${base}/${path}/${encodeURIComponent(label.name)}` });
+    }
+    const present = new Set(current.map((label) => label.name.toLowerCase()));
+    const added = wanted.filter((name) => !present.has(name.toLowerCase()));
+    if (added.length > 0) await client.rest({ method: "POST", path: `${base}/${path}`, body: { labels: added } });
   }
 
   async function writeMilestone(write: ProjectionWrite): Promise<void> {
@@ -267,11 +290,15 @@ export function githubProjectionStore(client: ForgeClient, options: GithubStoreO
     }
     const facts = issueFacts(write.key);
     const own = issueBody(write.key, write.fields, facts.above);
+    const labels = own.labels as readonly string[] | undefined;
+    // PATCH replaces GitHub's entire label array. Keep label reconciliation on its additive/named endpoints instead.
+    delete own.labels;
     if ("block" in write.fields) regionWritten.add(write.key);
     if (Object.keys(own).length > 0) {
       const updated = await client.rest<RestIssue>({ method: "PATCH", path: `${base}/issues/${String(facts.number)}`, body: own });
       facts.body = updated.data.body ?? facts.body;
     }
+    if (labels !== undefined) await writeIssueLabels(facts.number, labels);
     if ("parent" in write.fields) {
       const parent = write.fields.parent;
       if (parent === null) {

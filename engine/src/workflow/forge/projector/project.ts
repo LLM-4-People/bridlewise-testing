@@ -67,7 +67,8 @@ function itemIssue(item: InputItem, status: ItemStatus, input: ProjectionInput):
     key: item.id,
     ...(adopted === null ? {} : { adopt: Number(adopted[1]) }),
     fields: {
-      title: item.title ?? item.id,
+      // An adopted face keeps its reporter's title unless its record explicitly owns one.
+      ...(adopted !== null && item.title === null ? {} : { title: item.title ?? item.id }),
       block: itemBlock(item, status, input),
       type: item.type,
       labels: item.lane === null ? [] : [laneLabel(item.lane)],
