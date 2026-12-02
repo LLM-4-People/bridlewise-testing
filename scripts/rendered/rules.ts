@@ -390,9 +390,20 @@ type TokenInput = Readonly<{
   ownPalette: readonly string[];
 }>;
 
+type ResolvedTokenInput = Pick<TokenInput, "themes" | "durations">;
+let previousTokenInput: { css: string; surface: Surface; values: ResolvedTokenInput } | undefined;
+
 function ownerTokenInput(scope: Scope): TokenInput {
-  const owner = readTokenOwner(readFileSync(TOKENS_PATH, "utf8"));
-  const selectors = scope.surface === "site" ? SITE_THEME_SELECTORS : TOKEN_THEMES;
+  const css = readFileSync(TOKENS_PATH, "utf8");
+  if (previousTokenInput?.css !== css || previousTokenInput.surface !== scope.surface) {
+    previousTokenInput = { css, surface: scope.surface, values: resolveOwnerTokenInput(css, scope.surface) };
+  }
+  return { ...structuredClone(previousTokenInput.values), ownPalette: [...PALETTE_BURN_DOWN.keys()] };
+}
+
+function resolveOwnerTokenInput(css: string, surface: Surface): ResolvedTokenInput {
+  const owner = readTokenOwner(css);
+  const selectors = surface === "site" ? SITE_THEME_SELECTORS : TOKEN_THEMES;
   const themes = [...THEMES]
     .map((theme) => {
       const colours: string[] = [];
@@ -425,7 +436,7 @@ function ownerTokenInput(scope: Scope): TokenInput {
       }
     }
   }
-  return { themes, durations: [...durations], ownPalette: [...PALETTE_BURN_DOWN.keys()] };
+  return { themes, durations: [...durations] };
 }
 
 /**
@@ -455,6 +466,16 @@ function judgeTokenColours(args: { input: TokenInput; surface: Surface; top: boo
   };
   const allowed = [...theme.colours, "rgba(0, 0, 0, 0)"].map(paint);
   const near = (a: readonly number[], b: readonly number[]): boolean => (a[3]! === 0 && b[3]! === 0) || a.every((channel, index) => Math.abs(channel - b[index]!) <= 2);
+  // At this frame and moment the same computed colour paints the same pixel.
+  const allowedValues = new Map<string, boolean>();
+  const isAllowed = (value: string): boolean => {
+    const known = allowedValues.get(value);
+    if (known !== undefined) return known;
+    const painted = paint(value);
+    const matches = allowed.some((colour) => near(colour, painted));
+    allowedValues.set(value, matches);
+    return matches;
+  };
   const shapes = new Set(["rect", "circle", "ellipse", "path", "polygon", "polyline", "text", "tspan"]);
   const off = new Map<string, string[]>();
   // Every colour an animation names in its keyframes is judged, whatever its
@@ -493,7 +514,7 @@ function judgeTokenColours(args: { input: TokenInput; surface: Surface; top: boo
               probe.style.setProperty("color", value);
               const resolved = getComputedStyle(probe).color;
               probe.remove();
-              if (!allowed.some((colour) => near(colour, paint(resolved)))) offInKeyframes.push(`${property} ${value} in a keyframe of an animation on ${kit.describe(element)}`);
+              if (!isAllowed(resolved)) offInKeyframes.push(`${property} ${value} in a keyframe of an animation on ${kit.describe(element)}`);
             }
           }
         }
@@ -506,8 +527,7 @@ function judgeTokenColours(args: { input: TokenInput; surface: Surface; top: boo
   const note = (what: string, value: string, element: Element): void => {
     if (value === "" || value === "none" || value.startsWith("url(")) return;
     if (inFlight(element).has(what) || inFlight(element).has("all")) return;
-    const painted = paint(value);
-    if (allowed.some((colour) => near(colour, painted))) return;
+    if (isAllowed(value)) return;
     const key = `${what} ${value}`;
     const seen = off.get(key) ?? [];
     if (seen.length < 3) seen.push(kit.describe(element));

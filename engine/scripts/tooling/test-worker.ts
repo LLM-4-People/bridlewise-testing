@@ -26,7 +26,8 @@ import {
 } from "../../src/workflow/test-result-collector.ts";
 import { TEST_RUN_HISTORY_PATH } from "../../src/shared/run-history.ts";
 import { isEntryPoint } from "../../src/runtime/cli-debug.ts";
-import { ARCHITECTURE_MODULES_PATH } from "../../src/workflow/architecture-module-entries.ts";
+import * as architectureModuleDecisions from "../../src/architecture-modules.ts";
+import { architectureModuleDecisionPaths } from "../../src/workflow/architecture-module-entries.ts";
 import { thinHeadroom } from "./test-cpu-class.ts";
 
 type WorkerMode = "test" | "check";
@@ -41,7 +42,7 @@ type WorkerMode = "test" | "check";
 const RUNNER_WRITTEN_PATHS = deepFreeze([
   VERIFICATION_PATHS.testInventory,
   "src/root-policy.ts",
-  ARCHITECTURE_MODULES_PATH,
+  ...architectureModuleDecisionPaths({ ...architectureModuleDecisions }),
   "traceability/test-surface-dispositions.json",
   ".bridlewise/state/test-results/latest-collection.json",
   ".bridlewise/state/test-results/latest-summary.json",
