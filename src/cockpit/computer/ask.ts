@@ -31,8 +31,18 @@ import { read, readKey } from "../../data/broker.ts";
 import { ClientError } from "../../data/errors.ts";
 import { serverAsOfFor } from "../../state/lens.ts";
 import { requestShellView } from "../shell/view-request.ts";
-import type { HybridSearchResult } from "../../../engine/src/intelligence/symbol-search.ts";
 import type { ComputedFinding } from "./findings.ts";
+
+/** The read-only fields this surface consumes from the code.search block. */
+type IndexedSymbolAnswer = Readonly<{
+  results: readonly Readonly<{
+    filePath: string;
+    symbol: Readonly<{ name: string; location: Readonly<{ line: number }> }>;
+  }>[];
+  queryClass: string;
+  biasDetected: boolean;
+  sealFired: boolean;
+}>;
 
 type AskableQuestionDefinition = Readonly<{
   id: string;
@@ -175,15 +185,13 @@ export async function runAsk(
   switch (question.id) {
     case "symbols": {
       const q = args.join(" ");
-      const { data, asOf } = await readAnswered<HybridSearchResult>(question.blockId, { path: projectPath, q });
+      const { data, asOf } = await readAnswered<IndexedSymbolAnswer>(question.blockId, { path: projectPath, q });
       if (!Array.isArray(data.results)) {
         throw new ClientError("malformed_envelope", "Symbol search did not return a ranked result list — no answer can be shown");
       }
       const results = data.results;
       const first = results[0];
-      const limit = data.sealFired
-        ? "ranking stopped early; results are limited to indexed code"
-        : "results may be capped and are limited to indexed code";
+      const limit = "results may be capped and are limited to indexed code";
       const sentence = first === undefined
         ? `No indexed symbol matches returned for “${q}” — ${limit}`
         : `${results.length} indexed ${results.length === 1 ? "match" : "matches"} returned for “${q}” — first: ${first.symbol.name} at ${first.filePath}:${first.symbol.location.line}; ${limit}`;
@@ -195,7 +203,7 @@ export async function runAsk(
         sentence,
         derivation: {
           kind: "measured",
-          method: `used the existing index's ${data.queryClass}-query ranking and kept its returned order; these are candidate matches, not proof of runtime behavior${data.biasDetected ? "; the ranker reported possible bias" : ""}${data.sealFired ? "; ranking stopped early" : ""}`,
+          method: `used the existing index's ${data.queryClass}-query ranking and kept its returned order; these are candidate matches, not proof of runtime behavior${data.biasDetected ? "; the ranker reported possible bias" : ""}${data.sealFired ? "; the top result met the ranker's confidence threshold" : ""}`,
           steps: [{ source: "indexed symbol matches returned", sourceId: question.blockId, count: results.length }],
           asOf,
         },

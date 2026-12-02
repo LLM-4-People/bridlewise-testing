@@ -102,7 +102,7 @@ describe("runtime validator — assertDerivation", () => {
     const unknown = { ...good, kind: "forecast" } as unknown as Derivation;
     expect(() => assertDerivation(unknown, "a sentence")).toThrow(/meaning/);
     const contradictory = { ...good, kind: "measured", window: "last 10 runs" } as unknown as Derivation;
-    expect(() => assertDerivation(contradictory, "projection from last 10 runs")).toThrow(/measured.*window/);
+    expect(() => assertDerivation(contradictory, "projection from last 10 runs")).toThrow("declares measured data but carries a projection window");
   });
 });
 

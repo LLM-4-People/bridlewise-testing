@@ -2,6 +2,7 @@ import { defineConfig, devices } from "@playwright/test";
 
 import { assertSpecPatternsAreLive } from "./tests/helpers/playwright-liveness.ts";
 import { armPlaywrightRun } from "./tests/setup/real-database-refusal.ts";
+import { randomUuid } from "./engine/src/kernel/integrity.ts";
 
 /**
  * The spec trees this project runs under Playwright, as DATA.
@@ -36,6 +37,13 @@ assertSpecPatternsAreLive("playwright.config.ts", TEST_DIR, SPEC_TREES, import.m
 // database, and the API server this run starts keeps its databases in the
 // run's own folder. A server it would REUSE is judged by the global setup.
 const API_SERVER_STATE = armPlaywrightRun(import.meta.dirname);
+// The owned API database and every worker use the same ephemeral seed.
+// Worker retries log in through the real auth door instead of registering
+// another first user after registration has closed.
+if (process.env.TEST_WORKER_INDEX === undefined) {
+  process.env.HARNESS_WEB_AUTH_USERNAME = `browser-${randomUuid()}`;
+  process.env.HARNESS_WEB_AUTH_PASSWORD = randomUuid();
+}
 
 export default defineConfig({
   testDir: TEST_DIR,
@@ -81,7 +89,11 @@ export default defineConfig({
       url: "http://127.0.0.1:5174/api/health",
       reuseExistingServer: !process.env.CI,
       timeout: 30_000,
-      env: { ...API_SERVER_STATE },
+      env: {
+        ...API_SERVER_STATE,
+        HARNESS_WEB_AUTH_USERNAME: process.env.HARNESS_WEB_AUTH_USERNAME!,
+        HARNESS_WEB_AUTH_PASSWORD: process.env.HARNESS_WEB_AUTH_PASSWORD!,
+      },
     },
   ],
 });

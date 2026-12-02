@@ -171,16 +171,21 @@ describe("indexed symbol questions use the existing finding and editor doors", (
   test("zero results mean no returned indexed matches, not absent code", async () => {
     serveSearch({ ...SEARCH, results: [] });
     const computed = await askForSymbols();
-    expect(computed.sentence).toMatch(/no indexed.*returned/i);
+    expect(computed.sentence).toContain("No indexed symbol matches returned");
     expect(computed.sentence).toMatch(/limited|indexed code/i);
     expect(computed.verbs).toEqual([]);
     expect(computed.derivation.steps[0]?.count).toBe(0);
   });
 
-  test("preserves an early-stopped ranking's limit instead of calling it complete", async () => {
+  test("a confidence signal preserves the complete returned ranking", async () => {
     serveSearch({ ...SEARCH, sealFired: true, biasDetected: true });
     const computed = await askForSymbols();
-    expect(computed.sentence).toMatch(/stopped early/i);
+    expect(computed.sentence).not.toContain("stopped early");
+    expect(computed.derivation.method).toContain("confidence threshold");
+    expect(computed.verbs?.map((verb) => verb.label)).toEqual([
+      "open zetaHandler — src/zeta.ts:17",
+      "open alphaHandler — src/alpha.ts:8",
+    ]);
     expect(computed.derivation.method).toMatch(/bias/i);
   });
 

@@ -11,20 +11,26 @@
  *   3. the harness itself catches an injected late mount (mutation test —
  *      a weakened observer goes red here).
  *
- * The reveal path needs an authenticated session; this spec must not plant
- * credentials in the shared dev DB, so the API is route-mocked with the
- * real response SHAPES. Honest scope: this guard tests the SHELL'S reveal
- * discipline, not data honesty (the probes' realness is covered by the
- * unmocked signed-out spec below + the jsdom suite). MANUAL STEP: on a
- * real session, load /, sign in, watch one boot with DevTools
- * "Layout Shift Regions" on — nothing may flash after the reveal.
+ * The layout guards use route fixtures. The final symbol interaction uses
+ * the real API, its runner-owned test database and a disposable project to
+ * cover the index, ranking and Editor path independently of those fixtures.
  */
 import { expect, test, type Page } from "@playwright/test";
+import { cpSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createOwnedTemporaryDirectory, ensurePrivateStateDirectory, removeOwnedTemporaryDirectory } from "../../../engine/src/filesystem/private-state.ts";
+import { temporaryRootKeepOutRefusal } from "../../../engine/src/filesystem/temporary-root.ts";
+import { userCacheFolder } from "../../../engine/src/filesystem/user-folders.ts";
+import { PRODUCT_NAME } from "../../../engine/src/kernel/product-identity.ts";
 import { packSpectrum } from "../../../server/blocks/spectrum.ts";
+import { CSRF_CUSTOM_HEADER } from "../../../shared/constants.ts";
 import { MICRO_SWEEP_BINS } from "../../../src/cockpit/rooms/switch-config.ts";
 
 const COCKPIT_URL = "/";
 const IDLE_WINDOW_MS = 700;
+// Real login requests must never enter a retry trace; fixture tests retain theirs.
+const authenticatedTest = test.extend({ trace: "off" });
 
 async function mockWarmSignedInApi(page: Page): Promise<void> {
   await page.route("**/api/**", async (route) => {
@@ -325,5 +331,96 @@ test.describe("cockpit-boot-owner (browser)", () => {
       { path: absolutePath, root: project.path, what: "probe" },
       { path: absolutePath, root: project.path, what: null },
     ]);
+  });
+
+  authenticatedTest("a real indexed symbol question opens the matching project file", async ({ page }) => {
+    // No route fixtures: every response comes from this run's real server.
+    const health = await page.request.get("/api/health");
+    expect(health.status()).toBe(200);
+    expect((await health.json()).database).toBe("test");
+    const headers = { [CSRF_CUSTOM_HEADER]: "1" };
+    const username = process.env.HARNESS_WEB_AUTH_USERNAME;
+    const password = process.env.HARNESS_WEB_AUTH_PASSWORD;
+    if (username === undefined || password === undefined) throw new Error("the browser runner's ephemeral auth seed is absent");
+    const login = await page.request.post("/api/auth/login", {
+      headers,
+      data: { username, password },
+    });
+    expect(login.status()).toBe(200);
+
+    const scratchParent = join(userCacheFolder(), `${PRODUCT_NAME}-tmp`, "browser-symbol-projects");
+    expect(temporaryRootKeepOutRefusal(fileURLToPath(new URL("../../../engine/", import.meta.url)), scratchParent)).toBeUndefined();
+    const projectPath = createOwnedTemporaryDirectory(ensurePrivateStateDirectory(scratchParent), "project-");
+    let projectId: string | undefined;
+    try {
+      cpSync(fileURLToPath(new URL("../../../engine/test/fixtures/eval-projects/ts-utils/", import.meta.url)), projectPath, { recursive: true });
+      const created = await page.request.post("/api/projects", {
+        headers, data: { name: "Indexed symbol example", path: projectPath },
+      });
+      expect(created.status()).toBe(201);
+      const project = await created.json() as { id: string };
+      projectId = project.id;
+      const conversation = await page.request.post(`/api/projects/${project.id}/chats`, {
+        headers, data: { title: "Find an indexed symbol" },
+      });
+      expect(conversation.status()).toBe(201);
+
+      const query = "clamp";
+      const searchPath = `/api/b/code.search?${new URLSearchParams({ path: projectPath, q: query })}`;
+      await expect.poll(async () => (await page.request.get(searchPath)).status(), {
+        message: "the disposable project's real index becomes ready",
+      }).toBe(200);
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(COCKPIT_URL);
+      const switchRoom = page.locator('section.room[data-room-active="true"][aria-label="switch room"]');
+      await switchRoom.getByRole("button", { name: "Find an indexed symbol · resume", exact: true }).click();
+      await expect(switchRoom).toBeHidden();
+      const composer = page.getByRole("textbox", { name: "composer", exact: true });
+      await composer.fill(`? symbols ${query}`);
+      const answered = page.waitForResponse((response) => {
+        const url = new URL(response.url());
+        return url.pathname === "/api/b/code.search" && url.searchParams.get("path") === projectPath && url.searchParams.get("q") === query;
+      });
+      await composer.press("Enter");
+      const searchResponse = await answered;
+      expect(searchResponse.status()).toBe(200);
+      const { data } = await searchResponse.json() as { data: { results: { filePath: string; symbol: { name: string; location: { line: number } } }[] } };
+      expect(data.results.length).toBeGreaterThan(0);
+      const selectedIndex = data.results.findIndex((result) => result.symbol.name === "clamp");
+      expect(selectedIndex).toBeGreaterThanOrEqual(0);
+      const selected = data.results[selectedIndex]!;
+      expect(selected.filePath).toBe("src/utils.ts");
+      const finding = page.locator(".flow .beat.kind-finding");
+      const actions = finding.locator('[data-verb-id^="code.search.open/"]');
+      await expect(actions).toHaveText(data.results.map((result) => `open ${result.symbol.name} — ${result.filePath}:${result.symbol.location.line}`));
+      await expect(finding.locator(".sentence")).toContainText("limited to indexed code");
+
+      await finding.locator('[data-verb-id="flow.scope/open"]').click();
+      const scope = page.locator('aside.scope[aria-label="scope — something the computer worked out"]');
+      await scope.locator('[data-verb-id="finding.derivation"]').click();
+      await expect(scope.locator(".method")).toContainText("kept its returned order");
+      await expect(scope.locator(".derivation li")).toHaveText(`indexed symbol matches returned — ${data.results.length} (code.search)`);
+      await page.screenshot({ path: test.info().outputPath("real-indexed-symbol-how.png") });
+      await scope.locator('[data-verb-id="scope.close"]').click();
+
+      await actions.nth(selectedIndex).focus();
+      await page.keyboard.press("Enter");
+      const editor = page.locator('section.room[data-room-active="true"][aria-label="editor room"]');
+      await expect(editor).toBeVisible();
+      await expect(editor.getByRole("region", { name: "the file", exact: true }).locator(".path")).toHaveText(selected.filePath);
+      // Compare source lines, excluding the renderer's separate number gutter.
+      await expect(editor.locator(".code-block code .src")).toHaveText(readFileSync(join(projectPath, selected.filePath), "utf8").split("\n"));
+      await page.screenshot({ path: test.info().outputPath("real-indexed-symbol-editor.png") });
+    } finally {
+      try {
+        if (projectId !== undefined) {
+          const deleted = await page.request.delete(`/api/projects/${projectId}`, { headers });
+          expect(deleted.status()).toBe(200);
+        }
+      } finally {
+        removeOwnedTemporaryDirectory(projectPath);
+      }
+    }
   });
 });
