@@ -84,7 +84,7 @@ test("THE P1.10 RENAME is one edit of the forge section: the preview is renamed 
 
 test("each identity reference names its own repository before the rename: product the product's, preview the preview's, repo, site and docs the trunk's", () => {
   const identity = repositoryIdentity(SETTINGS);
-  const text = "[a][product:] [b][product:releases] [c][docs:quickstart/] [d][preview:releases/tag/v1] [e][repo:issues] [f][site:floor/]\n";
+  const text = "[a][product:] [b][product:releases] [c][docs:quickstart/] [d][preview:releases/tag/v1] [e][repo:issues] [f][site:floor/] [g][preview-site:run-preview/]\n";
   const definitions = new Map(withIdentityLinks(text, identity).split("\n").flatMap((line) => {
     const match = /^\[([^\]]+)\]: (\S+)$/u.exec(line);
     return match === null ? [] : [[match[1]!, match[2]!] as const];
@@ -93,12 +93,16 @@ test("each identity reference names its own repository before the rename: produc
     "product:": "https://github.com/LLM-4-People/bridlewise",
     "product:releases": "https://github.com/LLM-4-People/bridlewise/releases",
     "docs:quickstart/": "https://llm-4-people.github.io/bridlewise-testing/quickstart/",
+    "preview-site:run-preview/": "https://llm-4-people.github.io/bridlewise/run-preview/",
     "preview:releases/tag/v1": "https://github.com/LLM-4-People/bridlewise/releases/tag/v1",
     "repo:issues": "https://github.com/LLM-4-People/bridlewise-testing/issues",
     "site:floor/": "https://llm-4-people.github.io/bridlewise-testing/floor/",
   });
   // After the rename the product is the trunk, and the preview keeps its own repository under its new name.
   const after = repositoryIdentity(productRenamedSettings(SETTINGS));
+  const guided = "[guided task][preview-site:run-preview/]\n";
+  assert.ok(withIdentityLinks(guided, after).includes("[preview-site:run-preview/]: https://llm-4-people.github.io/bridlewise-preview/run-preview/\n"));
+  assert.throws(() => withIdentityLinks(guided, { ...identity, preview: undefined }), (error: unknown) => isForgeError(error, "forge_identity_copy_invalid"));
   assert.match(withIdentityLinks("[a][product:] [d][preview:]\n", after), /\[preview:\]: https:\/\/github\.com\/LLM-4-People\/bridlewise-preview\n\[product:\]: https:\/\/github\.com\/LLM-4-People\/bridlewise\n/u);
 });
 

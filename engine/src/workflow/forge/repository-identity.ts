@@ -155,11 +155,12 @@ export function configuredRepositoryIdentity(): RepositoryIdentity {
  * repository on GitHub), `[text][site:<path>]` (its Pages site),
  * `[text][docs:<path>]` (its documentation), `[text][product:<path>]` (the
  * product's repository), `[text][preview:<path>]` (the preview repository,
- * with its releases), and `[text][notes:]` (the private notes repository's
+ * with its releases), `[text][preview-site:<path>]` (its Pages site),
+ * and `[text][notes:]` (the private notes repository's
  * protected branch root). There is no product-site label: after P1.10 the
  * product repository is the trunk, and its site is `site:`/`docs:`.
  */
-const IDENTITY_LABEL = /\]\[((?:repo|site|docs|product|preview|notes):[^\]\s<>`]*)\]/gu;
+const IDENTITY_LABEL = /\]\[((?:repo|site|docs|product|preview|preview-site|notes):[^\]\s<>`]*)\]/gu;
 
 /**
  * Identity references through the one Markdown grammar. Temporary inline
@@ -205,9 +206,10 @@ function identityLinkTarget(label: string, identity: RepositoryIdentity): string
     case "site": return `${identity.pagesUrl}${path}`;
     case "product": return under(identity.product.webUrl);
     case "docs": return `${identity.docsUrl}${path}`;
+    case "preview-site":
     case "preview":
       if (identity.preview === undefined) throw new ForgeError("forge_identity_copy_invalid", `The label [${label}] names the preview repository, and the forge section declares none (preview: true).`, { field: "preview" });
-      return under(identity.preview.webUrl);
+      return kind === "preview-site" ? `${identity.preview.pagesUrl}${path}` : under(identity.preview.webUrl);
     case "notes":
       if (path !== "" || identity.notesEntryUrl === undefined) throw new ForgeError("forge_identity_copy_invalid", `The label [${label}] requires exactly one private notes repository with a protectedBranch and names only its branch root.`, { field: "notes" });
       return identity.notesEntryUrl;
