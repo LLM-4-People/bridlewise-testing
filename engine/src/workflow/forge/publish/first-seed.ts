@@ -1,14 +1,14 @@
 import { createOwnedTemporaryDirectory, removeOwnedTemporaryDirectory } from "../../../filesystem/private-state.ts";
 import { type GitRepository, gitOutput, nativeObjectRepository, resolveRevision } from "../../../git/tree-reader.ts";
 import { GIT_OBJECT_NAME } from "../../../git/git-port.ts";
-import { InputError } from "../../../kernel/errors.ts";
+import { INPUT_ERROR_CODE, InputError } from "../../../kernel/errors.ts";
 
 /** The reviewed source tag object and the commit recorded in the historical release. */
 export type SeedTag = Readonly<{ name: string; object: string; commit: string }>;
 export type ProductSeed = Readonly<{ tip: string; tags: readonly SeedTag[] }>;
 
 function requireSeed(condition: unknown, message: string): asserts condition {
-  if (!condition) throw new InputError(message, "input_error");
+  if (!condition) throw new InputError(message, INPUT_ERROR_CODE);
 }
 
 /** No implicit tag following, inherited credential helpers, URL rewrites or repository templates. */
