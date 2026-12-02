@@ -52,7 +52,7 @@ test("the gate: unchanged passes; a change passes only when declared; an unstabl
   assert.match(unstable.reasons[0], /nondeterministic/u);
 });
 
-test("the Pages workflow runs the check on every pull request and merge group, and the label is the declaration", () => {
+test("the Pages workflow compares both site builds and uses the review label as its declaration", () => {
   const workflow = parse(readFileSync(join(ROOT, ".github/workflows/pages.yml"), "utf8"));
   const job = workflow.jobs.visual;
   assert.ok(job, "the visual job exists");
@@ -73,20 +73,30 @@ test("a reviewer's label re-judges the check: label events trigger it, and the l
   const build = new Script(workflow.jobs.build.if);
   // These two guards use Boolean comparisons shared with JavaScript. Use
   // canonical event and label spellings from the webhook payload.
-  for (const [event, action, label, wantVisual, wantBuild] of [
-    ["pull_request", "synchronize", "", true, true],
-    ["pull_request", "ready_for_review", "", true, true],
-    ["pull_request", "labeled", "visual-change", true, false],
-    ["pull_request", "unlabeled", "visual-change", true, false],
-    ["pull_request", "labeled", "documentation", false, false],
-    ["pull_request", "unlabeled", "documentation", false, false],
-    ["merge_group", "checks_requested", "", true, true],
-  ]) {
-    const context = { always: () => true, github: { event_name: event,
-      event: { action, label: { name: label }, repository: { visibility: "public" } } } };
-    assert.equal(visual.runInNewContext(context), wantVisual, `visual on ${event} ${action} ${label}`);
-    assert.equal(build.runInNewContext(context), wantBuild, `build on ${event} ${action} ${label}`);
+  function expectJobs(eventName, event, wantVisual, wantBuild) {
+    const context = { always: () => true, github: { event_name: eventName,
+      event: { repository: { visibility: "public" }, ...event } } };
+    const subject = JSON.stringify({ eventName, ...event });
+    assert.equal(visual.runInNewContext(context), wantVisual, `visual on ${subject}`);
+    assert.equal(build.runInNewContext(context), wantBuild, `build on ${subject}`);
   }
+  for (const draft of [true, false]) {
+    const pull_request = { draft };
+    for (const action of ["opened", "synchronize", "reopened"]) {
+      expectJobs("pull_request", { action, pull_request }, !draft, true);
+    }
+    for (const action of ["labeled", "unlabeled"]) {
+      expectJobs("pull_request", { action, pull_request, label: { name: "visual-change" } }, true, false);
+      expectJobs("pull_request", { action, pull_request, label: { name: "documentation" } }, false, false);
+    }
+  }
+  expectJobs("pull_request", { action: "ready_for_review", pull_request: { draft: false } }, true, true);
+  expectJobs("merge_group", { action: "checks_requested" }, true, true);
+  expectJobs("push", {}, false, true);
+  expectJobs("workflow_dispatch", {}, false, true);
+  const preview = workflow.jobs.build.steps.find((step) => step.uses?.startsWith("actions/upload-pages-artifact@"));
+  assert.equal(preview?.with?.path, "./_site", "the draft build publishes the complete rendered site");
+
   const declared = job.steps.find((step) => step.id === "declared");
   assert.doesNotMatch(JSON.stringify(declared), /pull_request\.labels/u, "never the payload's labels: they are the labels at the event, and a re-run reuses them");
   // Only the external label lookup is simulated. Run the published shell step
