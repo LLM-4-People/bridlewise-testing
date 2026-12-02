@@ -41,7 +41,7 @@
 
 import { createRequire } from "node:module";
 import { getTimelineStore } from "../observability/timeline-bridge.ts";
-import { createMemoryStore, isMemoryTier, memberOf, type MemoryStore, type MemoryTier } from "../kernel/canonical.ts";
+import { createMemoryStore, createMemorySearchQuery, isMemoryTier, memberOf, type MemoryStore, type MemoryTier } from "../kernel/canonical.ts";
 import { getDatabaseKey } from "../db/bootstrap-key.ts";
 import { createDbCryptoFromKey, memoryBinding, UNBOUND, type DbCrypto, type FieldBinding } from "../db/db-crypto.ts";
 import { generateId, OWNER_SEAL_METADATA_KEY } from "../kernel/canonical.ts";
@@ -49,7 +49,6 @@ import { getMemorySearchDefaultLimit, getMemorySearchMaxLimit } from "../kernel/
 import { getResolvedMemoryConfig } from "./context-bridge.ts";
 import { ForbiddenError } from "../kernel/errors.ts";
 import { resolveMemorySearchEngine } from "../../engine/src/memory/memory-search.ts";
-import { createMemorySearchQuery } from "../../engine/src/memory/memory-types.ts";
 
 // ── Lazy-load the tool manifest owner (tools-bridge.ts) ──────────────────
 // SPO: the saveToMemory gate (only tools with `saveToMemory: true`

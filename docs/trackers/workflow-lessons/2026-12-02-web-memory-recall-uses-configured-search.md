@@ -4,7 +4,7 @@ date: 2026-12-02
 source: Normal web task memory recall
 kind: config
 status: acted
-acted_in: [server/context/memory-bridge.ts, tests/prevention/memory-store-owner.test.ts]
+acted_in: [server/context/memory-bridge.ts, server/kernel/canonical.ts, tests/prevention/memory-store-owner.test.ts]
 ---
 
 ## Observation
@@ -26,3 +26,7 @@ encrypted-memory regression distinguishes the old ranking, checks tenant
 isolation before limiting, and observes the actual native search call. Empty,
 tokenless and unmatched prompts retain no recalled context. This change does
 not establish a strategy-quality or performance improvement.
+
+The query constructor crosses the existing span-decorated canonical hub.
+The recording-boundary guard is checked alongside the recall regression;
+a new consumer does not justify another direct import of that module.
