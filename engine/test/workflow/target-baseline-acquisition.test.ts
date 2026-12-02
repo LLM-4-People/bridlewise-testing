@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -17,12 +17,85 @@ import { acquireTargetBaseline, type TargetBaselineAcquisitionResult, type Targe
 import { gateKeyDocument } from "../../src/workflow/gates/key.ts";
 import { createTempDir } from "../support/temp-dir.ts";
 
-const MODULE = new URL("../../src/workflow/target-baseline-acquisition.ts", import.meta.url).href;
-const RUNTIME = new URL("../../src/runtime/admitted-node-runtime.ts", import.meta.url).href;
-const REGISTRY = new URL("../../src/workflow/repository-registry.ts", import.meta.url).href;
-const COMMANDS = new URL("../../src/workflow/checkout-setup.ts", import.meta.url).href;
-const SUPERVISOR = new URL("../../guardian/build.ts", import.meta.url).href;
-const FILE_LOCK = new URL("../../src/filesystem/file-lock.ts", import.meta.url).href;
+const PROBE_OUTPUT = "the same baseline output: \"quoted\" \\ backslash\nsecond line";
+const PROBE_PROGRAM = String.raw`
+import { appendFileSync, existsSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout } from "node:timers/promises";
+const input = JSON.parse(process.argv[1]);
+appendFileSync(join(input.path, "executions"), "one execution\n");
+while (!existsSync(join(input.path, "release"))) await setTimeout(10);
+console.log(input.output);
+process.exitCode = 1;
+`;
+const ACQUISITION_PROGRAM = String.raw`
+import fs, { existsSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { join } from "node:path";
+import { acquireTargetBaseline } from "./src/workflow/target-baseline-acquisition.ts";
+import { withAdmittedNodeRuntime, configuredRuntimeAdmission } from "./src/runtime/admitted-node-runtime.ts";
+import { repositoryRegistry } from "./src/workflow/repository-registry.ts";
+import { runCheckoutCommand } from "./src/workflow/checkout-setup.ts";
+import { ensureTestProcessSupervisor } from "./guardian/build.ts";
+
+const input = JSON.parse(process.argv[1]);
+const link = fs.linkSync;
+fs.linkSync = (...args) => {
+  if (input.name === "observer" && String(args[1]).includes("/target-baseline-state.") && existsSync(join(input.path, "terminal-published"))) {
+    writeFileSync(join(input.path, "observer-state-attempt"), "attempted\n");
+  }
+  const result = link(...args);
+  if (String(args[1]).endsWith("/terminal.json")) {
+    writeFileSync(join(input.path, "terminal-published"), "two-link publication\n");
+    while (!existsSync(join(input.path, "finish-publication"))) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+  }
+  return result;
+};
+syncBuiltinESMExports();
+const result = await withAdmittedNodeRuntime(configuredRuntimeAdmission(), () => acquireTargetBaseline({
+  registry: repositoryRegistry(join(input.path, ".git")), identity: input.identity, origin: input.origin, timeoutMs: 30000, pollIntervalMs: 10,
+  onProgress: (event) => { if (event.state === "waiting") writeFileSync(join(input.path, input.name + "-waiting"), "waiting\n"); },
+  produce: async () => {
+    const step = await runCheckoutCommand(input.path, "baseline-probe", input.command, {
+      supervisor: ensureTestProcessSupervisor(), killGraceMs: 1000, outputCharacters: 4096, retries: { retries: 0, backoffMs: 0 },
+    });
+    return { receipt: { command: step, budget: { kind: "not-judged", reason: "a deterministic command probe measures no suite budget" } }, terminal: step.evidence?.terminal };
+  },
+}));
+console.log(JSON.stringify(result));
+`;
+const STATE_LOCK_PROGRAM = String.raw`
+import { writeFileSync, existsSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout } from "node:timers/promises";
+import { acquireFileLock } from "./src/filesystem/file-lock.ts";
+const input = JSON.parse(process.argv[1]);
+const lock = await acquireFileLock(input.lockPath, () => new Error("fixture lock timeout"));
+writeFileSync(join(input.path, "state-held"), "held\n");
+while (!existsSync(join(input.path, "release-state"))) await setTimeout(10);
+lock.release();
+console.log(JSON.stringify({ released: true }));
+`;
+const ADOPTED_PROGRAM = String.raw`
+import { writeFileSync, existsSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout } from "node:timers/promises";
+const input = JSON.parse(process.argv[1]);
+writeFileSync(join(input.path, "adopted-pid"), String(process.pid));
+while (!existsSync(join(input.path, "release-adopted"))) await setTimeout(10);
+console.log(JSON.stringify({ done: true }));
+`;
+const DEAD_PROGRAM = String.raw`
+import { join } from "node:path";
+import { acquireTargetBaseline } from "./src/workflow/target-baseline-acquisition.ts";
+import { withAdmittedNodeRuntime, configuredRuntimeAdmission } from "./src/runtime/admitted-node-runtime.ts";
+import { repositoryRegistry } from "./src/workflow/repository-registry.ts";
+const input = JSON.parse(process.argv[1]);
+await withAdmittedNodeRuntime(configuredRuntimeAdmission(), () => acquireTargetBaseline({
+  registry: repositoryRegistry(join(input.path, ".git")), identity: input.identity, origin: input.origin, timeoutMs: 30000, pollIntervalMs: 10,
+  produce: async () => process.exit(19),
+}));
+`;
 const ROOTS = new Set<string>();
 test.after(() => { for (const root of ROOTS) rmSync(root, { recursive: true, force: true }); });
 
@@ -64,15 +137,7 @@ async function until(predicate: () => boolean): Promise<void> {
 function admitted<T>(operation: () => T): T { return withAdmittedNodeRuntime(configuredRuntimeAdmission(), operation); }
 
 function probeCommand(path: string) {
-  const program = [
-    'import { appendFileSync, existsSync } from "node:fs";',
-    'import { setTimeout } from "node:timers/promises";',
-    `appendFileSync(${JSON.stringify(join(path, "executions"))}, "one execution\\n");`,
-    `while (!existsSync(${JSON.stringify(join(path, "release"))})) await setTimeout(10);`,
-    'console.log("the same baseline output");',
-    'process.exitCode = 1;',
-  ].join("\n");
-  return { cwd: ".", argv: [process.execPath, "--input-type=module", "-e", program], timeoutMs: 60_000, ledger: "engine" as const };
+  return { cwd: ".", argv: [process.execPath, "--input-type=module", "-e", PROBE_PROGRAM, JSON.stringify({ path, output: PROBE_OUTPUT })], timeoutMs: 60_000, ledger: "engine" as const };
 }
 
 async function nativeProbe(path: string) {
@@ -81,6 +146,7 @@ async function nativeProbe(path: string) {
   });
   assert.ok(step.evidence?.terminal !== undefined);
   assert.equal(commandTerminalOutcome(commandTerminalFacts(step.evidence.terminal), "fixture native command", 1).kind, "pass");
+  assert.ok(step.details.some((detail) => detail.includes(PROBE_OUTPUT)), "the fixture output must retain its quotes, backslash and newline as data");
   return step;
 }
 
@@ -93,11 +159,11 @@ async function nativeCompletion(path: string) {
   return step.evidence.terminal;
 }
 
-async function child(body: string): Promise<{ run: Awaited<ReturnType<typeof superviseCommand>>; value: unknown; stderr: string }> {
+async function child(body: string, input: Readonly<Record<string, unknown>>): Promise<{ run: Awaited<ReturnType<typeof superviseCommand>>; value: unknown; stderr: string }> {
   let stdout = "";
   let stderr = "";
   const run = await superviseCommand({ supervisor: ensureTestProcessSupervisor(), command: process.execPath,
-    args: ["--input-type=module", "-e", body], cwd: process.cwd(), env: checkoutCommandEnvironment(process.env),
+    args: ["--input-type=module", "-e", body, JSON.stringify(input)], cwd: process.cwd(), env: checkoutCommandEnvironment(process.env),
     hardCeilingMs: 90_000, killGraceMs: 1_000, onStdout: (bytes) => { stdout += bytes.toString(); }, onStderr: (bytes) => { stderr += bytes.toString(); } });
   assert.equal(run.ending, "exited", stderr);
   assert.equal(run.outputComplete, true);
@@ -113,36 +179,7 @@ test("two eligible processes observe one native execution; the fixed route execu
   assert.equal(fixedExecutions, 2);
   rmSync(join(path, "executions"));
   rmSync(join(path, "release"));
-  const launch = (name: string) => child([
-    `import { acquireTargetBaseline } from ${JSON.stringify(MODULE)};`,
-    `import { withAdmittedNodeRuntime, configuredRuntimeAdmission } from ${JSON.stringify(RUNTIME)};`,
-    `import { repositoryRegistry } from ${JSON.stringify(REGISTRY)};`,
-    `import { runCheckoutCommand } from ${JSON.stringify(COMMANDS)};`,
-    `import { ensureTestProcessSupervisor } from ${JSON.stringify(SUPERVISOR)};`,
-    'import fs, { writeFileSync } from "node:fs";',
-    'import { syncBuiltinESMExports } from "node:module";',
-    'const link = fs.linkSync;',
-    'fs.linkSync = (...args) => {',
-    `  if (${JSON.stringify(name)} === "observer" && String(args[1]).includes("/target-baseline-state.") && fs.existsSync(${JSON.stringify(join(path, "terminal-published"))})) fs.writeFileSync(${JSON.stringify(join(path, "observer-state-attempt"))}, "attempted\\n");`,
-    '  const result = link(...args);',
-    '  if (String(args[1]).endsWith("/terminal.json")) {',
-    `    fs.writeFileSync(${JSON.stringify(join(path, "terminal-published"))}, "two-link publication\\n");`,
-    `    while (!fs.existsSync(${JSON.stringify(join(path, "finish-publication"))})) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);`,
-    '  }',
-    '  return result;',
-    '};',
-    'syncBuiltinESMExports();',
-  ].concat([
-    `const result = await withAdmittedNodeRuntime(configuredRuntimeAdmission(), () => acquireTargetBaseline({`,
-    `  registry: repositoryRegistry(${JSON.stringify(join(path, ".git"))}), identity: ${canonicalJson(identity())}, origin: ${canonicalJson(origin(name))}, timeoutMs: 30000, pollIntervalMs: 10,`,
-    `  onProgress: (event) => { if (event.state === "waiting") writeFileSync(${JSON.stringify(join(path, `${name}-waiting`))}, "waiting\\n"); },`,
-    `  produce: async () => {`,
-    `    const step = await runCheckoutCommand(${JSON.stringify(path)}, "baseline-probe", ${canonicalJson(probeCommand(path))}, { supervisor: ensureTestProcessSupervisor(), killGraceMs: 1000, outputCharacters: 4096, retries: { retries: 0, backoffMs: 0 } });`,
-    '    return { receipt: { command: step, budget: { kind: "not-judged", reason: "a deterministic command probe measures no suite budget" } }, terminal: step.evidence?.terminal };',
-    '  },',
-    '}));',
-    'console.log(JSON.stringify(result));',
-  ]).join("\n"));
+  const launch = (name: string) => child(ACQUISITION_PROGRAM, { path, name, identity: identity(), origin: origin(name), command: probeCommand(path) });
   const leader = launch("leader");
   await until(() => existsSync(join(path, "executions")));
   const observer = launch("observer");
@@ -264,16 +301,7 @@ test("an observer can cancel while a different process holds the short publicati
   assert.equal(completed.kind, "recorded");
   if (completed.kind !== "recorded") return;
   const lockPath = join(path, ".git", "bridlewise", "locks", `target-baseline-state.${completed.key}.lock`);
-  const holder = child([
-    `import { acquireFileLock } from ${JSON.stringify(FILE_LOCK)};`,
-    'import { writeFileSync, existsSync } from "node:fs";',
-    'import { setTimeout } from "node:timers/promises";',
-    `const lock = await acquireFileLock(${JSON.stringify(lockPath)}, () => new Error("fixture lock timeout"));`,
-    `writeFileSync(${JSON.stringify(join(path, "state-held"))}, "held\\n");`,
-    `while (!existsSync(${JSON.stringify(join(path, "release-state"))})) await setTimeout(10);`,
-    'lock.release();',
-    'console.log(JSON.stringify({ released: true }));',
-  ].join("\n"));
+  const holder = child(STATE_LOCK_PROGRAM, { path, lockPath });
   try {
     await until(() => existsSync(join(path, "state-held")));
     const cancellation = new AbortController();
@@ -288,13 +316,7 @@ test("an observer can cancel while a different process holds the short publicati
 
 test("a live adopted process prevents retirement even beside another command's clean terminal", async () => admitted(async () => {
   const path = root();
-  const running = child([
-    'import { writeFileSync, existsSync } from "node:fs";',
-    'import { setTimeout } from "node:timers/promises";',
-    `writeFileSync(${JSON.stringify(join(path, "adopted-pid"))}, String(process.pid));`,
-    `while (!existsSync(${JSON.stringify(join(path, "release-adopted"))})) await setTimeout(10);`,
-    'console.log(JSON.stringify({ done: true }));',
-  ].join("\n"));
+  const running = child(ADOPTED_PROGRAM, { path });
   try {
     await until(() => existsSync(join(path, "adopted-pid")));
     const pid = Number(readFileSync(join(path, "adopted-pid"), "utf8"));
@@ -313,12 +335,10 @@ test("a live adopted process prevents retirement even beside another command's c
 test("a mismatched immutable terminal binding refuses before another execution", async () => admitted(async () => {
   const path = root();
   const result = await acquireTargetBaseline({ ...request(path, "first"), produce: async () => ({ receipt: { result: "failed" }, terminal: await nativeCompletion(path) }) });
-  assert.equal(result.kind, "recorded");
+  assert.ok(result.kind === "recorded");
   const base = join(path, ".git", "bridlewise", "workspaces-v5", "target-baseline-acquisitions-v1");
-  const key = readdirSync(base).find((entry) => /^[0-9a-f]{64}$/u.test(entry));
-  assert.ok(key !== undefined);
-  const head = JSON.parse(readFileSync(join(base, key, "active.json"), "utf8")) as { nonce: string };
-  const terminalPath = join(base, key, "attempts", head.nonce, "terminal.json");
+  const head = JSON.parse(readFileSync(join(base, result.key, "active.json"), "utf8")) as { nonce: string };
+  const terminalPath = join(base, result.key, "attempts", head.nonce, "terminal.json");
   const terminal = JSON.parse(readFileSync(terminalPath, "utf8")) as Record<string, unknown>;
   assert.equal(atomicWriteFile(terminalPath, `${canonicalJson({ ...terminal, nonce: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" })}\n`).success, true);
   await assert.rejects(acquireTargetBaseline({ ...request(path, "later"), produce: async () => assert.fail("a mismatched terminal authorized execution") }), { code: "baseline_acquisition_terminal_mismatch" });
@@ -326,15 +346,7 @@ test("a mismatched immutable terminal binding refuses before another execution",
 
 test("a dead registered producer is unavailable and never authorizes a replacement", async () => admitted(async () => {
   const path = root();
-  const leader = await child([
-    `import { acquireTargetBaseline } from ${JSON.stringify(MODULE)};`,
-    `import { withAdmittedNodeRuntime, configuredRuntimeAdmission } from ${JSON.stringify(RUNTIME)};`,
-    `import { repositoryRegistry } from ${JSON.stringify(REGISTRY)};`,
-    `await withAdmittedNodeRuntime(configuredRuntimeAdmission(), () => acquireTargetBaseline({`,
-    `  registry: repositoryRegistry(${JSON.stringify(join(path, ".git"))}), identity: ${canonicalJson(identity())}, origin: ${canonicalJson(origin("dead"))}, timeoutMs: 30000, pollIntervalMs: 10,`,
-    '  produce: async () => process.exit(19),',
-    '}));',
-  ].join("\n"));
+  const leader = await child(DEAD_PROGRAM, { path, identity: identity(), origin: origin("dead") });
   assert.equal(leader.run.exitCode, 19);
   const result = await acquireTargetBaseline({ ...request(path, "observer"), produce: async () => assert.fail("a dead producer was replaced") });
   assert.equal(result.kind, "unavailable");
