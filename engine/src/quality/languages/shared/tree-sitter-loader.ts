@@ -174,7 +174,7 @@ export async function loadTreeSitterLanguage(wasmFile: string): Promise<unknown>
   const cached = loadedLanguages.get(wasmFile);
   if (cached) return cached;
   const promise = (async () => {
-    // R47: `getTreeSitter` resolves the language class into the module-level
+    // R47: shared runtime initialization stores Language in the module-level
     // `languageCtor` (web-tree-sitter ≥ 0.25 exposes `Language` as a separate
     // top-level export, not a static on `Parser`).
     const ParserCtor = await initTreeSitterRuntime();
