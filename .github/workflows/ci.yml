@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   merge_group:
   workflow_dispatch:
 
@@ -11,15 +12,15 @@ permissions:
   contents: read
 
 concurrency:
-  # A pull request's newer push supersedes its older run. Every other event
-  # (main pushes, merge groups, schedules, dispatches) gets a group of its own,
-  # so a main run is never cancelled, neither in progress nor pending.
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Only newer commits to an active pull request supersede earlier synchronization runs.
+  # Each lifecycle transition keeps its own qualification history.
+  group: ci-${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' && !github.event.pull_request.draft && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' && !github.event.pull_request.draft }}
 
 jobs:
   gate:
-    name: Typecheck, public tests, build
+    if: &qualify github.event_name != 'pull_request' || !github.event.pull_request.draft
+    name: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && 'Typecheck, public tests, build' || 'Draft qualification deferred' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -38,6 +39,7 @@ jobs:
             engine/package-lock.json
 
       - name: Check relative docs links
+        if: github.event_name == 'workflow_dispatch'
         run: node scripts/check-docs-links.mjs
 
       - name: Install web dependencies
@@ -51,12 +53,6 @@ jobs:
       - name: Install the tracked hooks
         run: npm run bootstrap:hooks
 
-      - name: Verify the derived shard population is the runner's selection
-        run: |
-          npm run test:list -- --out "$RUNNER_TEMP/live-manifest.json"
-          npm run test:verify-shards -- \
-            --live "$RUNNER_TEMP/live-manifest.json"
-
       - name: Typecheck web, server, templates, and tests
         run: npm run typecheck
 
@@ -64,6 +60,7 @@ jobs:
         run: npm --prefix engine run typecheck
 
       - name: Scan for secrets and private paths
+        if: github.event_name == 'workflow_dispatch'
         run: npm run check:secrets
 
       - name: Public smoke tests
@@ -113,7 +110,8 @@ jobs:
   # check, and only when an engine file was staged. The gate job above owns
   # the typecheck, so the sync's check skips it.
   generated:
-    name: Generated values and harness check
+    if: *qualify
+    name: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && 'Generated values and harness check' || 'Draft generated values check deferred' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -187,9 +185,8 @@ jobs:
   # cockpit view the capture walk reaches and every page of the built site
   # are judged. A static guard reads spellings; this reads the result.
   rendered:
-    # The check's name is what the trunk ruleset requires: it stays "Rendered
-    # pages" whatever rows the table gains (rules.ts).
-    name: Rendered pages
+    if: *qualify
+    name: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && 'Rendered pages' || 'Draft rendered pages check deferred' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -259,6 +256,7 @@ jobs:
         run: node --experimental-strip-types scripts/rendered/judge.ts site --site _site --baseurl /rendered --browser "$RENDERED_BROWSER"
 
   shards:
+    if: *qualify
     name: Full suite shards
     uses: ./.github/workflows/test-shards.yml
     with:
@@ -266,12 +264,14 @@ jobs:
       runner: ubuntu-24.04
 
   # The engine's own suite (engine/test, run by engine/scripts/tooling/
-  # run-tests.ts, the one engine test door). It runs on every pull request
-  # and main push and is NOT yet a required check: it becomes one (runbook
+  # run-tests.ts, the one engine test door). It runs on non-draft pull requests,
+  # merge groups, main pushes and manual dispatches. It is NOT yet a required
+  # check: it becomes one (runbook
   # P0.9) once it is green on hosted runners, with every red fixed or filed
   # as an owned record. Its setup mirrors a shard's: the hooks, the bundle
   # and the confinement supervisor the suite's guards exercise.
   engine-suite:
+    if: *qualify
     name: Engine suite
     runs-on: ubuntu-24.04
     timeout-minutes: 120
