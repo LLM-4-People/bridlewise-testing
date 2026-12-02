@@ -89,12 +89,13 @@ folder owns what they are told and who may do what.
   one ready pull request). The issue is never touched: the projector adopts it
   from the record's `gh` field once the record lands.
 
-- `welcome.ts` — THE WELCOME AND THE THANK-YOU: a newcomer's first issue
-  (`welcomeIssue`, on the `issues: opened` event) or open pull request
-  (`welcomeOpenPullRequests`, an on-demand pass, since a fork's own run cannot
-  comment) gets one welcome, and a first landed pull request one thank-you
-  (`thankFirstLanding`), each under its marker. "First" is GitHub's search
-  count; `author_association` only picks the greeting; a bot is never greeted.
+- `welcome.ts` — THE WELCOME AND THE THANK-YOU: `welcomeIssue` handles
+  `issues: opened` and checks GitHub's search count before welcoming a first
+  issue. `welcomeOpenPullRequests` is the on-demand pass over open pull
+  requests, selecting newcomers by `author_association`. Bots are excluded.
+  `thankLandedRange` checks every pull request a push to the trunk landed;
+  `thankFirstLanding` checks GitHub's merged-pull-request count. Each reply
+  uses its own marker so a repeated pass updates the existing welcome.
 - `credit.ts` — CONTRIBUTOR CREDIT by GitHub login, never by email:
   `landedCommits` (a range as GitHub answers it, each author's login),
   `contributorsOf` (each commit's author and `Co-authored-by:` people, a
@@ -109,27 +110,6 @@ folder owns what they are told and who may do what.
   spam signal by mode (`off`, `manual` reports, `approval` proposes a limit;
   a limit is never applied automatically), `lockDue` (when the projector locks
   a closed issue) and `applyInteractionLimit` (the maintainer's action).
-- `welcome.ts` — THE WELCOME AND THE THANK-YOU: a newcomer's first issue
-  (`welcomeIssue`, on `issues: opened`) or open pull request
-  (`welcomeOpenPullRequests`, an on-demand pass, since a fork's run cannot
-  comment) gets one welcome, and a first landed pull request one thank-you
-  (`thankLandedRange`: every pull request a push to the trunk landed, from
-  its `before` to its `after`; `thankFirstLanding`), each
-  under its marker. "First" is GitHub's search count; `author_association`
-  only picks the greeting; a bot is never greeted.
-- `credit.ts` — CONTRIBUTOR CREDIT by GitHub login, never by email:
-  `landedCommits` (a range as GitHub answers it, each author's login),
-  `contributorsOf` (each commit's author and `Co-authored-by:` people, a
-  co-author known by login only through GitHub's noreply address and
-  otherwise by name; the tooling never credited; no email in anything it
-  answers) and `releaseCredit` (a release's contributors and newcomers).
-- `moderation.ts` — MODERATION, from `docs/community/moderation.json`: the
-  spam signal by mode (`off`, `manual` reports, `approval` proposes a limit;
-  a limit is never applied automatically), `lockDue` (when the projector locks
-  a closed issue) and `applyInteractionLimit` (the maintainer's action).
-- `community-config.ts` — the module's limits, named once
-  (`COMMUNITY_LIMITS`: the typed-text and record-title lengths, the short sha,
-  the ISO day, the longest command line).
 - `community-cli.ts` — THE `harness community` DOOR: `categories` (the
   Discussion-category audit, `GH_TOKEN`), the bots `comment`, `issue`,
   `welcome-pulls` and `thank` (as the publisher App, its token in
@@ -137,6 +117,18 @@ folder owns what they are told and who may do what.
   the Git Data port), and `credit`, `spam-signal` and the maintainer's
   `limit`. Events are read from the file GitHub writes, never from a command
   line. `.github/workflows/community.yml` runs the bots.
+
+## Pull request welcomes
+
+The Community workflow has no periodic trigger. A maintainer can choose
+**Actions → Community → Run workflow**, select `main`, and run the welcome
+pass after reviewing newly opened pull requests. The same service is exposed
+by `harness community welcome-pulls`. Repeating the pass updates its marked
+replies rather than adding another welcome to a pull request.
+
+New issues still receive their welcome automatically, and a push to `main`
+still thanks first-time landing authors. Removing the hourly pass does not
+change those event-driven paths.
 
 ## Where it lives
 
