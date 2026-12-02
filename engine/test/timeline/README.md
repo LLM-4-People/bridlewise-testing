@@ -7,13 +7,19 @@ The `engine/test/timeline/` folder of the development surface.
 - `append-only-enforcement.test.ts` rejects raw SQL updates and deletions of recorded events, evidence documents and causal links.
 - `digest-consistency.test.ts` checks stored inline document digests against SHA-256 of their exact text.
 - `edge-type-consistency.test.ts` checks that timeline edge names and order match the root policy.
-- `ledger-primitives.test.ts` requires execution and timeline ledger writers to import shared constants rather than redeclare them.
+- `ledger-primitives.test.ts` requires execution and timeline ledger writers to import shared constants. It rejects local redeclarations.
 - `outcomes-consistency.test.ts` checks that root policy, execution and timeline use the same outcome set.
 - `provider-recording.test.ts` covers paired provider-stream recording: teardown, typed iterator failures and unavailable capture evidence.
 - `recorded-effect.test.ts` records synchronous and asynchronous effect outcomes while preserving returned values, thrown errors and original promise identity.
 - `rollback-record-kind-contract.test.ts` keeps every record kind and event type explicitly classified for rollback, with recorded file effects planned and intent/terminal pairs counted once.
 - `rollback.test.ts` restores exact file preimages after a target sequence, preserves original timeline events, and refuses unavailable preimages or incomplete plans before callbacks.
-- `timeline-sealing.test.ts` covers the protected projection and its sealed originals: the sealing owner's round trip (empty, multi-chunk) and every typed refusal (wrong key, another event or sequence, reordered, truncated or missing chunks, a digest that is not the original's); a secret across the chunk boundary in no ledger file; one seal key per ledger (a lost key never replaced, a sibling sharing it refuses to mint, a second key refused at open, a check value recorded, never the key); every opening of a seal audited with its purpose and outcome, never bytes (a refused one too); description masking beside UUIDs and SHAs; sensitive names and identities refused; a known migration name under another id refused.
+- `timeline-sealing.test.ts` covers protected projections and sealed originals.
+  - The sealing owner round-trips empty and multi-chunk content.
+  - Typed refusals cover wrong keys, another event or sequence, reordered, truncated or missing chunks, and digests that do not match the original.
+  - A secret spanning a chunk boundary appears in no ledger file.
+  - Each ledger has one seal key. A lost key is never replaced. A sibling sharing the key refuses to mint a replacement. Opening with a second key is refused. The ledger records a check value, never the key.
+  - Every attempt to open a seal is audited with its purpose and outcome, including refused attempts. Original bytes are never written to the audit.
+  - Tokens in descriptions are masked. UUIDs and git SHAs remain unchanged. Sensitive names and identities are refused, as is a known migration name under another id.
 - `timeline-concurrency-worker.ts` appends the requested record type after receiving the parent's start message.
 - `timeline-concurrency.test.ts` checks that eight workers making fifty appends each preserve contiguous sequences and a valid chain.
 - `timeline-coverage-counts.test.ts` checks that occurrence counts match seeded totals by event type and record kind.
@@ -28,7 +34,7 @@ The `engine/test/timeline/` folder of the development surface.
 - `timeline-store.test.ts` keeps recorded events when the database is reopened and reruns migrations safely.
 - `timeline-synthesis-facts.test.ts` returns seeded event and token totals in run summaries while leaving absent runs absent.
 - `query-plans.test.ts` checks that lineage and pending-intent queries use migration 11's partial `idx_event_log_effect_lineage` index on a store-created ledger, including one ten times larger (SCALE-CR1 C5).
-- `recorder-retained-heap.test.ts` checks that ten thousand paired effects retain less than 100 KiB of heap; the persisted recorder keeps no in-memory closure (SCALE-CR1 C6).
+- `recorder-retained-heap.test.ts` checks that ten thousand paired effects retain less than 100 KiB of heap (SCALE-CR1 C6). The persisted recorder keeps no in-memory closure.
 
 ## Where it lives and what consumes it
 
