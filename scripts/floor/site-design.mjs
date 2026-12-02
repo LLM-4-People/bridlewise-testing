@@ -36,6 +36,8 @@
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
+import { writeJudgedPages } from "../../engine/scripts/brand/cli.ts";
+import { SOCIAL_CARD_BLOCK } from "../../engine/scripts/brand/render.ts";
 import { BRAND_MARK, strokePath } from "../../src/cockpit/shell/brand-mark.ts";
 import { boxFigureInline, boxFigureViolations, partBarInline } from "../../shared/figures.ts";
 import { DECISIONS_DIRECTORY, decisionStatus } from "../../engine/scripts/verification/tracker-entries.ts";
@@ -120,7 +122,12 @@ function shellStylesheets(outRoot) {
 /** Writes the design assets (see the header) into the Jekyll source at `outRoot`. */
 export function writeSiteDesign({ root, outRoot, baseurl }) {
   const owner = readTokenOwner(readFileSync(join(root, TOKEN_OWNER), "utf8"));
-  const used = new Set([...shellStylesheets(outRoot).flatMap((css) => [...readNames(css)]), ...markTokens()]);
+  const sheets = shellStylesheets(outRoot);
+  if (existsSync(join(outRoot, SOCIAL_CARD_BLOCK.path))) {
+    sheets.push(readFileSync(join(outRoot, "assets/css/social.css"), "utf8"));
+    writeJudgedPages(root, outRoot, join(outRoot, "floor/data/status.json"));
+  }
+  const used = new Set([...sheets.flatMap((css) => [...readNames(css)]), ...markTokens()]);
   const fontsUrl = `../${SITE_FONTS.split("/").pop()}`;
   write(outRoot, SITE_TOKEN_SHEET, tokenSheet(owner, used, {
     themeAttribute: THEME_ATTRIBUTE,
