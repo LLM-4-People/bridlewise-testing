@@ -1,8 +1,8 @@
 # Projector
 
 GitHub as a pure function of a commit (github-only §9.0): ONE owner computes
-the complete desired GitHub state `D = project(S, L)` from the source commit S
-(and the ledger commit L), and ONE apply algorithm makes GitHub equal to it —
+the desired GitHub state `D = project(S, L, target?)` from the source commit S,
+the ledger commit L and an optional existing Project target admitted by the host, and ONE apply algorithm makes GitHub equal to it —
 writing only the difference, re-reading, verifying every git-owned field, and
 answering a receipt for the ledger. Every trigger (a land, the hourly
 reconcile, `--verify` on demand) runs the same algorithm.
@@ -44,6 +44,58 @@ The audit event `forge.projection.drift` reports each one, and the mode `forge.p
 
 One held field never blocks another field or object. A held field keeps its baseline, so it stays foreign until one side meets the other, and the receipt is unverified (`projection_drift`) while anything is held.
 
+## Existing Project membership
+
+The membership commands link selected existing issue faces to an existing Project.
+The source tracker record must name its issue through `gh: issue-<number>`.
+The optional target adds membership objects to the same confined pure projection;
+unadopted records produce no membership. The command selects only the requested
+membership objects before calling the shared apply algorithm. It creates no
+unrelated issue or milestone and owns no issue text, labels, status, Project field
+value, archive flag, visibility or view.
+
+Replace the placeholders below. Run from `engine/` with an already authorized credential. `--target` names a local
+branch whose configured upstream is the forge repository and source branch. The
+source commit must match that upstream's current native head. The Project's opaque
+native ID is explicit operation data; its title and organization come from the
+canonical configuration and are checked against the API.
+
+```sh
+node src/cli.ts harness forge project membership plan --target <local-source-target> --source <current-upstream-commit> --id <native-project-id> --item <canonical-item-id> --allowance 1 --foreign-edit approval --token-env GH_PROJECT_TOKEN
+```
+
+Inspect the returned selected projection, source/target identities, observed-state
+digest and `planDigest`. Apply with the same operands plus
+`--plan-digest <planDigest>`. The command recomputes the current plan under the
+existing per-Project lock. A changed source, configuration, upstream, predecessor
+or observed membership requires a current plan. Credentials stay in the existing
+in-memory forge client; a successful read does not establish write permission.
+
+The membership reader exhausts active and archived items. An unreadable or partial
+connection is unknown rather than evidence of absence. Existing membership is
+reused without changing its archive state or manual values. A native add return is
+recorded before the shared apply readback verifies both the requested issue and
+returned item ID. The output distinguishes logical ensures, add intents, returned
+client invocations and observed reuse; it does not infer who created an item.
+
+```sh
+node src/cli.ts harness forge project membership inspect --target <local-source-target> --id <native-project-id> --token-env GH_PROJECT_TOKEN
+node src/cli.ts harness forge project membership settle --target <local-source-target> --id <native-project-id> --token-env GH_PROJECT_TOKEN
+```
+
+An immutable intent precedes the first Project effect. Inspect exposes that intent,
+its native observations and genuine results in the repository's existing timeline.
+Settle performs a read-only Project observation of a pending attempt. An actual
+unverified receipt or typed read failure remains failed; closing that observed
+attempt does not claim that the original mutation succeeded. The same pending attempt retains strict native item-ID expectations during settlement.
+Historical IDs remain visible in later operations without permanently owning the
+provider resource. A separately requested fresh plan judges current logical membership
+against the genuine field baseline: approval/manual holds a foreign deletion, while
+auto may restore it. A current recreated membership can be verified without adding
+another item; the old failed attempt remains failed in history. If local evidence persistence
+fails after a native return, the terminal result exposes the sanitized unpersisted
+observation and keeps the incomplete intent visible.
+
 ## What each file does
 
 - `model.ts` — THE MODEL (pure): D's objects (class, key, git-owned fields), the classes in write order, each field's write phase (create → link → state), the fields GitHub gives a just-created object (`BORN_FIELDS`), the input D is computed from (`ProjectionInput`), the item marker and the lane label.
@@ -54,6 +106,8 @@ One held field never blocks another field or object. A held field keeps its base
 - `main-runs.ts` — WHAT THE PROJECTOR READS FROM THE LEDGER (L): `main-runs.jsonl`, rows `bridlewise-ledger-main-run/v1` `{ schema, workflow, commit, conclusion, runUrl, failedTests: [{ path, message }] }`, to be appended by the run's judge (not yet: no judge writes it today); `mainHealth` answers each workflow's row at the newest commit on main by ancestry (a re-run of one commit by its last row), accepts only this repository's own Actions run URLs, and refuses a malformed row (`ledger_row_invalid`) or rows on diverging commits (`ledger_rows_diverge`) typed, never skipping one.
 - `store.ts` — THE STORE PORT the algorithm reads and writes GitHub through, in the projection's own terms (class, key, git-owned fields); the GitHub store is written on the forge port's client.
 - `github-store.ts` — THE GITHUB STORE: `githubProjectionStore(client, { repository, maxPages })`, the store port on the forge port's `ForgeClient`. The repository's label names (case-insensitively, as GitHub names them: an issue's labels are sent as GitHub spells them, and one missing is refused `projection_label_missing`, never created), the milestones and marked issues THE PROJECTOR CREATED (their author is the publisher App's bot, from the App registry; anyone else's, marker or title notwithstanding, is never its own) are read as conditional REST lists, and the relations (sub-issue parent, blocked-by) and the pin through one paginated GraphQL query. Writes use REST (milestones, issues, comments, sub-issues, dependencies) and the pin uses GraphQL. The text above the projector's region (its marker through its end marker, which ends the body) is kept exactly; the region is found structurally, so a marker planted in that text is the text's. A duplicate marker or milestone of its own, an unknown key or field, and a relation longer than a page are refused typed (`projection_store_*`).
+- `membership-command.ts` — the configured membership command host: selected-only plan/apply, current upstream/configuration checks, the existing resource lock and explicit read-only settlement.
+- `operation-journal.ts` — immutable intents, native observations and actual receipt-or-failure results on the existing receipt authority; a derived membership baseline remains separate from every genuine receipt.
 - `apply.ts` — THE ONE APPLY ALGORITHM: foreign edits detected against the previous receipt and handled by mode (`ForeignEditMode`), `planProjection` (the writes that make the live state equal D, in phase, class and key order, and the orphans), `applyProjection` (write within the run's allowance, paced; re-read; verify; the receipt `bridlewise-projection-receipt/v1`), `verifyProjection` and `projectionFailure` (`projection_unverified` before any refusal; a budget refusal is retryable and the next run resumes).
 
 ## The roadmap feed (`bridlewise-roadmap-feed/v1`)
