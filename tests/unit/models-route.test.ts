@@ -271,6 +271,7 @@ test("provider refusal reference matches the real setup errors", async () => {
     "| Code | Trigger | Resolver message and remedy |",
     "|---|---|---|",
     ...rows,
+    "", // Separate the Markdown table from the closing HTML comment for kramdown.
   ].join("\n");
   const page = new URL("../../docs/refusals.md", import.meta.url);
   const document = spliceGeneratedBlock(readFileSync(page, "utf8"), {
