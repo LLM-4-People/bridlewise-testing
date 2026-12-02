@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { writeFileSync, mkdirSync, existsSync } from "node:fs";
+import { writeFileSync, mkdirSync, existsSync, readFileSync } from "node:fs";
 import { join, isAbsolute } from "node:path";
 import test from "node:test";
 
 import {
+  type GitIdentity,
+  type GitPort,
   GIT_AUTH_METHODS,
   GIT_CHECKOUT_POLICIES,
   GIT_LFS_MODES,
@@ -21,7 +23,8 @@ import {
   isValidGitWorkspacePlan,
   isValidGitWorkspaceState,
 } from "../../src/git/git-port.ts";
-import { createGitAdapter, resolveGitExecutable, withGitRuntime } from "../../src/git/git-adapter.ts";
+import { createGitAdapter, defaultOperationContext, resolveGitExecutable, withGitRuntime } from "../../src/git/git-adapter.ts";
+import { atomicWriteFile } from "../../src/filesystem/atomic-write.ts";
 import { deepFreeze } from "../../src/kernel/integrity.ts";
 import {
   IDENTITY,
@@ -32,6 +35,13 @@ import {
 } from "../support/git-fixtures.ts";
 
 const makeContext = makeGitContext;
+const REQUEST_IDENTITY: GitIdentity = { name: "Requested User", email: "requested@example.invalid" };
+
+function assertHeadRoles(git: GitPort, path: string, author: GitIdentity, committer: GitIdentity): void {
+  const entry = git.log({ path, maxCount: 1, format: "full" }, makeContext(path, "log")).entries[0]!;
+  assert.deepEqual(entry.author, author);
+  assert.deepEqual(entry.committer, committer);
+}
 
 // ========================
 // Git port schema and validation tests
@@ -214,6 +224,96 @@ test("git init rejects non-absolute path", () => {
 // ========================
 // Git adapter commit tests
 // ========================
+
+test("Git attribution: native repository roles and subsequent configuration changes are preserved", () => {
+  withGitAdapter((git, _runtime, root) => {
+    const path = join(root, "configured-identity");
+    git.init({ path, bare: false, initialBranch: "main", identity: IDENTITY }, makeContext("/", "init"));
+    const configPath = join(path, ".git", "config");
+    const initial = readFileSync(configPath, "utf8");
+    const context = defaultOperationContext(path, undefined, "commit");
+    for (const suffix of ["first", "second"]) {
+      const author = { name: `Author ${suffix}`, email: `${suffix}-author@example.invalid` };
+      const committer = { name: `Committer ${suffix}`, email: `${suffix}-committer@example.invalid` };
+      const declared = `${initial}\n[author]\nname = ${author.name}\nemail = ${author.email}\n[committer]\nname = ${committer.name}\nemail = ${committer.email}\n`;
+      const written = atomicWriteFile(configPath, declared);
+      assert.ok(written.success, written.reason);
+      git.commit({ path, message: suffix, allowEmpty: true, stageAll: false }, context);
+      const actual = git.log({ path, maxCount: 1, format: "full" }, context).entries[0]!;
+      assert.deepEqual(actual.author, author);
+      assert.deepEqual(actual.committer, committer);
+      assert.equal(readFileSync(configPath, "utf8"), declared);
+    }
+  });
+});
+
+test("Git attribution: native worktree configuration overrides the repository identity", () => {
+  withGitAdapter((git, _runtime, root) => {
+    const path = join(root, "worktree-identity");
+    git.init({ path, bare: false, initialBranch: "main", identity: IDENTITY }, makeContext("/", "init"));
+    const configPath = join(path, ".git", "config");
+    const main = `${readFileSync(configPath, "utf8")}\n[extensions]\nworktreeConfig = true\n[user]\nname = Repository Fixture\nemail = repository@example.invalid\n`;
+    const written = atomicWriteFile(configPath, main);
+    assert.ok(written.success, written.reason);
+    const localPath = join(path, ".git", "config.worktree");
+    const local = "[user]\nname = Worktree Fixture\nemail = worktree@example.invalid\n";
+    const localWritten = atomicWriteFile(localPath, local);
+    assert.ok(localWritten.success, localWritten.reason);
+    const context = defaultOperationContext(path, undefined, "commit");
+    git.commit({ path, message: "worktree identity", allowEmpty: true, stageAll: false }, context);
+    const actual = git.log({ path, maxCount: 1, format: "full" }, context).entries[0]!;
+    assert.deepEqual(actual.author, { name: "Worktree Fixture", email: "worktree@example.invalid" });
+    assert.deepEqual(actual.committer, actual.author);
+    assert.equal(readFileSync(configPath, "utf8"), main);
+    assert.equal(readFileSync(localPath, "utf8"), local);
+  });
+});
+
+test("Git attribution: an explicit commit request wins over context and environment identities", () => {
+  withGitAdapter((git, _runtime, root) => {
+    const path = join(root, "explicit-identity");
+    git.init({ path, bare: false, initialBranch: "main", identity: IDENTITY }, makeContext("/", "init"));
+    const identity = { name: "Requested Fixture", email: "requested@example.invalid" };
+    const context = { ...makeContext(path, "commit"), environment: {
+      GIT_AUTHOR_NAME: "Environment Fixture", GIT_AUTHOR_EMAIL: "environment@example.invalid",
+      GIT_COMMITTER_NAME: "Environment Fixture", GIT_COMMITTER_EMAIL: "environment@example.invalid",
+    } };
+    git.commit({ path, message: "explicit request", identity, allowEmpty: true, stageAll: false }, context);
+    const actual = git.log({ path, maxCount: 1, format: "full" }, context).entries[0]!;
+    assert.deepEqual(actual.author, identity);
+    assert.deepEqual(actual.committer, identity);
+  });
+});
+
+for (const configuredRole of ["none", "author", "committer"] as const) {
+test(`Git attribution: ${configuredRole}-only configuration refuses before staging, including attempts to weaken the floor`, () => {
+  withGitAdapter((git, _runtime, root) => {
+    const path = join(root, "missing-identity");
+    git.init({ path, bare: false, initialBranch: "main", identity: IDENTITY }, makeContext("/", "init"));
+    if (configuredRole !== "none") {
+      const configPath = join(path, ".git", "config");
+      const written = atomicWriteFile(configPath, `${readFileSync(configPath, "utf8")}\n[${configuredRole}]\nname = Role Fixture\nemail = role@example.invalid\n`);
+      assert.ok(written.success, written.reason);
+    }
+    writeFileSync(join(path, "unstaged.txt"), "preserve as untracked");
+    const indexPath = join(path, ".git", "index");
+    const indexBefore = existsSync(indexPath) ? readFileSync(indexPath) : null;
+    const fakeGlobal = join(root, "unadmitted-global-config");
+    const written = atomicWriteFile(fakeGlobal, "[user]\nname = Unadmitted Fixture\nemail = unadmitted@example.invalid\n");
+    assert.ok(written.success, written.reason);
+    const context = { ...defaultOperationContext(path, undefined, "commit"), environment: {
+      GIT_CONFIG_GLOBAL: fakeGlobal, GIT_CONFIG_NOSYSTEM: "0", GIT_OPTIONAL_LOCKS: "1",
+      GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "user.useConfigOnly", GIT_CONFIG_VALUE_0: "false",
+    } };
+    assert.throws(() => git.commit({ path, message: "must refuse", allowEmpty: false, stageAll: true }, context));
+    assert.deepEqual(existsSync(indexPath) ? readFileSync(indexPath) : null, indexBefore);
+    const status = git.status({ path, porcelain: 2, showIgnored: false }, context);
+    assert.equal(status.unborn, true);
+    assert.deepEqual(status.entries.map((entry) => ({ path: entry.path, staged: entry.staged, untracked: entry.untracked })),
+      [{ path: "unstaged.txt", staged: false, untracked: true }]);
+  });
+});
+}
 
 test("git commit creates a commit with a message", () => {
   withGitAdapter((git, _runtime, root) => {
@@ -708,9 +808,10 @@ test("rollback with revert creates a revert commit", () => {
     git.commit({ path: repoPath, message: "C2", identity: IDENTITY, allowEmpty: false, stageAll: true }, makeContext(repoPath, "commit"));
     const secondSha = git.log({ path: repoPath, maxCount: 1, format: "full" }, makeContext(repoPath, "log")).entries[0]!.sha;
     const result = git.rollback(
-      { path: repoPath, target: secondSha, identity: IDENTITY, mode: "revert" },
+      { path: repoPath, target: secondSha, identity: REQUEST_IDENTITY, mode: "revert" },
       makeContext(repoPath, "rollback"),
     );
+    assertHeadRoles(git, repoPath, REQUEST_IDENTITY, REQUEST_IDENTITY);
     assert.ok(result.reverted);
     assert.ok(result.commitSha !== null);
   });
@@ -815,10 +916,15 @@ test("merge with no-fast-forward creates a merge commit", () => {
     git.checkout({ path: repoPath, ref: "main" }, makeContext(repoPath, "checkout"));
     writeFileSync(join(repoPath, "main.txt"), "main");
     git.commit({ path: repoPath, message: "C3", identity: IDENTITY, allowEmpty: false, stageAll: true }, makeContext(repoPath, "commit"));
+    git.branch({ path: repoPath, name: "replay", checkout: true }, makeContext(repoPath, "branch"));
+    git.rebase({ path: repoPath, branch: "feature", identity: REQUEST_IDENTITY }, defaultOperationContext(repoPath, undefined, "rebase"));
+    assertHeadRoles(git, repoPath, IDENTITY, REQUEST_IDENTITY);
+    git.checkout({ path: repoPath, ref: "main" }, makeContext(repoPath, "checkout"));
     const result = git.merge(
-      { path: repoPath, branch: "feature", identity: IDENTITY, noFastForward: true, noCommit: false },
+      { path: repoPath, branch: "feature", identity: REQUEST_IDENTITY, noFastForward: true, noCommit: false },
       makeContext(repoPath, "merge"),
     );
+    assertHeadRoles(git, repoPath, REQUEST_IDENTITY, REQUEST_IDENTITY);
     assert.ok(!result.fastForward);
     assert.ok(result.merged);
     assert.ok(result.commitSha !== null);
@@ -873,6 +979,14 @@ test("pull from a local remote updates the branch", () => {
     );
     assert.ok(result.fastForward || result.upToDate);
     assert.equal(result.conflicts.length, 0);
+
+    writeFileSync(join(sourcePath, "file.txt"), "v3");
+    git.commit({ path: sourcePath, message: "C3", identity: IDENTITY, allowEmpty: false, stageAll: true }, makeContext(sourcePath, "commit"));
+    git.pull(
+      { path: destPath, remote: "origin", branch: "main", reconciliation: "merge", identity: REQUEST_IDENTITY },
+      makeContext(destPath, "pull"),
+    );
+    assertHeadRoles(git, destPath, REQUEST_IDENTITY, REQUEST_IDENTITY);
   });
 });
 
