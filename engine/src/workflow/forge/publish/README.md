@@ -12,3 +12,11 @@ The publisher App's work on the forge (`app-registry.ts` names this folder as it
 2. Mint the publisher App's installation token from the `publish` environment's `PUBLISHER_APP_KEY` and `PUBLISHER_APP_CLIENT_ID`, exported as `BRIDLEWISE_PUBLISHER_TOKEN`.
 3. Build, check and publish: `harness promote forge-publish --source HEAD --out projection-receipt.json`. The first promotion onto the seeded product adds `--accept-target-edits <the plan's exact list> --allow-deletions --reason <text>`.
 4. Attest `projection-receipt.json` (`actions/attest`, the receipt as the subject).
+
+## Preparing the first product branch
+
+Before the first projection, the original preview tip and annotated release tags must be available at their original Git object IDs. Run the manual **Prepare the first product seed** workflow on the development default branch. Supply a JSON object with `sourceRepositoryId`, `destinationRepositoryId`, `tip` and `tags`. Each tag entry contains its original `name`, annotated `object` ID and peeled `commit` ID. Use all tags from the reviewed preview repository.
+
+The tooling entry `engine/scripts/tooling/seed-product.ts` verifies both numeric IDs against the configured public Forge roles. It fetches the public preview history into private bare storage, checks the native product tip, release objects and first-parent ancestry, then creates the product branch and tags in one local Git transaction. It verifies that a hosted dispatch ran in the requested development repository. It reads the trunk default and destination refs, refuses partial or conflicting seeds, and rechecks both public names against their numeric IDs after those sequential observations. Its result identifies the recovered tree, tags and observed destination state. The temporary object store is released after verification.
+
+Hosted publication remains a separate step. Historical tag workflows can run a release job on tag creation. The publisher must resolve that behavior before sending those objects and refs to the development repository. GitHub releases, assets and attestations remain associated with their original repository.
