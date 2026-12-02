@@ -5,7 +5,7 @@ import { SecurityError } from "../../src/kernel/errors.ts";
 import { createGitTools } from "../../src/runtime/git-tools.ts";
 import type { GitPort, GitRuntime } from "../../src/git/git-adapter.ts";
 import type { GitAdapterOptions } from "../../src/git/git-adapter.ts";
-import type { GitEffectRecorder, GitCommitRequest } from "../../src/git/git-port.ts";
+import type { GitEffectRecorder, GitCommitRequest, GitOperationContext, GitIdentity } from "../../src/git/git-port.ts";
 import { createPrivacyPolicy } from "../../src/privacy/privacy-policy.ts";
 import type { WorkspaceGitConfig } from "../../src/kernel/config-contracts.ts";
 
@@ -179,6 +179,43 @@ test("git-tools: git_commit returns the commit sha", () => {
   });
   const result = callTool(tools, "git_commit", { message: "test commit" }) as { commitSha: string };
   assert.equal(result.commitSha, "abc123");
+});
+
+function assertCommitAttributionForwarding(identity: GitIdentity | undefined): void {
+  const seen: { request: GitCommitRequest; context: GitOperationContext }[] = [];
+  const base = makeMockGitPort();
+  const port: GitPort = {
+    ...base,
+    commit(request, context) {
+      seen.push({ request, context });
+      return base.commit(request, context);
+    },
+  };
+  const tools = createGitTools({
+    repositoryRoot: "/repo",
+    config: WORKSPACE_GIT,
+    gitExecutablePath: "/usr/bin/git",
+    adapterFactory: makeMockAdapterFactory(port),
+    ...(identity === undefined ? {} : { identity }),
+  });
+  callTool(tools, "git_commit", { message: "preserve caller attribution", stageAll: false });
+  assert.equal(seen.length, 1);
+  const actual = seen[0]!;
+  if (identity === undefined) {
+    assert.equal(Object.hasOwn(actual.context, "identity"), false, "native Git resolution receives no fabricated context override");
+    assert.equal(Object.hasOwn(actual.request, "identity"), false, "the commit request also leaves native resolution intact");
+  } else {
+    assert.deepEqual(actual.context.identity, identity);
+    assert.deepEqual(actual.request.identity, identity);
+  }
+}
+
+test("git-tools: omitted attribution reaches both the adapter context and commit request unchanged", () => {
+  assertCommitAttributionForwarding(undefined);
+});
+
+test("git-tools: explicit attribution reaches both the adapter context and commit request unchanged", () => {
+  assertCommitAttributionForwarding({ name: "Jose\u0301 Native Contributor", email: "requested@example.invalid" });
 });
 
 // ---------------------------------------------------------------------------
