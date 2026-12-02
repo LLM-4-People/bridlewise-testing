@@ -22,6 +22,7 @@ import {
   type HarnessMetricsOutput,
   type HarnessRollbackOutput,
 } from "../../src/workflow/harness-commands.ts";
+import { ARCHITECTURE_MODULES_PATH, architectureModulesText } from "../../src/workflow/architecture-module-entries.ts";
 import { generatorReport, runScriptSubprocess } from "../../src/workflow/script-subprocess.ts";
 import { boundedEnding, kernelCpuLimit, type SubprocessBounds } from "../../src/process/subprocess-bounds.ts";
 import { subprocessBounds } from "../../src/workflow/workflow-config.ts";
@@ -643,6 +644,7 @@ async function syncOverStandIn(checkEnding: string, bundleExit = 0): Promise<Awa
   try {
     const engine = join(dir, "engine");
     mkdirSync(join(engine, "src"), { recursive: true });
+    writeFileSync(join(engine, ARCHITECTURE_MODULES_PATH), architectureModulesText({ defaults: [], entries: [] }));
     mkdirSync(join(engine, "scripts"), { recursive: true });
     execFileSync("git", ["init", "-q", dir]);
     const resultOwner = pathToFileURL(resolve("src", "workflow", "command-result.ts")).href;
