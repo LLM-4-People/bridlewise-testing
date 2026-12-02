@@ -223,10 +223,10 @@
     <div class="goal">
       <h1>{fixture.title}</h1>
       <p class="fixture-notice" role="note">{REPLAY_NOTICE}</p>
-      {#if journey.phase === "ready"}<p class="purpose">{fixture.guide.purpose}</p>{/if}
+      {#if journey.phase === "ready" && !embedded}<p class="purpose">{fixture.guide.purpose}</p>{/if}
     </div>
 
-    <section class="story" aria-label="Guided example">
+    <section class="story" class:opening={journey.phase === "ready"} aria-label="Guided example">
       {#if journey.phase !== "ready"}
         {@render storyRecord()}
       {/if}
@@ -241,6 +241,7 @@
           </div>
         {/if}
       </nav>
+      {#if journey.phase === "ready"}{@render storyRecord()}{/if}
       <nav class="guide-path" aria-label="Example journey">
         <ol>
           {#each projection.steps as step, index}
@@ -248,7 +249,6 @@
           {/each}
         </ol>
       </nav>
-      {#if journey.phase === "ready"}{@render storyRecord()}{/if}
     </section>
 
     <details class="advanced" bind:open={advanced}>
@@ -308,6 +308,21 @@
   .story-heading .progress { display: block; }
   .story-heading .story-navigation { flex-shrink: 0; max-width: 50%; margin-top: 0; }
   .story-record { border-top: var(--hairline-w) solid var(--line-1); margin-top: var(--sp-4); padding: var(--sp-5) 0; min-width: 0; overflow-wrap: anywhere; scroll-margin-block: var(--sp-2); }
+  .story.opening { border-top: 0; padding-top: 0; }
+  .opening .story-record {
+    /* The prompt introduces the source sheet on the page. The normal chat
+       bubble would frame the same code twice. */
+    --bubble-pad-x: 0px;
+    --bubble-pad-y: 0px;
+    --ground-3: var(--ground-0);
+    --line-2: transparent;
+    --shadow-sheet: none;
+    --ground-1: var(--ground-2);
+    --f-code-size: clamp(var(--f-ui-size), 2.7vw, var(--f-prose-size));
+    margin-top: var(--sp-3);
+    padding-block: 0;
+    border-top: 0;
+  }
   .recorded-check { border-top: var(--hairline-w) solid var(--line-2); margin-top: var(--sp-4); padding-top: var(--sp-4); }
   .story-navigation { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); margin-top: var(--sp-4); }
   .story-navigation .primary { scroll-margin-block: var(--sp-2); }
@@ -330,13 +345,14 @@
   .embedded { min-height: 0; }
   .embedded main { padding: var(--sp-2) var(--sp-3); }
   .embedded h1 { margin-bottom: var(--sp-2); font-size: var(--f-page-h3); letter-spacing: var(--f-page-heading-track); }
+  .embedded .goal h1 { font-size: clamp(var(--f-page-h3), 5vw, var(--f-page-h2)); }
   .embedded .fixture-notice { margin-block: var(--sp-2); }
   .embedded .goal { margin-bottom: var(--sp-2); }
   .embedded .story { padding-top: var(--sp-2); }
   .embedded .story-heading { margin-bottom: var(--sp-2); }
   .embedded .guide-path { margin-top: var(--sp-2); }
   .embedded .story-navigation { margin-top: var(--sp-2); }
-  .embedded .story-record { padding-block: var(--sp-4); }
+  .embedded .story:not(.opening) .story-record { padding-block: var(--sp-4); }
   .embedded .flow-surface { height: var(--demo-flow-h); }
   @media (min-width: 1000px) {
     .public-replay:not(.embedded) main { display: grid; grid-template-columns: minmax(0, 0.75fr) minmax(0, 1.4fr); gap: 0 var(--sp-7); }

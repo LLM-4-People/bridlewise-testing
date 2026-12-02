@@ -69,8 +69,9 @@ describe("public replay uses the recorded product projection", () => {
     expect(within(navigator).getAllByRole("listitem")).toHaveLength(record.guide.steps.length);
     expect(within(navigator).getByRole("list").tagName).toBe("OL");
     expect(within(navigator).getAllByRole("button").map((button) => button.textContent?.trim())).toEqual(record.guide.steps.map((step, index) => String(index + 1) + " " + (step.label ?? step.title)));
-    expect(view.getByRole("button", { name: "Start the example" }).compareDocumentPosition(navigator) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(navigator.compareDocumentPosition(view.getByLabelText("Example task")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const task = view.getByLabelText("Example task");
+    expect(view.getByRole("button", { name: "Start the example" }).compareDocumentPosition(task) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(task.compareDocumentPosition(navigator) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(view.queryByRole("heading", { name: "Start with this task." })).toBeNull();
     const step = within(navigator).getByRole("button", { name: "1 Change" });
     await fireEvent.click(step);
