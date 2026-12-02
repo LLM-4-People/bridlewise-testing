@@ -40,8 +40,8 @@ import { join, relative } from "node:path";
 import test from "node:test";
 
 import { architectureManifestOf } from "../../src/architecture-manifest.ts";
-import { ARCHITECTURE_MODULES_PATH, readArchitectureModuleDecisions } from "../../src/workflow/architecture-module-entries.ts";
-import { repositoryArchitectureManifest } from "../../scripts/verification/architecture.ts";
+import { architectureModuleDecisionSources, readArchitectureModuleDecisionFamily } from "../../src/workflow/architecture-module-entries.ts";
+import { architectureSourcePaths, repositoryArchitectureManifest } from "../../scripts/verification/architecture.ts";
 import { walk } from "../../scripts/verification/source-walk.ts";
 
 const ROOT = process.cwd();
@@ -298,13 +298,15 @@ test("R48-H: no duplicate module ids in the architecture (one id per module)", (
   if (dups.length > 0) {
     assert.fail(
       `R48-H: ${dups.length} duplicate module id(s) in the architecture:\n${dups.map(([id, c]) => `  ${id} (x${c})`).join("\n")}\n` +
-        `Fix: give one of each its own id in ${ARCHITECTURE_MODULES_PATH} (one-registered-cohesive-owner-per-responsibility).`,
+        `Fix: give one of each its own id in its owning architecture decision file (family root or activated domain; one-registered-cohesive-owner-per-responsibility).`,
     );
   }
 });
 
 test("R48-H: every module decision names a file on disk (no stale/dead entries)", () => {
-  const { entries } = readArchitectureModuleDecisions(read(join(ROOT, ARCHITECTURE_MODULES_PATH)));
+  const { entries } = readArchitectureModuleDecisionFamily(
+    architectureModuleDecisionSources(architectureSourcePaths(ROOT), (path) => read(join(ROOT, path))),
+  ).decisions;
   const missing = entries.map((entry) => entry.path).filter((p) => !existsSync(join(ROOT, p)));
   if (missing.length > 0) {
     assert.fail(
