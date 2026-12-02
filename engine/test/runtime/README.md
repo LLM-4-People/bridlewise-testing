@@ -1,4 +1,4 @@
-# runtime
+# Runtime
 
 These tests exercise a session from its first provider request through tool calls, timeline recording and the final response. Smaller suites cover individual adapters, stream formats and configuration choices.
 
