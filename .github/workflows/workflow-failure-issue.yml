@@ -16,6 +16,7 @@ permissions:
   contents: read
   issues: write
   actions: read
+  pull-requests: read
 
 jobs:
   report:
@@ -28,4 +29,5 @@ jobs:
       contents: read
       issues: write
       actions: read
+      pull-requests: read
     uses: ./.github/workflows/reusable-workflow-failure.yml

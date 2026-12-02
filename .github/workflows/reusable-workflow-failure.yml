@@ -7,6 +7,12 @@ permissions:
   contents: read
   issues: write
   actions: read
+  pull-requests: read
+
+concurrency:
+  group: failure-report-${{ github.repository }}
+  queue: max
+  cancel-in-progress: false
 
 jobs:
   report:
@@ -18,106 +24,279 @@ jobs:
       GH_REPO: ${{ github.repository }}
       RUN_ID: ${{ github.event.workflow_run.id }}
       RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
-      RUN_NAME: ${{ github.event.workflow_run.name }}
-      RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
-      RUN_URL: ${{ github.event.workflow_run.html_url }}
-      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-      HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
-      EVENT: ${{ github.event.workflow_run.event }}
-      PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
     steps:
       - name: Report failure or recovery
         shell: bash
+        env:
+          TMPDIR: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          if [ "$RUN_CONCLUSION" != "failure" ] && [ "$RUN_CONCLUSION" != "success" ]; then
-            echo "No issue action for conclusion: $RUN_CONCLUSION"
-            exit 0
-          fi
+          shopt -s inherit_errexit
 
-          # A merge-queue run reports on its own pull request: a failed group
-          # removes the PR from the queue, and its throwaway
-          # gh-readonly-queue/* branch never recovers, so an issue for it
-          # would stay open forever.
-          if [ "$EVENT" = "merge_group" ]; then
-            echo "No issue action for a merge-queue run: the queue reports it on the PR"
-            exit 0
-          fi
-
-          if [ -n "${PR_NUMBER:-}" ]; then
-            target="PR #${PR_NUMBER}"
-          elif [ -n "${HEAD_BRANCH:-}" ]; then
-            target="branch ${HEAD_BRANCH}"
-          else
-            target="commit ${HEAD_SHA:0:7}"
-          fi
-          title="Workflow failure: ${RUN_NAME} on ${target}"
-
-          # ci-failure is declared in docs/community/labels.json and written by
-          # the forge alone (harness forge apply): this report only uses it, and
-          # a missing label is a loud failure here, never a label made on the fly.
-          if ! gh api "repos/${GH_REPO}/labels/ci-failure" --silent; then
-            echo "::error::the declared ci-failure label is missing on ${GH_REPO}: run harness forge apply" >&2
+          # The runner supplies this root before Bash starts, including its own
+          # here-string spill files. Refuse an alias of /tmp before any API read.
+          if [[ "$TMPDIR" != "$RUNNER_TEMP" || "$TMPDIR" != /* || "$TMPDIR" == / || "$TMPDIR" == /tmp || "$TMPDIR" == /tmp/* ||
+                "$TMPDIR" == *//* || "/$TMPDIR/" == */./* || "/$TMPDIR/" == */../* ||
+                ! -d "$TMPDIR" || ! -w "$TMPDIR" ]]; then
+            echo '::error::Reporter TMPDIR must be the writable absolute runner temporary root outside /tmp, with no dot or repeated-slash segments.'
             exit 1
           fi
+          temp_parent="$TMPDIR"
+          while [[ -n "$temp_parent" ]]; do
+            if [[ -L "$temp_parent" ]]; then
+              echo '::error::Reporter TMPDIR must not traverse a symbolic link.'
+              exit 1
+            fi
+            temp_parent="${temp_parent%/*}"
+          done
 
-          existing="$(gh issue list \
-            --state open \
-            --label ci-failure \
-            --limit 100 \
-            --json number,title \
-            | jq -r --arg title "$title" '.[] | select(.title == $title) | .number' \
-            | head -n 1)"
+          # This legacy reporter executes no checked-out or downloaded code. Event
+          # values are data only; the API supplies every identity used for a write.
+          [[ "$RUN_ID" =~ ^[1-9][0-9]*$ && "$RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          [[ "$GH_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
+          base="repos/$GH_REPO"
+          # Retain only the authenticated fields the ownership and currency checks use.
+          read_run() {
+            gh api -- "$1" | jq -c '{
+              id, workflow_id, run_number, run_attempt, head_sha, head_branch, status, conclusion, event, name, html_url,
+              repository:{full_name:.repository.full_name}, head_repository:{full_name:.head_repository.full_name},
+              pull_requests:(.pull_requests | if type == "array" then .[:2] | map({number}) else null end)
+            }'
+          }
+          run="$(read_run "$base/actions/runs/$RUN_ID")"
+          jq -e --arg repo "$GH_REPO" --argjson id "$RUN_ID" '
+            .id == $id and .repository.full_name == $repo and
+            (.workflow_id | type == "number") and .workflow_id > 0 and
+            (.run_number | type == "number") and (.run_attempt | type == "number")
+          ' <<< "$run" >/dev/null
+          if [[ "$(jq -r '.run_attempt' <<< "$run")" != "$RUN_ATTEMPT" ]]; then
+            echo 'No issue action: the delivered attempt has been superseded.'
+            exit 0
+          fi
+          conclusion="$(jq -r '.conclusion' <<< "$run")"
+          if [[ "$(jq -r '.status' <<< "$run")" != completed || "$conclusion" != failure && "$conclusion" != success ]]; then
+            echo 'No issue action for a nonterminal failure/recovery.'
+            exit 0
+          fi
+          if [[ "$(jq -r '.event' <<< "$run")" == merge_group ]]; then
+            echo 'No issue action for a merge-queue run: the queue reports it on the PR.'
+            exit 0
+          fi
+          # A workflow_run may omit pull_requests even for a real PR. Resolve
+          # that case from the commit's GitHub association, including forks.
+          # Each call handles runs of one commit and head repository/branch.
+          bind_pr_scope() {
+            local rows="$1" missing sha branch_name head_repo pulls number
+            missing="$(jq -c '[.[] | select(.event == "pull_request" and .pull_requests == []) |
+              [.head_sha,.head_branch,.head_repository.full_name]] | unique' <<< "$rows")"
+            if [[ "$missing" == "[]" ]]; then printf '%s\n' "$rows"; return; fi
+            jq -e 'length == 1' <<< "$missing" >/dev/null
+            sha="$(jq -r '.[0][0]' <<< "$missing")"
+            branch_name="$(jq -r '.[0][1] // empty' <<< "$missing")"
+            head_repo="$(jq -r '.[0][2] // empty' <<< "$missing")"
+            if [[ ! "$sha" =~ ^[0-9a-f]{40}$ || -z "$head_repo" || -z "$branch_name" ]]; then printf '%s\n' "$rows"; return; fi
+            pulls="$(gh api --paginate --slurp -- "$base/commits/$sha/pulls?per_page=100")"
+            number="$(jq -er --arg repo "$GH_REPO" --arg fork "$head_repo" --arg branch "$branch_name" '
+              if type != "array" or length == 0 or any(.[]; type != "array") then error("invalid commit-associated PR pages") else add end |
+              map(select(.base.repo.full_name == $repo and .head.repo.full_name == $fork and .head.ref == $branch) | .number) |
+              unique | if length == 1 and (.[0] | type == "number" and . > 0 and floor == .) then .[0] else 0 end' <<< "$pulls")"
+            jq -c --argjson n "$number" 'map(if $n > 0 and .event == "pull_request" and .pull_requests == []
+              then .pull_requests = [{number:$n}] else . end)' <<< "$rows"
+          }
+          scope_filter='def scope: if .event == "pull_request" then
+              if (.pull_requests | type == "array" and length == 1) and (.pull_requests[0].number | type == "number" and . > 0 and floor == .)
+              then "PR #\(.pull_requests[0].number)" else null end
+            elif (.head_branch | type) == "string" and .head_branch != "" then "branch \(.head_branch)" else null end;'
+          run="$(bind_pr_scope "$(jq -c '[.]' <<< "$run")" | jq -c '.[0]')"
+          target="$(jq -r "$scope_filter scope // empty" <<< "$run")"
+          if [[ -z "$target" ]]; then echo 'No issue action: the run has no unique authenticated scope.'; exit 0; fi
+          workflow="$(jq -r '.workflow_id' <<< "$run")"
+          branch="$(jq -r '.head_branch' <<< "$run")"
+          pr="$(jq -r 'if .event == "pull_request" then .pull_requests[0].number else empty end' <<< "$run")"
 
-          if [ "$RUN_CONCLUSION" = "success" ]; then
-            if [ -z "$existing" ]; then
-              echo "No open failure issue for: $title"
+          # Full Link pagination, including total-count refusal for object lists. A
+          # server cap, changing count, malformed page or duplicate run is not a prefix.
+          object_list() {
+            gh api --paginate --slurp -- "$1" | jq -ce --arg key "$2" '
+              if length > 0 and all(.[]; (.[$key] | type) == "array" and (.total_count | type) == "number") and
+                ([.[].total_count] | unique | length) == 1 then
+                # GitHub documents a 1,000-result ceiling on filtered workflow
+                # run searches; a capped count is not evidence of completeness.
+                .[0].total_count as $count |
+                if $key == "workflow_runs" and $count >= 1000 then error("workflow run search reached GitHub search ceiling") else . end |
+                [.[].[$key][]] |
+                if length == $count and ([.[].id] | unique | length) == length then . else error("incomplete or changing API list") end
+              else error("invalid API pages") end'
+          }
+          current_head() {
+            if [[ -n "$pr" ]]; then
+              gh api -- "$base/pulls/$pr" | jq -r --argjson number "$pr" --arg repo "$GH_REPO" --arg branch "$branch" --arg headRepo "$(jq -r '.head_repository.full_name' <<< "$run")" '
+                if .number == $number and .state == "open" and .base.repo.full_name == $repo and .head.repo.full_name == $headRepo and .head.ref == $branch
+                then .head.sha | select(type == "string" and test("^[0-9a-f]{40}$")) else empty end'
+            else
+              jq -e --arg repo "$GH_REPO" '.head_repository.full_name == $repo' <<< "$run" >/dev/null
+              ref="$(jq -nr --arg branch "$branch" '$branch | @uri')"
+              gh api -- "$base/git/ref/heads/$ref" | jq -er '.object.sha | select(test("^[0-9a-f]{40}$"))'
+            fi
+          }
+          current_run() {
+            local head runs
+            head="$(current_head)"
+            if [[ "$head" != "$(jq -r '.head_sha' <<< "$run")" ]]; then printf 'null\n'; return; fi
+            runs="$(object_list "$base/actions/workflows/$workflow/runs?head_sha=$head&per_page=100" workflow_runs)"
+            runs="$(jq -c --argjson source "$run" 'map(select(.head_sha == $source.head_sha and .repository.full_name == $source.repository.full_name
+              and .head_repository.full_name == $source.head_repository.full_name and .head_branch == $source.head_branch
+              and .workflow_id == $source.workflow_id and ((.event == "pull_request") == ($source.event == "pull_request"))) |
+              if .id == $source.id then .pull_requests = $source.pull_requests else . end)' <<< "$runs")"
+            bind_pr_scope "$runs" | jq -c --arg target "$target" "$scope_filter
+              map(select(scope == \$target or scope == null)) | sort_by([.run_number,.run_attempt,.id]) | last // null"
+          }
+          event_is_current() {
+            jq -e --argjson expected "$run" '.id == $expected.id and .run_attempt == $expected.run_attempt and .status == "completed" and .conclusion == $expected.conclusion' <<< "$latest" >/dev/null
+          }
+          # Closed and superseded PR heads have no live incident target.
+          if [[ -n "$pr" ]]; then
+            head="$(current_head)"
+            if [[ "$head" != "$(jq -r '.head_sha' <<< "$run")" ]]; then
+              echo 'No issue action: the PR is closed or its head has changed.'
               exit 0
             fi
-            # Pages label events can succeed after running only the visual check.
-            # Close a Docs site PR incident only after its site build succeeds too.
-            if [ "$RUN_NAME" = "Docs site" ] && [ "$EVENT" = "pull_request" ]; then
-              build="$(gh api --paginate \
-                "repos/${GH_REPO}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs?per_page=100" \
-                --jq '.jobs[] | select(.name == "Build the site") | .conclusion')"
-              if [ "$build" != "success" ]; then
-                echo "Keeping issue #${existing} open: this Pages attempt did not verify the site build."
+          fi
+
+          owner="${GH_REPO%%/*}"
+          repository="${GH_REPO#*/}"
+          gh api -- "$base/labels/ci-failure" >/dev/null
+          issues="$(gh api --paginate --slurp -- "$base/issues?state=open&labels=ci-failure&per_page=100" | jq -ce '
+            if type == "array" and length > 0 and all(.[]; type == "array") then add // [] | if ([.[].number] | unique | length) == length then . else error("changing issue pages") end else error("invalid issue pages") end')"
+
+          report_body() {
+            local source="$1" jobs
+            jobs="$(object_list "$base/actions/runs/$(jq -r '.id' <<< "$source")/attempts/$(jq -r '.run_attempt' <<< "$source")/jobs?per_page=100" jobs | jq -r '[.[] | select(.conclusion == "failure") | .name] | join(", ")')"
+            if [[ -z "$jobs" ]]; then jobs='No failed job name was returned by the API.'; fi
+            printf '%s\n' '## Failed workflow' '' \
+              "- Workflow: $(jq -r '.name' <<< "$source")" \
+              "- Repository: $GH_REPO" \
+              "- Scope: $(jq -r "$scope_filter scope" <<< "$source")" \
+              "- Commit: $(jq -r '.head_sha' <<< "$source")" \
+              "- Event: $(jq -r '.event' <<< "$source")" \
+              "- Run: $(jq -r '.html_url' <<< "$source")" \
+              "- Failed jobs: $jobs" '' \
+              'This issue is opened by the reusable failure reporter. It closes automatically when the same workflow succeeds for the same branch or pull request.'
+          }
+          # A run id survives reruns. Its previous terminal attempts are the history
+          # that proves a legacy body's failure and an owned recovery receipt.
+          run_attempts() {
+            local id="$1" latest attempt count result='[]' source
+            latest="$(read_run "$base/actions/runs/$id")"
+            count="$(jq -er '.run_attempt | select(type == "number" and . > 0 and floor == .)' <<< "$latest")"
+            while IFS= read -r attempt; do
+              if [[ "$attempt" == "$count" ]]; then source="$latest"; else source="$(read_run "$base/actions/runs/$id/attempts/$attempt")"; fi
+              jq -e --argjson id "$id" --argjson attempt "$attempt" '.id == $id and .run_attempt == $attempt' <<< "$source" >/dev/null
+              result="$(jq -c --argjson source "$source" '. + [$source]' <<< "$result")"
+            done < <(jq -nr --argjson count "$count" 'range($count;0;-1)')
+            bind_pr_scope "$result"
+          }
+          owned_issue() {
+            local number="$1" issue body provenance attempts source expected metadata comments receipts run_id sources
+            # gh -F interprets @file before GraphQL validates an Int. Reject
+            # malformed ids before any API call; the typed value also has a
+            # literal + prefix, which preserves integer conversion without @ IO.
+            jq -en --arg number "$number" 'if ($number | test("^[1-9][0-9]*$")) then true else error("invalid GitHub issue number") end' >/dev/null
+            issue="$(gh api -- "$base/issues/$number")"
+            if ! jq -e --arg actor "$actor" '.state == "open" and .pull_request == null and .user.login == $actor and .user.type == "Bot" and (.labels | length == 1 and .[0].name == "ci-failure") and ((.assignees // []) | length == 0) and .milestone == null and .type == null and .locked != true' <<< "$issue" >/dev/null; then return 0; fi
+            body="$(jq -r '.body // ""' <<< "$issue")"
+            # The exact legacy emitter is the contract, not the title or a planted
+            # projector marker. A copied/edited report remains the person's content.
+            provenance="$(jq -nr --arg body "$body" --arg repo "$GH_REPO" --arg target "$target" '
+              try ($body | split("\n")[] | capture("^- Run: https://github\\.com/(?<repo>[^/]+/[^/]+)/actions/runs/(?<id>[1-9][0-9]*)$") | select(.repo == $repo) | .id) catch empty')"
+            if [[ -z "$provenance" ]] || ! jq -e --arg target "$target" '(.body // "") | split("\n") | index("- Scope: " + $target) != null' <<< "$issue" >/dev/null; then return 0; fi
+            attempts="$(run_attempts "$provenance")"
+            source='null'
+            while IFS= read -r attempt_source; do
+              if ! jq -e --arg repo "$GH_REPO" --arg target "$target" --arg headRepo "$(jq -r '.head_repository.full_name' <<< "$run")" --argjson workflow "$workflow" "$scope_filter .head_repository.full_name == \$headRepo and .repository.full_name == \$repo and .workflow_id == \$workflow and scope == \$target and .status == \"completed\" and .conclusion == \"failure\" and .event != \"merge_group\"" <<< "$attempt_source" >/dev/null; then continue; fi
+              expected="$(report_body "$attempt_source")"
+              if [[ "$body" == "$expected" ]] && [[ "$(jq -r '.title' <<< "$issue")" == "Workflow failure: $(jq -r '.name' <<< "$attempt_source") on $target" ]]; then source="$attempt_source"; break; fi
+            done < <(jq -c '.[]' <<< "$attempts")
+            if [[ "$source" == null ]]; then return 0; fi
+            metadata="$(gh api graphql -f query='query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){body title lastEditedAt isPinned parent{number} blockedBy(first:1){totalCount} author{login} timelineItems(first:1,itemTypes:[RENAMED_TITLE_EVENT]){nodes{__typename} pageInfo{hasNextPage}}}}}' -f owner="$owner" -f name="$repository" -F number="+$number")"
+            if ! jq -e --arg body "$body" --arg title "$(jq -r '.title' <<< "$issue")" --arg actor "$actor" '.errors == null and (.data.repository.issue as $i | $i != null and $i.lastEditedAt == null and $i.isPinned == false and ($i | has("parent")) and $i.parent == null and $i.blockedBy.totalCount == 0 and $i.body == $body and $i.title == $title and $i.author.login == $actor and ($i.timelineItems.nodes | type == "array" and length == 0) and $i.timelineItems.pageInfo.hasNextPage == false)' <<< "$metadata" >/dev/null; then return 0; fi
+            # REST author identity is unchanged by a later human edit. Read every
+            # comment's edit metadata, not just its original bot author.
+            comments="$(gh api graphql --paginate --slurp -f query='query($owner:String!,$name:String!,$number:Int!,$endCursor:String){repository(owner:$owner,name:$name){issue(number:$number){comments(first:100,after:$endCursor){totalCount nodes{id body lastEditedAt author{login}} pageInfo{hasNextPage endCursor}}}}}' -f owner="$owner" -f name="$repository" -F number="+$number" | jq -ce '
+              if type == "array" and length > 0 and all(.[]; .errors == null and .data.repository.issue.comments != null and (.data.repository.issue.comments.nodes | type) == "array") then
+                map(.data.repository.issue.comments) | .[0].totalCount as $count |
+                if ([.[].totalCount] | unique | length) != 1 then error("changing comment count") else
+                  [.[].nodes[]] | if length == $count and ([.[].id] | unique | length) == length then . else error("incomplete comment pages") end end
+              else error("invalid comment metadata") end')"
+            if ! jq -e --arg actor "$actor" 'all(.[]; .author.login == $actor and .lastEditedAt == null)' <<< "$comments" >/dev/null; then return 0; fi
+            receipts="$(jq -c --arg repo "$GH_REPO" 'map(.body | try (
+              if startswith("Another failure was recorded: ") then
+                capture("^Another failure was recorded: https://github\\.com/(?<repo>[^/]+/[^/]+)/actions/runs/(?<run>[1-9][0-9]*)$") + {conclusion:"failure"}
+              else capture("^Recovered by https://github\\.com/(?<repo>[^/]+/[^/]+)/actions/runs/(?<run>[1-9][0-9]*) at (?<sha>[0-9a-f]{40})\\.$") + {conclusion:"success"} end
+              | select(.repo == $repo)) catch empty)' <<< "$comments")"
+            if [[ "$(jq length <<< "$receipts")" != "$(jq length <<< "$comments")" ]]; then return 0; fi
+            # Verify each distinct run against its receipts. Full REST run records
+            # and long comment histories never travel together as one argv item.
+            while IFS= read -r run_id; do
+              sources="$(run_attempts "$run_id")"
+              if ! printf '%s\n%s\n' "$sources" "$receipts" | jq -ne --arg id "$run_id" --arg repo "$GH_REPO" --arg target "$target" --arg headRepo "$(jq -r '.head_repository.full_name' <<< "$run")" --argjson workflow "$workflow" "$scope_filter
+                input as \$sources | all(input[] | select(.run == \$id); . as \$receipt |
+                  any(\$sources[]; .head_repository.full_name == \$headRepo and .repository.full_name == \$repo and .workflow_id == \$workflow
+                    and scope == \$target and .status == \"completed\" and .conclusion == \$receipt.conclusion and (\$receipt.sha == null or .head_sha == \$receipt.sha)))" >/dev/null; then return 0; fi
+            done < <(jq -r 'map(.run) | unique[]' <<< "$receipts")
+            if [[ "$conclusion" == failure && "$provenance" == "$RUN_ID" ]] ||
+              jq -e --arg id "$RUN_ID" --arg conclusion "$conclusion" 'any(.[]; .run == $id and .conclusion == $conclusion)' <<< "$receipts" >/dev/null; then
+              printf 'recorded\n'
+            else
+              printf 'owned\n'
+            fi
+          }
+          candidates="$(jq -r --arg scope "$target" '[.[] | select(.user.type == "Bot" and .pull_request == null) |
+            ((.body // "") | split("\n")) as $lines | select($lines[0] == "## Failed workflow" and ($lines[2] | strings | startswith("- Workflow: "))
+              and $lines[4] == ("- Scope: " + $scope) and .title == ("Workflow failure: " + ($lines[2] | ltrimstr("- Workflow: ")) + " on " + $scope))] |
+            sort_by(.number)[] | .number' <<< "$issues")"
+          if [[ -z "$candidates" && "$conclusion" == success ]]; then exit 0; fi
+          latest="$(current_run)"
+          if ! event_is_current; then
+            echo 'No issue action: this event is not the current-head terminal attempt.'
+            exit 0
+          fi
+          if [[ -n "$candidates" ]]; then
+            actor="$(gh api graphql -f query='query { viewer { login } }' | jq -er '.data.viewer.login | select(type == "string" and length > 0)')"
+            if [[ "$conclusion" == success && -n "$pr" && "$(jq -r '.name' <<< "$run")" == "Docs site" ]]; then
+              jobs="$(object_list "$base/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" jobs)"
+              if ! jq -e '[.[] | select(.name == "Build the site")] | length == 1 and .[0].status == "completed" and .[0].conclusion == "success"' <<< "$jobs" >/dev/null; then
+                echo 'No Docs issue recovery: this attempt did not complete the site build successfully.'
                 exit 0
               fi
             fi
-            gh issue comment "$existing" --body "Recovered by ${RUN_URL} at ${HEAD_SHA}."
-            gh issue close "$existing"
-            echo "Closed issue #${existing}"
-            exit 0
+            while IFS= read -r number; do
+              candidate="$(owned_issue "$number")"
+              if [[ -z "$candidate" ]]; then continue; fi
+              latest="$(current_run)"
+              if ! event_is_current; then echo 'Issue action held: the current run changed.'; exit 0; fi
+              if [[ "$conclusion" == failure ]]; then
+                if [[ "$candidate" != recorded ]]; then
+                  gh issue comment --repo "$GH_REPO" --body "Another failure was recorded: $(jq -r '.html_url' <<< "$run")" -- "$number"
+                fi
+                exit 0
+              fi
+              if [[ "$candidate" != recorded ]]; then
+                gh issue comment --repo "$GH_REPO" --body "Recovered by $(jq -r '.html_url' <<< "$run") at $(jq -r '.head_sha' <<< "$run")." -- "$number"
+                candidate="$(owned_issue "$number")"
+                latest="$(current_run)"
+                if [[ "$candidate" != recorded ]] || ! event_is_current; then
+                  echo 'Recovery close held: the issue or run changed after its comment.'
+                  exit 0
+                fi
+              fi
+              gh issue close --repo "$GH_REPO" -- "$number"
+              echo "Closed owned failure issue #$number"
+            done <<< "$candidates"
           fi
-
-          jobs="$(gh api \
-            "repos/${GH_REPO}/actions/runs/${RUN_ID}/jobs?filter=latest" \
-            --jq '[.jobs[] | select(.conclusion == "failure") | .name] | join(", ")')"
-          if [ -z "$jobs" ]; then
-            jobs="No failed job name was returned by the API."
-          fi
-
-          body="$(printf '%s\n' \
-            '## Failed workflow' \
-            '' \
-            "- Workflow: ${RUN_NAME}" \
-            "- Repository: ${GH_REPO}" \
-            "- Scope: ${target}" \
-            "- Commit: ${HEAD_SHA}" \
-            "- Event: ${EVENT}" \
-            "- Run: ${RUN_URL}" \
-            "- Failed jobs: ${jobs}" \
-            '' \
-            'This issue is opened by the reusable failure reporter. It closes automatically when the same workflow succeeds for the same branch or pull request.')"
-
-          if [ -n "$existing" ]; then
-            gh issue comment "$existing" --body "Another failure was recorded: ${RUN_URL}"
-            echo "Updated issue #${existing}"
-          else
-            url="$(gh issue create \
-              --title "$title" \
-              --body "$body" \
-              --label ci-failure)"
-            echo "Opened issue ${url}"
+          if [[ "$conclusion" == failure ]]; then
+            body="$(report_body "$run")"
+            latest="$(current_run)"
+            if ! event_is_current; then echo 'Failure report held: current head changed.'; exit 0; fi
+            gh issue create --repo "$GH_REPO" --title "Workflow failure: $(jq -r '.name' <<< "$run") on $target" --body "$body" --label ci-failure
           fi
