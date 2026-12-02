@@ -311,7 +311,8 @@ export function parsePushPorcelain(stdout: string): readonly PushedRef[] {
 export type GitCommitRequest = Readonly<{
   path: string;
   message: string;
-  identity: GitIdentity;
+  /** Explicit attribution override; otherwise use the context or native Git configuration. */
+  identity?: GitIdentity;
   allowEmpty: boolean;
   stageAll: boolean;
 }>;
@@ -573,7 +574,8 @@ export type GitError = Readonly<{
 
 export type GitOperationContext = Readonly<{
   workingDirectory: string;
-  identity: GitIdentity;
+  /** Absent means native per-role repository/worktree configuration, never a fabricated identity. */
+  identity?: GitIdentity;
   environment: Readonly<Record<string, string>>;
   timeoutMs: number;
   operation: GitOperationKind;
