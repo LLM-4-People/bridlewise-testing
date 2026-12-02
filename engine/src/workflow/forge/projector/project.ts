@@ -151,9 +151,16 @@ export function project(input: ProjectionInput): Projection {
   const statuses = itemStatuses(input.items, { decisions: input.decisions, recordedEvidence: new Set(input.recordedEvidence), repositoryUrl: input.repositoryUrl });
   const status = (item: InputItem): ItemStatus => statuses.get(item.id) ?? { state: "planned", because: "not judged" };
   const milestones = input.items.filter((item) => item.type === "Milestone").map((item) => milestoneObject(item, status(item), input));
-  const issues = [...input.items.map((item) => itemIssue(item, status(item), input)), ...input.mainRuns.map((run) => mainRedIssue(run, input))];
+  const trackerIssues = input.items.map((item) => itemIssue(item, status(item), input));
+  const issues = [...trackerIssues, ...input.mainRuns.map((run) => mainRedIssue(run, input))];
+  // Reuse each issue's source adoption: an unadopted record is no verified existing Project content.
+  const projectTarget = input.projectTarget;
+  const members: ProjectedObject[] = projectTarget === undefined ? [] : trackerIssues.flatMap((issue): ProjectedObject[] => issue.adopt === undefined ? [] : [{
+    class: "project-item", key: issue.key, adopt: issue.adopt,
+    fields: { projectId: projectTarget.id, issueKey: issue.key },
+  }]);
   const order = (object: ProjectedObject): number => PROJECTION_CLASSES.indexOf(object.class);
-  const objects = [...milestones, ...issues].sort((left, right) => order(left) - order(right) || compareUtf8Bytes(left.key, right.key));
+  const objects = [...milestones, ...issues, ...members].sort((left, right) => order(left) - order(right) || compareUtf8Bytes(left.key, right.key));
   return { schema: PROJECTION_SCHEMA, source: input.source, ledger: input.ledger, objects };
 }
 
