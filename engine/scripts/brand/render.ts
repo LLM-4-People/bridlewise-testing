@@ -179,20 +179,30 @@ export function verdictCounts(judged: readonly JudgedClaim[]): Record<JudgedClai
   return counts;
 }
 
+/** The labels people see; machine-readable verdicts keep their original spelling. */
+const VERDICT_LABELS: Readonly<Record<JudgedClaim["verdict"], string>> = Object.freeze({
+  holds: "Holds", retracted: "Retracted", unchecked: "Not checked in this build",
+  designed: "Designed, not built", "not-claimed": "Not claimed",
+});
+
+/** The labels and counts visible in the image and in its text alternative. */
+function cardRows(counts: ReturnType<typeof verdictCounts>) {
+  const row = (verdict: JudgedClaim["verdict"], label = VERDICT_LABELS[verdict]) => ({ verdict, label, count: counts[verdict] });
+  return [
+    row("holds", "Claims that hold"), row("retracted", "Retracted until their checks pass"),
+    ...(counts.unchecked > 0 ? [row("unchecked")] : []), row("designed"), row("not-claimed"),
+  ];
+}
+
 /** The same verdicts as the claims page, with the original DESIGN card's receipt. */
 export function socialCard(m: Words, counts: ReturnType<typeof verdictCounts>, commit: string): string {
-  const row = (verdict: JudgedClaim["verdict"], label: string) =>
-    `<div><dt>${label}</dt><dd data-verdict="${verdict}">${String(counts[verdict])}</dd></div>`;
   return [
     `<main id="main" class="social-card" data-commit="${h(commit)}">`,
     `<p class="social-brand">{% include brand-mark.svg %}<span>${h(m.name)}</span></p>`,
     `<h1>${h(m.promise)}</h1>`,
     '<dl class="social-receipt">',
-    row("holds", "Claims that hold"),
-    row("retracted", "Retracted until their checks pass"),
-    ...(counts.unchecked > 0 ? [row("unchecked", "Not checked in this build")] : []),
-    row("designed", "Designed, not built"),
-    row("not-claimed", "Not claimed, on purpose"),
+    ...cardRows(counts).map(({ verdict, label, count }) =>
+      `<div><dt>${h(label)}</dt><dd data-verdict="${verdict}">${String(count)}</dd></div>`),
     "</dl>",
     `<p class="social-status">${h(m.status)} Free and open source, ${h(m.license)}.</p>`,
     "</main>",
@@ -201,7 +211,8 @@ export function socialCard(m: Words, counts: ReturnType<typeof verdictCounts>, c
 
 /** The social image metadata for the shared layouts, with an explicit page image taking precedence. */
 export function socialPreview(m: Words, counts: ReturnType<typeof verdictCounts>): string {
-  const alt = h(`${m.name}. ${m.promise} ${counts.holds} claims hold, ${counts.retracted} retracted, ${counts.unchecked} unchecked, ${counts.designed} designed, ${counts["not-claimed"]} not claimed.`);
+  const totals = cardRows(counts).map(({ label, count }) => `${label}: ${String(count)}.`).join(" ");
+  const alt = h(`${m.name}. ${m.promise} ${totals} ${m.status} ${m.license}.`);
   return [
     "{% if page.image %}",
     "{% assign share_image = page.image %}{% assign share_alt = page.image_alt | default: page.title | escape %}",
@@ -228,15 +239,14 @@ export const SOCIAL_CARD_BLOCK = Object.freeze({
 
 /** The claims page body (HTML for the one site layout): every claim judged at the published commit. */
 export function claimsPage(m: Words, judged: readonly JudgedClaim[], commit: string, decisions: ReadonlyMap<string, DecisionState>, counts = verdictCounts(judged)): string {
-  const words: Readonly<Record<JudgedClaim["verdict"], string>> = { holds: "holds", retracted: "retracted", unchecked: "not checked in this build", designed: "designed, not built", "not-claimed": "not claimed" };
   const row = (j: JudgedClaim): string => {
     const c = j.claim;
     const proof = c.kind === "holds-when-green"
       ? `${j.checks.map((k) => `${k.runUrl === null ? h(k.id) : `<a href="${h(k.runUrl)}">${h(k.id)}</a>`} <span class="floor-state" data-status="${h(k.status)}">${h(k.status)}</span>`).join(" · ")}${c.evidence === null ? "" : ` · <a href="${h(siteBlob(c.evidence))}">${h(c.evidence)}</a>`}`
       : c.kind === "designed"
-        ? `decision <a href="${h(siteBlob(decisions.get(c.decision)?.path ?? "docs/decisions/README.md"))}">${h(c.decision)}</a>: ${h(decisions.get(c.decision)?.implementation ?? "unknown")}`
+        ? `Decision <a href="${h(siteBlob(decisions.get(c.decision)?.path ?? "docs/decisions/README.md"))}">${h(c.decision)}</a>: ${h(decisions.get(c.decision)?.implementation ?? "unknown")}`
         : `${h(c.reason)}${c.evidence === null ? "" : ` <a href="${h(siteBlob(c.evidence))}">Evidence</a>`}`;
-    return `<tr data-verdict="${j.verdict}"><td class="floor-claim">${h(c.text)}</td><td>${proof}</td><td><span class="floor-state" data-status="${j.verdict}">${h(words[j.verdict])}</span></td></tr>`;
+    return `<tr data-verdict="${j.verdict}"><td class="floor-claim">${h(c.text)}</td><td>${proof}</td><td><span class="floor-state" data-status="${j.verdict}">${h(VERDICT_LABELS[j.verdict])}</span></td></tr>`;
   };
   return [
     `<div class="floor-claims" data-commit="${h(commit)}">`,

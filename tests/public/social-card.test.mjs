@@ -54,7 +54,6 @@ test("brand build publishes the same judged claims and commit on the social card
     assert.equal(card.dataset.commit, status.source.commit);
     assert.equal(card.querySelector("h1")?.textContent.trim(), words.promise);
     assert.ok(card.textContent.includes(words.status));
-
     const counts = { holds: 0, retracted: 0, designed: 0, "not-claimed": 0 };
     const retracted = [];
     for (const claim of claims) {
@@ -63,6 +62,23 @@ test("brand build publishes the same judged claims and commit on the social card
         : claim.kind;
       counts[verdict]++;
       if (verdict === "retracted") retracted.push(claim.id);
+    }
+    const expectedRows = [
+      ["Claims that hold", counts.holds], ["Retracted until their checks pass", counts.retracted],
+      ["Designed, not built", counts.designed], ["Not claimed", counts["not-claimed"]],
+    ];
+    assert.deepEqual([...card.querySelectorAll("dt")].map(term => term.textContent), expectedRows.map(([label]) => label));
+    const expectedAlt = [
+      `${words.name}. ${words.promise}`, ...expectedRows.map(([label, count]) => `${label}: ${count}.`),
+      `${words.status} ${words.license}.`,
+    ].join(" ");
+    const preview = readFileSync(join(site, "_includes/social-preview.html"), "utf8");
+    const captured = /\{% capture share_alt %\}([\s\S]*?)\{% endcapture %\}/u.exec(preview);
+    assert.ok(captured, "the default image has a text alternative");
+    assert.equal(JSDOM.fragment(captured[1]).textContent, expectedAlt);
+    for (const verdict of ["designed", "not-claimed"]) {
+      const label = card.querySelector(`dd[data-verdict="${verdict}"]`).previousElementSibling.textContent;
+      for (const cell of ledger.querySelectorAll(`tr[data-verdict="${verdict}"] td:last-child`)) assert.equal(cell.textContent, label);
     }
     assert.deepEqual(result.retracted.toSorted(), retracted.toSorted());
     assert.equal(ledger.querySelectorAll("tbody tr").length, claims.length);
