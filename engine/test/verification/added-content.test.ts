@@ -157,6 +157,31 @@ function tracedGit(root: string, environment: NodeJS.ProcessEnv): Readonly<{call
     BRIDLEWISE_TEST_GIT_CALLS: calls, BRIDLEWISE_TEST_REAL_GIT: configuredGitRepository({}, root).executable}};
 }
 
+test("added increment lines and following prose keep their physical lines in staged and committed ranges", () => {
+  const { root, git, write, environment } = repository();
+  const path = "src/counter.ts";
+  write(path, "let counter = 0;\n// Existing prose.\nexport { counter };\n");
+  git("add", "--", path);
+  git("commit", "-q", "-m", "counter base");
+  const base = git("rev-parse", "HEAD").trim();
+  write(path, "let counter = 0;\n++counter;\n// Added prose follows the increment.\n// Existing prose.\nexport { counter };\n");
+  git("add", "--", path);
+  assert.match(git("diff", "--cached", "-U0", base, "--", path), /\n\+\+\+counter;\n/u, "the actual Git hunk contains source beginning with two plus signs");
+  const script = 'import {changedFiles} from ' + JSON.stringify(new URL("../../scripts/verification/added-content.ts", import.meta.url).href) + ';process.stdout.write(JSON.stringify(changedFiles(process.argv[1],[process.argv[2]],JSON.parse(process.argv[3])).map(({path,addedLines})=>({path,addedLines}))));';
+  const read = (tree: { kind: "index" } | { kind: "commit"; commit: string }): unknown => JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script, root, base, JSON.stringify(tree)], { cwd: root, encoding: "utf8", env: environment }));
+  const expected = [{ path, addedLines: [
+    { line: 2, text: "++counter;" },
+    { line: 3, text: "// Added prose follows the increment." },
+  ] }];
+  const index = join(root, ".git", "index");
+  const before = readFileSync(index);
+  assert.deepEqual(read({ kind: "index" }), expected, "staged additions keep both exact source lines and numbers");
+  assert.deepEqual(readFileSync(index), before, "reading staged additions leaves the index unchanged");
+  git("commit", "-q", "-m", "increment and prose");
+  const commit = git("rev-parse", "HEAD").trim();
+  assert.deepEqual(read({ kind: "commit", commit }), expected, "the actual base-to-commit range keeps the same additions");
+});
+
 test("the whole committed tree is read in bounded Git batches with exact bytes and unchanged privacy findings", () => {
   const { root, git, write, environment } = repository();
   const expected = new Map<string, Buffer>([["docs/readme.md", Buffer.from("base\n")]]);

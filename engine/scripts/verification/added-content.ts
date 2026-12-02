@@ -264,13 +264,23 @@ function addedLinesOf(root: string, parent: string, tree: Tree, path: string): C
   const patch = (tree.kind === "index" ? git(root, ["diff", "--cached", ...args, parent, "--", path]) : git(root, ["diff", ...args, parent, tree.commit, "--", path])).toString("utf8");
   const added: { line: number; text: string }[] = [];
   let next = 0;
+  let remaining = 0;
   for (const line of patch.split("\n")) {
-    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/u.exec(line);
+    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/u.exec(line);
     if (hunk !== null) {
       next = Number(hunk[1]);
+      remaining = hunk[2] === undefined ? 1 : Number(hunk[2]);
       continue;
     }
-    if (line.startsWith("+") && !line.startsWith("+++")) added.push({ line: next++, text: line.slice(1) });
+    // File headers are outside hunks; every in-hunk '+' is added source.
+    if (remaining === 0) continue;
+    if (line.startsWith("+")) {
+      added.push({ line: next++, text: line.slice(1) });
+      remaining--;
+    } else if (line.startsWith(" ")) {
+      next++;
+      remaining--;
+    }
   }
   return added;
 }
