@@ -15,8 +15,9 @@ import { fileURLToPath } from "node:url";
 
 import { sha256 } from "../../src/kernel/integrity.ts";
 import { ROOT_POLICY } from "../../src/kernel/root-policy.ts";
+import { STATE_DIRECTORY_NAME, statePath } from "../../src/kernel/product-identity.ts";
 import { EVIDENCE_MANIFEST_SCHEMA } from "../../src/workflow/evidence-store.ts";
-import { acceptFrozenRecords, deadLinkReason, deadMarkdownLinks, frozenRecordsMessage, syncFrozenRecords, type LinkHoldings } from "../../src/workflow/record-links.ts";
+import { acceptFrozenRecords, deadLinkReason, deadMarkdownLinks, frozenRecordsMessage, repositoryReferenceClaims, syncFrozenRecords, type LinkHoldings } from "../../src/workflow/record-links.ts";
 
 const ENGINE_ROOT_FOR_GUARD = fileURLToPath(new URL("../../", import.meta.url));
 import { createTempDir } from "../support/temp-dir.ts";
@@ -44,6 +45,16 @@ function referenceScan(root: string) {
   const base = commitTreeReader(configuredGitRepository({}, root), git(root, "rev-parse", "HEAD").trim());
   return (_root: string) => repositoryReferenceChanges(base, workingTreeReader(root));
 }
+
+test("literal references exclude only the owned runtime state directory while Markdown links remain claims", () => {
+  const state = statePath("cache", "result.json");
+  const lookalike = `${STATE_DIRECTORY_NAME}-archive/result.json`;
+  const claims = repositoryReferenceClaims(`\`${state}\` \`${lookalike}\` [state link](${state})`);
+  assert.deepEqual(claims.map(({ kind, target }) => ({ kind, target })), [
+    { kind: "link", target: state },
+    { kind: "literal", target: lookalike },
+  ]);
+});
 
 test("the tree transition reference guard catches a moved target without changing its Markdown or source referrers", () => {
   const root = realpathSync(createTempDir("reference-move-"));

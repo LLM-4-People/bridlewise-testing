@@ -35,7 +35,7 @@ import { z } from "zod";
 import { atomicWriteFile } from "../filesystem/atomic-write.ts";
 import { HarnessError, InputError } from "../kernel/errors.ts";
 import { deepFreeze, sha256 } from "../kernel/integrity.ts";
-import { schemaId } from "../kernel/product-identity.ts";
+import { schemaId, STATE_DIRECTORY_NAME } from "../kernel/product-identity.ts";
 import { ROOT_POLICY } from "../kernel/root-policy.ts";
 import { flaggedIndexEntries, ownedFiles, revisionFileText, type FlaggedIndexEntry } from "../git/repository-ownership.ts";
 import { extractMarkdown, parseProse, type InlineNode, type MdBlock } from "../../../shared/markdown.ts";
@@ -356,7 +356,7 @@ export function repositoryReferenceClaims(text: string, lineOffset = 0): readonl
     const path = qualified[0]!;
     if (REFERENCE_PLACEHOLDER.test(path) || !path.includes("/")) return;
     const first = path.split("/")[0]!;
-    if (first === ".bridlewise" || path.startsWith("/") || /^[a-z][a-z0-9+.-]*:/iu.test(path)) return;
+    if (first === STATE_DIRECTORY_NAME || path.startsWith("/") || /^[a-z][a-z0-9+.-]*:/iu.test(path)) return;
     if (/^@[^/@]+\/[^/@]+@[^/]+$/u.test(path)) return;
     const target = path.split("#")[0]!.replace(/:\d+(?:(?:,|[-–])\d+)*(?::\d+)?$/u, "");
     if (target.length === 0 || qualified.length > 2) return;
