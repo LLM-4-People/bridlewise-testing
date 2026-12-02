@@ -107,12 +107,25 @@ export function doorRun(args: readonly string[], cwd: string): Readonly<{ flags:
 }
 
 /**
- * THE ARGV the door hands node, EXACTLY and nothing else: the bounds'
- * preload, `--test` with the backstop as its per-test timeout, the door's
- * flags, then the very files it bounds — never the arguments it was given.
+ * TAP emits the assertion with the failed test. The default spec reporter
+ * defers it until the final summary, which an interrupted run might never emit.
+ * Interactive callers and callers configuring their own reporter keep Node's
+ * selection. An env or config file can set it too; only Node reads those files.
  */
-export function doorNodeArgs(bounds: EngineTestBounds, door: ReturnType<typeof doorRun>): readonly string[] {
-  return ["--experimental-strip-types", engineTestBoundsImport(bounds), "--test", `--test-timeout=${String(bounds.hangBackstopMs)}`, ...door.flags, ...door.files];
+export function doorNodeArgs(
+  bounds: EngineTestBounds,
+  door: ReturnType<typeof doorRun>,
+  interactive = process.stdout.isTTY === true,
+  nodeOptions = process.env.NODE_OPTIONS ?? "",
+): readonly string[] {
+  // Keep quoted NODE_OPTIONS values together: a preload path can contain spaces
+  // and option-looking text. Node accepts quoted fragments and escaped characters.
+  const configuresReporter = /^--(?:test-reporter(?:-destination)?|env-file(?:-if-exists)?|experimental-(?:default-)?config-file)(?:=|$)/u;
+  const tokens = nodeOptions.match(/(?:[^\s"]|"(?:[^"\\]|\\.)*")+/gu) ?? [];
+  const inherited = tokens.map((token) => token.replace(/["\\]/gu, ""));
+  const configured = [...door.flags, ...inherited].some((flag) => configuresReporter.test(flag.replaceAll("_", "-")));
+  const reporter = interactive || configured ? [] : ["--test-reporter=tap"];
+  return ["--experimental-strip-types", engineTestBoundsImport(bounds), "--test", `--test-timeout=${String(bounds.hangBackstopMs)}`, ...reporter, ...door.flags, ...door.files];
 }
 
 export async function main(): Promise<void> {

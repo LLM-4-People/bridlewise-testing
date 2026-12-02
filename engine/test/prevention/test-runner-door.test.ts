@@ -215,10 +215,13 @@ test("the subset door runs its test files under the SUITE'S OWN bounds: a per-te
     'test("clean", () => {});',
   ].join("\n"));
   // The door is a runner of its own, never a test file of this run.
-  const { NODE_TEST_CONTEXT: _ownContext, ...env } = process.env;
+  const { NODE_TEST_CONTEXT: _ownContext, NODE_OPTIONS: _callerOptions, ...env } = process.env;
   const run = spawnSync(process.execPath, ["--experimental-strip-types", "scripts/tooling/test-guards.ts", file], { cwd: ROOT, encoding: "utf8", env, timeout: DEFAULT_TEST_HANG_BACKSTOP_MS });
   assert.equal(run.status, 1, `the refused timeout fails the run: ${run.stdout.slice(-600)}`);
   assert.match(run.stdout, /bounded by a 1234 ms wall timeout: a per-test wall timeout is not allowed/u, "the suite's wall-bound refusal ran in the targeted file's process");
+  const reason = run.stdout.indexOf("bounded by a 1234 ms wall timeout");
+  const nextCase = run.stdout.search(/^(?:ok \d+ - |✔ )clean\b/mu);
+  assert.ok(nextCase > reason, "a piped run emits the failure reason before reporting the next case");
   assert.match(run.stdout, /cpu-work \d+ ms; wall \d+ ms \(recorded, not judged\)/u, "the suite's CPU judgement read the test");
 });
 
@@ -258,14 +261,29 @@ test("the door hands node EXACTLY its own argv — the bounds' preload, --test w
   writeFileSync(join(dir, "a.test.ts"), "");
   const door = doorRun(["a.test.ts", "--test-name-pattern=x"], dir);
   const bounds = { hangBackstopMs: 600_000, cpuClasses: null, repositoryRoot: dir, files: door.files };
-  assert.deepEqual(doorNodeArgs(bounds, door), [
+  const prefix = [
     "--experimental-strip-types",
     engineTestBoundsImport(bounds),
     "--test",
     "--test-timeout=600000",
-    "--test-name-pattern=x",
-    join(dir, "a.test.ts"),
-  ]);
+  ];
+  const original = [...prefix, ...door.flags, ...door.files];
+  assert.deepEqual(doorNodeArgs(bounds, door, true, ""), original);
+  for (const nodeOptions of ["--no-warnings", '--require "/path with --test-reporter=dot preload.cjs"']) {
+    assert.deepEqual(doorNodeArgs(bounds, door, false, nodeOptions), [...prefix, "--test-reporter=tap", ...door.flags, ...door.files]);
+  }
+  for (const nodeOptions of ['"--test_repor"ter=dot', "--test-reporter-destination stdout"]) {
+    assert.deepEqual(doorNodeArgs(bounds, door, false, nodeOptions), original);
+  }
+  for (const flags of [
+    ["--test-reporter=dot"],
+    ["--test-reporter-destination=stdout"],
+    ["--test-reporter=spec", "--test-reporter-destination=stdout", "--test-reporter=./machine-reporter.mjs", "--test-reporter-destination=report.json"],
+    ["--env-file-if-exists=runner.env"],
+    ["--experimental-config-file=config.json"],
+  ]) {
+    assert.deepEqual(doorNodeArgs(bounds, { ...door, flags }, false, ""), [...prefix, ...flags, ...door.files]);
+  }
   // The run main makes is that argv: a door that handed node its raw arguments again would not call it.
   const source = readSourceView(join(ROOT, "scripts", "tooling", "test-guards.ts")).code();
   const mainBody = source.slice(source.indexOf("export async function main"));
