@@ -48,6 +48,7 @@
 import { describe, test, expect, beforeAll, afterAll } from "vitest";
 import { bodyCallsWith, exportedFunctionParameters, functionBody } from "../helpers/function-scope.ts";
 import { join, relative, sep } from "node:path";
+import { createRequire } from "node:module";
 import { mkdirSync, writeFileSync, readdirSync, readFileSync } from "node:fs";
 
 import { DbClient } from "../../server/db/client.ts";
@@ -66,6 +67,7 @@ import {
 import { makeFsGate, type FsGate } from "../../server/filesystem/fs-gate.ts";
 import { ForbiddenError, PathTraversalError, MapNotReadyError, BadRequestError } from "../../server/kernel/errors.ts";
 import { createTempDir } from "../helpers/temp-dir.ts";
+import { executeToolCall } from "../../server/tools/tool-executor.ts";
 
 const SERVER_DIR = join(process.cwd(), "server");
 const ROUTES_DIR = join(SERVER_DIR, "routes");
@@ -90,8 +92,8 @@ beforeAll(async () => {
   mkdirSync(join(projectAPath, "src"), { recursive: true });
   // Two files with a real import so the dependency graph has an edge
   // (a.ts → b.ts); getImpactAnalysis(path, "src/b.ts") returns ["src/a.ts"].
-  writeFileSync(join(projectAPath, "src", "b.ts"), "export const B = 1;\n");
-  writeFileSync(join(projectAPath, "src", "a.ts"), "import { B } from './b';\nexport const A = B;\n");
+  writeFileSync(join(projectAPath, "src", "b.ts"), "export const B = 1;\nexport function parseConfig(source: string) { return source.trim(); }\n");
+  writeFileSync(join(projectAPath, "src", "a.ts"), "import { B } from './b';\nexport const A = B;\nexport function parseConfig(source: string, fallback: string) { return source || fallback; }\n");
   db.createProject({ name: "A-intel", path: projectAPath }, userA.userId);
   const adb = AsyncDbClient.inline(db);
   gateA = await makeFsGate(userA.userId, adb, projectAPath);
@@ -574,4 +576,67 @@ describe("G. adaptive: repository-map summary derives languages dynamically", ()
   });
 });
 
-// ── helpers ──
+describe("H. web reuse uses the shared signature ranking", () => {
+  // The executor lazily requires its intelligence owner. As in
+  // exposure-gate-block-wired.test.ts, use that same native module instance
+  // for stateful owners; Vitest's ESM fixture above has a separate cache.
+  const requireNative = createRequire(import.meta.url);
+  let nativeIntelligence: typeof import("../../server/intelligence/intelligence-bridge.ts");
+  let nativeTools: typeof import("../../server/tools/tools-bridge.ts");
+  let nativeSafety: typeof import("../../server/safety/safety-bridge.ts");
+
+  beforeAll(async () => {
+    nativeTools = requireNative("../../server/tools/tools-bridge.ts") as typeof nativeTools;
+    nativeSafety = requireNative("../../server/safety/safety-bridge.ts") as typeof nativeSafety;
+    nativeIntelligence = requireNative("../../server/intelligence/intelligence-bridge.ts") as typeof nativeIntelligence;
+    await nativeIntelligence.getRepositoryMapAsync(projectAPath, gateA);
+  });
+
+  afterAll(() => {
+    nativeIntelligence?.invalidateProjectCache(projectAPath);
+  });
+
+  test.each([
+    ["1 param", "src/b.ts"],
+    ["2 params", "src/a.ts"],
+  ])("the real tool uses %s to select the matching candidate", async (signature, filePath) => {
+    const result = await executeToolCall("find_reuse", { query: "parseConfig", signature, limit: 1 }, {
+      projectRoot: projectAPath,
+      userId: userA.userId,
+      gate: nativeSafety.createRunSafetyGate(() => nativeTools.getToolManifest()),
+      callId: `reuse-${signature}`,
+    });
+    expect(result.success, result.output).toBe(true);
+    expect(result.gateBlock).toBeUndefined();
+    const candidates = JSON.parse(result.output);
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0].filePath).toBe(filePath);
+    expect(candidates[0].symbol.name).toBe("parseConfig");
+    expect(candidates[0].reasons).toContain("signature-match");
+  });
+
+  test("omitting the hint preserves existing tool and four-argument bridge calls", async () => {
+    const result = await executeToolCall("find_reuse", { query: "parseConfig", limit: 2 }, {
+      projectRoot: projectAPath,
+      userId: userA.userId,
+      gate: nativeSafety.createRunSafetyGate(() => nativeTools.getToolManifest()),
+      callId: "reuse-without-signature",
+    });
+    expect(result.success, result.output).toBe(true);
+    const candidates = JSON.parse(result.output);
+    expect(candidates).toEqual(nativeIntelligence.findReuse(projectAPath, "parseConfig", 2, gateA));
+    expect(candidates.map((candidate: { filePath: string }) => candidate.filePath).sort()).toEqual(["src/a.ts", "src/b.ts"]);
+    for (const candidate of candidates) expect(candidate.reasons).not.toContain("signature-match");
+  });
+
+  test("the real schema gate refuses a nonstring signature", async () => {
+    const result = await executeToolCall("find_reuse", { query: "parseConfig", signature: 2 }, {
+      projectRoot: projectAPath,
+      userId: userA.userId,
+      gate: nativeSafety.createRunSafetyGate(() => nativeTools.getToolManifest()),
+      callId: "reuse-invalid-signature",
+    });
+    expect(result.success).toBe(false);
+    expect(result.gateBlock?.kind).toBe("schema_mismatch");
+  });
+});
