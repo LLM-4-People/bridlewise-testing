@@ -44,7 +44,7 @@ import {
   type ArtifactRegeneration,
 } from "../../src/shared/run-history.ts";
 import { judgeFlakyMemory } from "../../src/workflow/flaky-burn-down.ts";
-import { discoverTestNames, loadTestInventory } from "../../scripts/test-inventory.ts";
+import { buildTestInventory, discoverTestNames } from "../../scripts/test-inventory.ts";
 
 /**
  * This guard's own ledger-identity prefix — the feedback-loop exclusion,
@@ -515,7 +515,8 @@ test("flaky-memory LIVE: no test failed in the retained ledger but passed in the
   // A moved test is judged by the suites as they stand: the hermetic suite's
   // identities (the test inventory) and the live suite's manifest (the
   // inventory's qualified-external sources, read by the one test-name parser).
-  const inventory = loadTestInventory(process.cwd());
+  // Derive the identities from the current sources even in a fresh checkout with no generated inventory.
+  const inventory = buildTestInventory(process.cwd());
   const suites = {
     hermetic: new Set(inventory.tests.map((entry) => `${entry.sourceId}::${entry.name}`)),
     live: new Set(inventory.scope.qualifiedExternalSourceIds.flatMap((sourceId) =>
