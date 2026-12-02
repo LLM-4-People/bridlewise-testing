@@ -1,8 +1,11 @@
 import { once } from "node:events";
-import { isAbsolute, relative, resolve } from "node:path";
+import { resolve } from "node:path";
 import type { Transform } from "node:stream";
 import { finished } from "node:stream/promises";
 import { run } from "node:test";
+
+import { fileWrapperSourceId, sourceIdForFile } from "./test-file-events.ts";
+export { sourceIdForFile } from "./test-file-events.ts";
 
 import {
   assertTestInventorySourceSnapshot,
@@ -611,7 +614,11 @@ export function createInventoryTestAccountant(
         if (prev === undefined || nesting > prev) maxNestingBySourceId.set(sourceId, nesting);
       }
     }
-    if (isTestLifecycleEvent && !inventoryId && data?.name && !isFileWrapper(data, root, inventorySourceIds)) {
+    const wrapperSourceId = isTestLifecycleEvent && !inventoryId && data?.name
+      ? fileWrapperSourceId(data, root, inventorySourceIds)
+      : undefined;
+    const isFileWrapper = wrapperSourceId !== undefined;
+    if (isTestLifecycleEvent && !inventoryId && data?.name && !isFileWrapper) {
       const sourceId = data.file ? sourceIdForFile(root, data.file) : undefined;
       const nesting = typeof data.nesting === "number" && Number.isFinite(data.nesting) ? data.nesting : 0;
       if (sourceId !== undefined) {
@@ -685,20 +692,19 @@ export function createInventoryTestAccountant(
           failureDetails.push({ identity, file: fileId ?? null, line: data.line ?? null, column: data.column ?? null,
             error: extractTestResultError(data.details?.error) });
         }
-      } else if (data?.file && data.name && isFileWrapper(data, root, inventorySourceIds)) {
+      } else if (data?.file && data.name && isFileWrapper) {
         // A FILE-WRAPPER FAIL WITH NO RESOLVED EVENTS IS A MODULE-LOAD
         // CRASH, AND THE FILE PATH IS ITS NAME. node reports a file that
         // threw during import as one failed test whose name IS the file;
-        // `isFileWrapper` exists to keep that synthetic test out of the
+        // `isFileWrapper` keeps that synthetic test out of the
         // per-test accounting, but keeping it out of `failures` too made
         // the crash NAMELESS — a whole file's tests vanished, the count
         // gate redded on the shrink, and nothing said which file. The
         // no-resolved-events condition keeps the ordinary case out: a
         // wrapper that fails because a CHILD failed arrives after that
         // child's own resolved fail event has already been named.
-        const wrapperSourceId = sourceIdForFile(root, data.file);
         const failureType = (data.details?.error as { failureType?: unknown } | undefined)?.failureType;
-        if (wrapperSourceId !== undefined && failureType === "testAborted") {
+        if (failureType === "testAborted") {
           // THE WATCHDOG KILLED THIS FILE: its process never finished. Named
           // whether or not its own tests had reported — the file-level abort
           // is one more terminal node counts, and the reason the run failed.
@@ -707,7 +713,7 @@ export function createInventoryTestAccountant(
           failures.push(identity);
           failureDetails.push({ identity, file: wrapperSourceId, line: data.line ?? null, column: data.column ?? null,
             error: extractTestResultError(data.details?.error) });
-        } else if (wrapperSourceId !== undefined && !resolvedSourceIds.has(wrapperSourceId)) {
+        } else if (!resolvedSourceIds.has(wrapperSourceId)) {
           failed += 1;
           loadCrashSourceIds.add(wrapperSourceId);
           const identity = `${wrapperSourceId} (the whole file failed at module load — its tests never ran)`;
@@ -948,28 +954,6 @@ function inventoryIdForEvent(
     if (flat !== undefined) return flat;
   }
   return undefined;
-}
-
-function isFileWrapper(
-  data: NonNullable<TestEvent["data"]>,
-  root: string,
-  inventorySourceIds: ReadonlySet<string>,
-): boolean {
-  if (!data.file || !data.name) return false;
-  const sourceId = sourceIdForFile(root, data.file);
-  if (sourceId === undefined || !inventorySourceIds.has(sourceId)) return false;
-  return data.name === data.file || data.name === sourceId;
-}
-
-/** A test file's source id: its path relative to `root` (undefined outside it) — the file half of every engine failure identity. */
-export function sourceIdForFile(root: string, file: string): string | undefined {
-  const sourceId = isAbsolute(file)
-    ? relative(resolve(root), resolve(file)).replaceAll("\\", "/")
-    : file.replaceAll("\\", "/");
-  if (sourceId === "" || sourceId === ".." || sourceId.startsWith("../") || sourceId.startsWith("/")) {
-    return undefined;
-  }
-  return sourceId;
 }
 
 function uniqueObservedIds(expectedIds: readonly string[], observedIds: readonly string[]): string[] {

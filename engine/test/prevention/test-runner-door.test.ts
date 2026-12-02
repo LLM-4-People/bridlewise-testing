@@ -45,7 +45,9 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { tap, type TestEvent } from "node:test/reporters";
 
+import { observeFiles } from "../../scripts/tooling/test-file-events.ts";
 import { engineTestBoundsImport } from "../../scripts/tooling/engine-test-bounds.ts";
 import { doorNodeArgs, doorRun } from "../../scripts/tooling/test-guards.ts";
 import { readSourceView } from "../../scripts/verification/source-view.ts";
@@ -203,7 +205,7 @@ test("the subset door REFUSES a no-argument run (it would discover non-test .mjs
   );
 });
 
-test("the subset door runs its test files under the SUITE'S OWN bounds: a per-test wall timeout is refused and the CPU judgement reads every test, exactly as in the suite", () => {
+test("the subset door runs its test files under the SUITE'S OWN bounds: a per-test wall timeout is refused and the CPU judgement reads every test, exactly as in the suite", (t) => {
   // Before, a targeted run (`test:unit`, and `harness flake reproduce`, which
   // runs here) ran plain `node --test`: no CPU judgement and no backstop, so
   // a CPU-class failure could never be seen or reproduced (#615).
@@ -216,13 +218,65 @@ test("the subset door runs its test files under the SUITE'S OWN bounds: a per-te
   ].join("\n"));
   // The door is a runner of its own, never a test file of this run.
   const { NODE_TEST_CONTEXT: _ownContext, NODE_OPTIONS: _callerOptions, ...env } = process.env;
-  const run = spawnSync(process.execPath, ["--experimental-strip-types", "scripts/tooling/test-guards.ts", file], { cwd: ROOT, encoding: "utf8", env, timeout: DEFAULT_TEST_HANG_BACKSTOP_MS });
+  // The working directory is outside the engine. Only the engine fixture has an inventory identity.
+  const local = createRepositoryLocalTemporaryDirectory("guard-progress-");
+  t.after(() => removeRepositoryLocalTemporaryDirectory(local));
+  const knownFile = join(local, "known.test.mjs");
+  writeFileSync(knownFile, 'import test from "node:test"; test("in engine", () => {});');
+  const files = [file, knownFile].toSorted();
+  const run = spawnSync(process.execPath, ["--experimental-strip-types", join(ROOT, "scripts/tooling/test-guards.ts"), ...files], { cwd: dir, encoding: "utf8", env, timeout: DEFAULT_TEST_HANG_BACKSTOP_MS });
   assert.equal(run.status, 1, `the refused timeout fails the run: ${run.stdout.slice(-600)}`);
   assert.match(run.stdout, /bounded by a 1234 ms wall timeout: a per-test wall timeout is not allowed/u, "the suite's wall-bound refusal ran in the targeted file's process");
+  const progress = run.stdout.split("\n").filter((line) => line.startsWith("# guard-file-progress "));
+  assert.deepEqual(JSON.parse(progress.at(-1)!.slice("# guard-file-progress ".length)), {
+    selected: 2, observed: 1, completed: 1, active: [], unknown: [files.indexOf(file)],
+  });
   const reason = run.stdout.indexOf("bounded by a 1234 ms wall timeout");
   const nextCase = run.stdout.search(/^(?:ok \d+ - |✔ )clean\b/mu);
   assert.ok(nextCase > reason, "a piped run emits the failure reason before reporting the next case");
   assert.match(run.stdout, /cpu-work \d+ ms; wall \d+ ms \(recorded, not judged\)/u, "the suite's CPU judgement read the test");
+});
+
+test("guard file progress keeps concurrent files distinct and withholds unidentifiable positions", async () => {
+  const outside = join(ROOT, "..", "a-external.test.mjs");
+  const first = join(ROOT, "first.test.mjs");
+  const second = join(ROOT, "second.test.mjs");
+  const nested = join(ROOT, "nested", "one.test.mjs");
+  const backslash = join(ROOT, "nested\\one.test.mjs");
+  const dequeue = (file: string): TestEvent => ({ type: "test:dequeue", data: { file, name: file, nesting: 0, type: "test" } });
+  const complete = (file: string, name = file, nesting = 0): Extract<TestEvent, { type: "test:complete" }> => ({
+    type: "test:complete", data: { file, name, nesting, testNumber: 1, details: { duration_ms: 1, passed: true } },
+  });
+  async function* events(): Parameters<typeof tap>[0] {
+    yield dequeue(first);
+    yield dequeue(second);
+    yield complete(first, "ordinary case");
+    yield complete(first, first, 1);
+    const sameName = complete(first);
+    const childCase = { ...sameName, data: { ...sameName.data, entryFile: first } };
+    yield childCase;
+    yield dequeue(outside);
+    yield dequeue(nested);
+    yield complete(backslash);
+    yield complete(second);
+    yield complete(second);
+    yield { type: "test:diagnostic", data: { nesting: 0, level: "info", message: "ordinary diagnostic" } };
+    yield complete(first);
+  }
+  let output = "";
+  for await (const chunk of tap(observeFiles(events(), [outside, first, second, nested, backslash], ROOT))) output += chunk;
+  assert.match(output, /^# ordinary diagnostic$/mu);
+  const prefix = "# guard-file-progress ";
+  const states = output.split("\n").filter((line) => line.startsWith(prefix)).map((line) => JSON.parse(line.slice(prefix.length)));
+  const state = (observed: number, completed: number, active: number[], unknown: number[]) => ({ selected: 5, observed, completed, active, unknown });
+  assert.deepEqual(states, [
+    state(0, 0, [], [0, 3, 4]),
+    state(1, 0, [1], [0, 3, 4]),
+    state(2, 0, [1, 2], [0, 3, 4]),
+    state(2, 1, [1], [0, 3, 4]),
+    state(2, 0, [1], [0, 3, 4, 2]),
+    state(2, 1, [], [0, 3, 4, 2]),
+  ]);
 });
 
 test("the subset door hands node EXACTLY the files it bounds: a file as given and a glob's matches, each flag a known boolean or --name=value; a folder, an unmatched pattern, a space-form flag value and a run naming no file are each refused typed", () => {
@@ -268,10 +322,15 @@ test("the door hands node EXACTLY its own argv — the bounds' preload, --test w
     "--test-timeout=600000",
   ];
   const original = [...prefix, ...door.flags, ...door.files];
+  const reporter = new URL("../../scripts/tooling/test-file-events.ts", import.meta.url).href;
   assert.deepEqual(doorNodeArgs(bounds, door, true, ""), original);
   for (const nodeOptions of ["--no-warnings", '--require "/path with --test-reporter=dot preload.cjs"']) {
-    assert.deepEqual(doorNodeArgs(bounds, door, false, nodeOptions), [...prefix, "--test-reporter=tap", ...door.flags, ...door.files]);
+    assert.deepEqual(doorNodeArgs(bounds, door, false, nodeOptions), [...prefix, `--test-reporter=${reporter}`, ...door.flags, ...door.files]);
   }
+  for (const flags of [["--test-isolation=none"], ["--experimental-test-isolation=none"]]) {
+    assert.deepEqual(doorNodeArgs(bounds, { ...door, flags }, false, ""), [...prefix, "--test-reporter=tap", ...flags, ...door.files]);
+  }
+  assert.deepEqual(doorNodeArgs(bounds, door, false, "--test_isolation none"), [...prefix, "--test-reporter=tap", ...door.flags, ...door.files]);
   for (const nodeOptions of ['"--test_repor"ter=dot', "--test-reporter-destination stdout"]) {
     assert.deepEqual(doorNodeArgs(bounds, door, false, nodeOptions), original);
   }

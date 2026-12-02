@@ -41,7 +41,7 @@ import { globSync, statSync } from "node:fs";
 
 import { InputError } from "../../src/kernel/errors.ts";
 import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { engineRoot } from "../../src/kernel/engine-root.ts";
 
 import { ensureTestProcessSupervisor } from "../../guardian/build.ts";
 import { superviseCommand } from "../../src/process/supervised-run.ts";
@@ -107,7 +107,8 @@ export function doorRun(args: readonly string[], cwd: string): Readonly<{ flags:
 }
 
 /**
- * TAP emits the assertion with the failed test. The default spec reporter
+ * The piped reporter adds file progress to TAP, which emits the assertion
+ * with the failed test. The default spec reporter
  * defers it until the final summary, which an interrupted run might never emit.
  * Interactive callers and callers configuring their own reporter keep Node's
  * selection. An env or config file can set it too; only Node reads those files.
@@ -123,8 +124,13 @@ export function doorNodeArgs(
   const configuresReporter = /^--(?:test-reporter(?:-destination)?|env-file(?:-if-exists)?|experimental-(?:default-)?config-file)(?:=|$)/u;
   const tokens = nodeOptions.match(/(?:[^\s"]|"(?:[^"\\]|\\.)*")+/gu) ?? [];
   const inherited = tokens.map((token) => token.replace(/["\\]/gu, ""));
-  const configured = [...door.flags, ...inherited].some((flag) => configuresReporter.test(flag.replaceAll("_", "-")));
-  const reporter = interactive || configured ? [] : ["--test-reporter=tap"];
+  const options = [...door.flags, ...inherited].map((flag) => flag.replaceAll("_", "-"));
+  const configured = options.some((flag) => configuresReporter.test(flag));
+  // Without process isolation, Node does not send trustworthy file-wrapper events.
+  // With an explicit isolation option, retain TAP's failure detail on its own.
+  const customIsolation = options.some((flag) => /^--(?:experimental-)?test-isolation(?:=|$)/u.test(flag));
+  const defaultReporter = customIsolation ? "tap" : new URL("./test-file-events.ts", import.meta.url).href;
+  const reporter = interactive || configured ? [] : [`--test-reporter=${defaultReporter}`];
   return ["--experimental-strip-types", engineTestBoundsImport(bounds), "--test", `--test-timeout=${String(bounds.hangBackstopMs)}`, ...reporter, ...door.flags, ...door.files];
 }
 
@@ -152,15 +158,15 @@ export async function main(): Promise<void> {
   // door killed outright leaves its `node --test` stopped with every process
   // it started, and the lock held until that is done — never a run orphaned
   // beside the next holder.
-  const engineRoot = fileURLToPath(new URL("../../", import.meta.url));
-  const testExecution = readTestExecutionConfig(engineRoot);
+  const root = engineRoot();
+  const testExecution = readTestExecutionConfig(root);
   const { engineSuiteWatchdog } = testExecution;
   // THE SUITE'S OWN BOUNDS (engine-test-bounds.ts, the one construction): every
   // test file this door runs is judged by its CPU work against its class and
   // ended only by the hang backstop, exactly as in the suite. A targeted run
   // used to run with neither, so a CPU-class failure could never be seen —
   // nor reproduced through `harness flake reproduce`, which runs here.
-  const bounds = { ...engineTestBoundsFrom(testExecution, engineRoot), files: door.files };
+  const bounds = { ...engineTestBoundsFrom(testExecution, root), files: door.files };
   // A runner builds the supervisor before its run (make's incremental check); every caller inside the run resolves it.
   const supervisor = ensureTestProcessSupervisor();
   const run = await superviseCommand({
