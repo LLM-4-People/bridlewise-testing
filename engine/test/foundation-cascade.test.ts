@@ -420,6 +420,89 @@ process.stdout.write(JSON.stringify({ outcomes, realSnapshotIdentityPreserved: t
   });
 });
 
+
+test("[FC-E005] snapshot patches commit to their own Git despite inherited repository selectors", () => {
+  // All ambient selector writes are confined to this native-supervised child.
+  const script = String.raw`
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+const [root, specText] = process.argv.slice(1);
+const load = (path) => import(pathToFileURL(join(root, path)).href);
+(await load("src/runtime/cli-debug.ts")).bootstrapProcess({ role: "cli" });
+const { configuredGitRepository } = await load("src/git/worktree-port.ts");
+const { gitOutput } = await load("src/git/tree-reader.ts");
+const { createRepositoryLocalTemporaryDirectory, removeRepositoryLocalTemporaryDirectory } = await load("test/support/repository-local-temporary.ts");
+const { createPlannedNodeTestEvidenceSession, patchPlannedNodeTestSourceSnapshot, removePlannedNodeTestSourceSnapshotPatch } = await load("test/support/planned-node-test-evidence.ts");
+const originalSelectors = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.startsWith("GIT_")));
+for (const name of Object.keys(originalSelectors)) delete process.env[name];
+const git = (path, args) => gitOutput(configuredGitRepository({}, path), args).stdout.toString("utf8").trim();
+let base, foreign, patched;
+try {
+  base = createPlannedNodeTestEvidenceSession(JSON.parse(specText));
+  foreign = createRepositoryLocalTemporaryDirectory("planned-git-foreign-");
+  git(foreign, ["init", "--quiet", "--initial-branch=qualification"]);
+  git(foreign, ["config", "user.name", "Foreign Owned Fixture"]);
+  git(foreign, ["config", "user.email", "foreign.invalid@example.invalid"]);
+  fs.writeFileSync(join(foreign, "sentinel.txt"), "foreign owned bytes\n", { mode: 0o600, flag: "wx" });
+  git(foreign, ["add", "--", "sentinel.txt"]);
+  git(foreign, ["commit", "--quiet", "--message", "foreign original commit"]);
+  const foreignState = () => ({
+    head: git(foreign, ["rev-parse", "HEAD"]),
+    files: [".git/HEAD", ".git/config", ".git/index", "sentinel.txt"].map((path) => fs.readFileSync(join(foreign, path)).toString("base64")),
+  });
+  const before = foreignState();
+  const baseHead = git(base.sourceSnapshotRoot, ["rev-parse", "HEAD"]);
+  const selectors = {
+    GIT_DIR: join(foreign, ".git"), GIT_WORK_TREE: foreign,
+    GIT_COMMON_DIR: join(foreign, ".git"), GIT_INDEX_FILE: join(foreign, ".git/index"),
+    GIT_OBJECT_DIRECTORY: join(foreign, ".git/objects"),
+    GIT_ALTERNATE_OBJECT_DIRECTORIES: join(base.sourceSnapshotRoot, ".git/objects"),
+    GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "user.name", GIT_CONFIG_VALUE_0: "Inherited Foreign Identity",
+    GIT_AUTHOR_NAME: "Inherited Foreign Identity", GIT_AUTHOR_EMAIL: "inherited.invalid@example.invalid",
+    GIT_COMMITTER_NAME: "Inherited Foreign Identity", GIT_COMMITTER_EMAIL: "inherited.invalid@example.invalid",
+  };
+  // The hostile values name only this child's two owned repositories.
+  Object.assign(process.env, selectors);
+  const relativePath = "test/support/fc-e005-owned-patch.ts";
+  const source = "export const ownedSnapshotPatch = true;\n";
+  patched = patchPlannedNodeTestSourceSnapshot(base.sourceSnapshotRoot, relativePath, source);
+  const committedPatch = gitOutput(configuredGitRepository({}, patched), ["cat-file", "-e", "HEAD:" + relativePath], { allowed: [0, 1, 128] }).status === 0;
+  const oracle = {
+    patchReturned: true,
+    ownGitPresent: fs.lstatSync(join(patched, ".git")).isDirectory(),
+    ownHeadAdvanced: git(patched, ["rev-parse", "HEAD"]) !== baseHead,
+    ownCommittedPatch: committedPatch && git(patched, ["show", "HEAD:" + relativePath]) === source.trim(),
+    ownAuthorPreserved: git(patched, ["show", "-s", "--format=%an"]) === "Code Harness Qualification",
+    foreignUnchanged: JSON.stringify(foreignState()) === JSON.stringify(before),
+    baseHeadUnchanged: git(base.sourceSnapshotRoot, ["rev-parse", "HEAD"]) === baseHead,
+  };
+  process.stdout.write(JSON.stringify(oracle) + "\n");
+  assert.deepEqual(oracle, {
+    patchReturned: true, ownGitPresent: true, ownHeadAdvanced: true,
+    ownCommittedPatch: true, ownAuthorPreserved: true, foreignUnchanged: true, baseHeadUnchanged: true,
+  });
+} finally {
+  for (const name of Object.keys(process.env)) if (name.startsWith("GIT_")) delete process.env[name];
+  Object.assign(process.env, originalSelectors);
+  if (patched !== undefined) removePlannedNodeTestSourceSnapshotPatch(patched);
+  if (foreign !== undefined) removeRepositoryLocalTemporaryDirectory(foreign);
+  base?.close();
+}
+`;
+  const bounds = configuredSubprocessBounds();
+  const ran = runBoundedTestProcess(ensureTestProcessSupervisor(), process.execPath,
+    ["--experimental-strip-types", "--input-type=module", "-e", script, ROOT, JSON.stringify(SUITE_SPEC)],
+    { cwd: ROOT, env: process.env, timeoutMs: bounds.hangBackstopMs, killGraceMs: bounds.killGraceMs });
+  assert.equal(ran.status, 0, JSON.stringify({ status: ran.status, signal: ran.signal, stdout: ran.stdout, stderr: redactDiagnosticText(ran.stderr) }));
+  assert.equal(ran.signal, null);
+  assert.equal(ran.error, undefined);
+  assert.equal(ran.supervision.timedOut, false);
+  assert.equal(ran.supervision.interrupted, false);
+  assert.equal(ran.supervision.noOwnedChildren, true);
+});
+
 async function assertWorkerMutationRejected(
   id: string,
   source: string,

@@ -33,3 +33,22 @@ paired loss controls retain the same reported destination-parent role while
 observing that parent either absent or still present. Both losses are injected
 after a successful native copy; neither reproduces the native-copy failure or
 establishes its cause. The original FC-E002 remains unresolved.
+
+## Fixture Git isolation follow-through
+
+The snapshot helper also drove a second repository with the caller's complete
+Git environment. Inherited repository and index selectors could redirect its
+`add` and `commit --amend` to a foreign repository. The helper now uses the existing `directoryGitEnvironment` owner and the working-copy owner's
+per-call `gc.auto=0` policy. FC-E005 patches a real source snapshot
+under selectors naming an owned foreign repository and requires the patch in
+the snapshot's own commit, with the foreign HEAD, index, configuration and
+sentinel unchanged. This is an independent fixture-isolation property. The
+failed hosted run's selector values and background Git activity remain unknown;
+the control does not reproduce its ENOENT.
+
+The original-helper negative reached the native patch call but left the
+snapshot commit unchanged and changed the owned foreign repository. With the
+correction restored, all five foundation tests passed, including the same
+isolation oracle. These scoped results verify this setup property and retain
+the original FC-E002 cause as unknown. The first broader normal run timed out;
+no passing normal result or merge readiness is claimed.

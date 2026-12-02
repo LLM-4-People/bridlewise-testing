@@ -39,6 +39,7 @@ import {
 } from "../../scripts/verification/safe-repository-reader.ts";
 import { canonicalHash, canonicalJson, deepFreeze, sha256 } from "../../src/kernel/integrity.ts";
 import { ROOT_POLICY } from "../../src/kernel/root-policy.ts";
+import { directoryGitEnvironment } from "../../src/git/repository-ownership.ts";
 import {
   configuredRuntimeAdmission,
   currentAdmittedNodeRuntimeRecord,
@@ -846,10 +847,11 @@ function copySafeRepositoryEntries(
 }
 
 function runGit(root: string, arguments_: readonly string[]): void {
-  const result = spawnSync("git", [...arguments_], {
+  // Use directory-owned Git state and the existing working-copy auto-GC policy.
+  const result = spawnSync("git", ["-c", "gc.auto=0", ...arguments_], {
     cwd: root,
     encoding: "utf8",
-    env: { ...process.env, LANG: "C", LC_ALL: "C", TZ: "UTC" },
+    env: { ...directoryGitEnvironment(), LANG: "C", LC_ALL: "C", TZ: "UTC" },
     maxBuffer: 4 * 1024 * 1024,
   });
   if (result.status !== 0 || result.error !== undefined) {
