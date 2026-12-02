@@ -808,6 +808,44 @@ test("working copy: the source's remotes and upstreams are mirrored", () => {
     git(source, "status", "--porcelain=v2", "--branch").split("\n").filter((line) => line.startsWith("# branch.")).join("\n"));
 });
 
+test("working copy preserves ordered remote and branch config bytes and the source repository", () => {
+  const source = plantDirtySource();
+  const config = join(source, ".git", "config");
+  const records = [
+    '[remote "CopyFixture"]',
+    '  marker = first',
+    '[branch "CopyFixture"]',
+    '  marker = middle',
+    '[remote "CopyFixture"]',
+    '  marker = first',
+    '  bare',
+    '  empty = ""',
+    '  bytes = "',
+  ].join("\n");
+  writeFileSync(config, Buffer.concat([readFileSync(config), Buffer.from("\n" + records), Buffer.from([0xff, 0x80]), Buffer.from('"\n')]));
+
+  const selection = "^(remote|branch)\\.CopyFixture\\.";
+  const selected = execFileSync("git", ["config", "--null", "--get-regexp", selection], { cwd: source });
+  const before = {
+    config: fileSha(config),
+    index: fileSha(join(source, ".git", "index")),
+    head: git(source, "rev-parse", "HEAD"),
+    refs: git(source, "for-each-ref"),
+  };
+
+  const target = join(createTempDir("working-copy-config-"), "copy");
+  createWorkingCopy({ sourceRoot: source, targetRoot: target, git: "mirror" });
+  const copied = execFileSync("git", ["config", "--file", join(target, ".git", "config"), "--null", "--get-regexp", selection]);
+  assert.ok(copied.equals(selected), "Git reads both duplicate values, the intervening branch entry, and all value bytes in order");
+  assert.equal(git(target, "rev-parse", "--show-toplevel").trim(), target);
+  assert.equal(git(target, "rev-parse", "HEAD"), before.head);
+  assert.equal(git(target, "for-each-ref"), before.refs);
+  assert.equal(fileSha(config), before.config);
+  assert.equal(fileSha(join(source, ".git", "index")), before.index);
+  assert.equal(git(source, "rev-parse", "HEAD"), before.head);
+  assert.equal(git(source, "for-each-ref"), before.refs);
+});
+
 test("working copy refresh: paths the copy authors are neither overwritten nor deleted by the source", () => {
   const source = plantDirtySource();
   const target = join(createTempDir("working-copy-target-"), "copy");
