@@ -173,12 +173,15 @@ jobs:
     name: Visual regression
     # The key pages of the base commit and of this one, built from their own
     # trees and shot by one browser in one run, compared byte for byte
-    # (scripts/visual/screens.ts). A changed picture needs the
-    # `visual-change` label; a broken invariant never passes.
+    # (scripts/visual/screens.ts). Draft revisions publish the site preview.
+    # Marking a PR ready requests its pictures before a reviewer decides
+    # whether to declare the change with the `visual-change` label.
     if: >-
       github.event.repository.visibility == 'public'
       && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
       && ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'visual-change')
+      && (github.event_name == 'merge_group' || !github.event.pull_request.draft
+          || github.event.action == 'labeled' || github.event.action == 'unlabeled')
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     concurrency:
