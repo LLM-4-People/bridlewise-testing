@@ -22,7 +22,7 @@
    * crossing — the registry declares none today, so everything is quiet
    * ink, honestly.
    */
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
 
   import { action } from "../../data/broker.ts";
   // §6.2 honest degradation. Instrument cells are fed by the LIVE signal
@@ -82,11 +82,50 @@
   } from "./setting-sheet-seam.ts";
   import InstrumentCell from "./InstrumentCell.svelte";
   import MonitorRef from "./Monitor.svelte";
+  import ImprovementSuggestions from "./ImprovementSuggestions.svelte";
 
   let { shell }: OutletProps = $props();
 
   /** True while the cockpit is showing a past instant (§6.2). */
   const past = $derived($isPastView);
+
+  // The detail belongs to the existing measured signal, not a second metrics
+  // feed. An open detail reads once; another reading requires an explicit press.
+  const suggestionsSignal = "performance.selfImprovingSuggestions";
+  let suggestionsOpen = $state(false);
+  let suggestionsTrigger: HTMLButtonElement | null = null;
+  let suggestionsAccount = $state<string | null>(null);
+  let suggestionsVisible = false;
+  let focusGeneration = 0;
+
+  function closeSuggestions(restoreFocus = true): void {
+    const focusAttempt = ++focusGeneration;
+    suggestionsOpen = false;
+    if (restoreFocus) void tick().then(() => {
+      const account = authState.get();
+      if (focusGeneration === focusAttempt && suggestionsVisible && !isPastView.get()
+        && account.authenticated && account.username === suggestionsAccount && suggestionsTrigger?.isConnected) {
+        suggestionsTrigger.focus();
+      }
+    });
+  }
+
+  function toggleSuggestions(trigger: HTMLButtonElement): void {
+    if (past || !$authState.authenticated) return;
+    suggestionsTrigger = trigger;
+    if (suggestionsOpen) closeSuggestions();
+    else { suggestionsAccount = $authState.username; suggestionsOpen = true; }
+  }
+
+  $effect(() => {
+    const account = $authState.authenticated ? $authState.username : null;
+    if (past || account === null || account !== suggestionsAccount) closeSuggestions(false);
+  });
+
+  $effect(() => {
+    if (!suggestionsOpen) return;
+    return shell.pushDismiss({ label: "self-improving suggestions", dismiss: () => closeSuggestions() });
+  });
 
   // ── the served registry (instant — already in the store from boot) ─────
   const schema = $derived($uiSchema);
@@ -141,7 +180,11 @@
     // samples immediately, so the numbers are re-measured underneath what is
     // already on screen. (Pinned monitors hold the feed independently — the
     // HORIZON must keep updating with the room closed.)
-    return whileRoomVisible("instruments", acquireInstrumentsFeed);
+    return whileRoomVisible("instruments", () => {
+      suggestionsVisible = true;
+      const release = acquireInstrumentsFeed();
+      return () => { suggestionsVisible = false; release(); closeSuggestions(false); };
+    });
   });
 
   // ── verbs ──────────────────────────────────────────────────────────────
@@ -435,9 +478,20 @@
             sheetAvailable={sheetAvailable && SheetComp !== null}
             onVerb={(verb) => void runVerb(verb)}
             onPin={() => onPin(signal.id)}
+            detail={signal.id === suggestionsSignal ? {
+              label: suggestionsOpen ? "Hide suggestions" : "Read suggestions",
+              controls: "self-improving-suggestions",
+              expanded: suggestionsOpen,
+              open: toggleSuggestions,
+            } : undefined}
           />
         {/each}
       </div>
+      {#if suggestionsOpen && !past && $authState.authenticated && $authState.username === suggestionsAccount && group.signals.some((signal) => signal.id === suggestionsSignal)}
+        {#key suggestionsAccount}
+          <ImprovementSuggestions onClose={() => closeSuggestions()} />
+        {/key}
+      {/if}
       {#if group.actions.length > 0}
         <!-- THE EXPOSURE ACTIONS FOLD — the module's "act on the system"
              surface, derived from the served schema (never a hand list). The
