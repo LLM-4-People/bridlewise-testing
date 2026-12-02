@@ -48,13 +48,13 @@ page_class: home
         <tr><th>Beat</th><th>What the record holds</th></tr>
       </thead>
       <tbody>
-        <tr><td><strong>1 · Intent</strong></td><td>The prompt, project, model, and plan — what the run is trying to do.</td></tr>
+        <tr><td><strong>1 · Intent</strong></td><td>The prompt and plan describe the task. The record also names the project and model.</td></tr>
         <tr><td><strong>2 · Boundary</strong></td><td>The provider, tool registry, policy, project root, and confinement decision.</td></tr>
         <tr><td><strong>3 · Tool</strong></td><td>The registered tool, typed arguments, and the pre-dispatch gate's answer.</td></tr>
-        <tr><td><strong>4 · Effect</strong></td><td>A file diff, command result, or process effect — with a rollback handle where one exists.</td></tr>
+        <tr><td><strong>4 · Effect</strong></td><td>A file diff, command result, or process effect, with a rollback handle when available.</td></tr>
         <tr><td><strong>5 · Check</strong></td><td>The check, its before-and-after state, and the delta that actually moved.</td></tr>
         <tr><td><strong>6 · Finding</strong></td><td>What a check or detector found, with its source and derivation.</td></tr>
-        <tr><td><strong>7 · Decision</strong></td><td>Allow, deny, stop, retry, or escalate — including the typed refusals.</td></tr>
+        <tr><td><strong>7 · Decision</strong></td><td>The decision to allow, deny, stop, retry, or escalate. Each refusal includes its type.</td></tr>
         <tr><td><strong>8 · Release</strong></td><td>What leaves the harness: a diff, a report, a commit, or a published artifact.</td></tr>
       </tbody>
     </table>
@@ -100,7 +100,7 @@ page_class: home
     <article class="feature">
       <p class="feature-kicker">Instrument 01 · The flight recorder</p>
       <h3>Run 0001: trace the request boundary</h3>
-      <p>Move through eight beats — intent, model turn, governed tool, file effect, check, finding, refusal, release. Follow cause to effect, inspect the evidence, and see where a redaction happened.</p>
+      <p>Follow the eight beats from intent through the model turn, governed tool call, file change, check, finding, refusal, and release. Inspect the evidence and see where information was redacted.</p>
       <p><a href="{{ '/run/' | relative_url }}">Enter the run record →</a></p>
     </article>
     <article class="feature">
@@ -112,14 +112,14 @@ page_class: home
     <article class="feature">
       <p class="feature-kicker">Instrument 03 · The repository</p>
       <h3>The project is a run record too.</h3>
-      <p>Actions are checks. Security is custody. Releases are effects. Issues are findings. The GitHub map names what each surface proves — and what it does not.</p>
+      <p>Actions are checks. Security is custody. Releases are effects. Issues are findings. The GitHub map explains what each can prove and where its evidence ends.</p>
       <p><a href="{{ '/github/' | relative_url }}">Read the GitHub map →</a></p>
     </article>
   </div>
 
   <div class="screenshot-grid">
     <figure class="screenshot">
-      <img src="{{ '/assets/run-record-preview.png' | relative_url }}" alt="The illustrative Run 0001 record, with a causal timeline of eight beats and an inspector showing a file effect">
+      <img src="{{ '/assets/run-record-preview.png' | relative_url }}" alt="Run 0001 shows an eight-beat timeline with a test for unauthenticated requests open in the inspector">
       <figcaption><strong>RUN 0001.</strong> A synthetic record with a causal timeline, evidence inspector, typed refusal, and a redaction. <a href="{{ '/run/' | relative_url }}">Open it →</a></figcaption>
     </figure>
     <figure class="screenshot">
@@ -167,7 +167,7 @@ page_class: home
 
   <div class="screenshot-grid">
     <figure class="screenshot">
-      <img src="{{ '/assets/cockpit-flow.png' | relative_url }}" alt="The FLOW shows a run as typed beats with visible verbs and causal connections">
+      <img src="{{ '/assets/cockpit-flow.png' | relative_url }}" alt="Chat shows a completed file read and a reply explaining how the server checks a request">
       <figcaption><strong>FLOW.</strong> The run, full-bleed. Prose at a readable measure; instruments across the width.</figcaption>
     </figure>
     <figure class="screenshot">
@@ -175,7 +175,7 @@ page_class: home
       <figcaption><strong>SWITCH.</strong> The recency river of projects and conversations, with measured outcomes.</figcaption>
     </figure>
     <figure class="screenshot">
-      <img src="{{ '/assets/cockpit-instruments.png' | relative_url }}" alt="The Instruments room lists measured signals with their actions">
+      <img src="{{ '/assets/cockpit-instruments.png' | relative_url }}" alt="Instruments reports 271 measured signals, with controls to pin a reading or ask about it">
       <figcaption><strong>INSTRUMENTS.</strong> Measured values, honest absence, and the verb attached to each fact.</figcaption>
     </figure>
     <figure class="screenshot">
@@ -197,7 +197,7 @@ page_class: home
 </section>
 
 <section class="section cta">
-  <p class="eyebrow">Take it for a spin — carefully</p>
+  <p class="eyebrow">Try it on a disposable copy</p>
   <h2>Clone it. Read the record. Tell us what breaks.</h2>
   <p>Install with Node 24, start the loopback server, create the first account, and point it at a disposable repository. If the evidence does not match the claim, that is a bug worth reporting.</p>
   <div class="actions">
