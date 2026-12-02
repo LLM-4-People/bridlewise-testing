@@ -2,7 +2,7 @@
 /**
  * The one site builder's command (the steps are `scripts/floor/site.mjs`):
  *
- *   node scripts/build-site.mjs source   --out .site --baseurl <base> [--versions <dir>]
+ *   node scripts/build-site.mjs source   --out .site --baseurl <base> [--versions <dir>] [--floor-data <observed snapshot directory>]
  *   node scripts/build-site.mjs source   --out .site --baseurl <base>/v/<version> --release <version>
  *   (Jekyll: .site → _site)
  *   node scripts/build-site.mjs finish   --site _site --baseurl <base> [--versions <dir>]
@@ -11,17 +11,24 @@
  * `--versions <dir>` is the folder of released docs snapshots
  * (`<dir>/<version>/index.html`, each a verified release asset); both steps
  * take the same folder. Every `source` build writes the floor data from the
- * tree (offline); the Pages workflow refreshes the live status online with
- * `build-floor-data.mjs`. `--release <version>` builds that release's
+ * tree (offline), or uses the explicit `--floor-data` folder produced once by
+ * `build-floor-data.mjs` before the live replay is assembled. `--release <version>` builds that release's
  * snapshot WHOLE, floor data included (at release time, from the release's
  * source commit; Jekyll then builds it and the release attaches the result as
  * its docs-site asset), and refuses a page naming a path the snapshot does
  * not build. Run from the repository root.
  */
-import { buildRedirectSite, buildSiteSource, finishSite } from "./floor/site.mjs";
+import { join, resolve } from "node:path";
+import { readJson } from "./floor/files.mjs";
+import { identityOverlapIndex, resolveLocation } from "../engine/src/filesystem/path-identity.ts";
+import { isEntryPoint } from "../engine/src/runtime/entry-point.ts";
+import { createOwnedTemporaryDirectory, ensurePrivateStateDirectory, removeOwnedTemporaryDirectory } from "../engine/src/filesystem/private-state.ts";
+import { hostUserCacheFolder } from "../engine/src/filesystem/user-folders.ts";
+import { PRODUCT_NAME } from "../engine/src/kernel/product-identity.ts";
+import { assembleLiveArtifacts, buildRedirectSite, buildSiteSource, finishSite } from "./floor/site.mjs";
 
-const USAGE = "usage: build-site.mjs source --out <dir> --baseurl <base> [--versions <dir> | --release <version>] | finish --site <dir> --baseurl <base> [--versions <dir>] | redirect --out <dir>";
-const FLAGS = { source: ["--out", "--baseurl", "--versions", "--release"], finish: ["--site", "--baseurl", "--versions"], redirect: ["--out"] };
+const USAGE = "usage: build-site.mjs source --out <dir> --baseurl <base> [--versions <dir> | --release <version>] [--floor-data <dir>] | finish --site <dir> --baseurl <base> [--versions <dir>] | redirect --out <dir>";
+const FLAGS = { source: ["--out", "--baseurl", "--versions", "--release", "--floor-data"], finish: ["--site", "--baseurl", "--versions"], redirect: ["--out"] };
 const REQUIRED = { source: ["--out", "--baseurl"], finish: ["--site", "--baseurl"], redirect: ["--out"] };
 
 function parseArgs(argv) {
@@ -38,10 +45,28 @@ function parseArgs(argv) {
   return { verb, options };
 }
 
-async function run({ verb, options }) {
+export async function run({ verb, options }) {
   const versionsDir = options["--versions"] ?? null;
   if (verb === "source") {
-    const result = await buildSiteSource({ root: process.cwd(), out: options["--out"], baseurl: options["--baseurl"], versionsDir, release: options["--release"] ?? null });
+    const staged = options["--floor-data"];
+    if (staged !== undefined && options["--release"] !== undefined) throw new Error("A release snapshot builds its own offline floor data");
+    if (staged !== undefined && identityOverlapIndex().overlaps(resolveLocation(resolve(staged), "floor snapshot"), resolveLocation(resolve(options["--out"]), "site output"))) {
+      throw new Error("Floor data and site output must be disjoint; the input snapshot is preserved");
+    }
+    const snapshot = staged === undefined ? undefined : { atlas: readJson(join(resolve(staged), "atlas.json")), status: readJson(join(resolve(staged), "status.json")) };
+    const floorData = snapshot === undefined ? undefined : async () => snapshot;
+    const result = await buildSiteSource({ root: process.cwd(), out: options["--out"], baseurl: options["--baseurl"], versionsDir, release: options["--release"] ?? null,
+      ...(floorData === undefined ? {} : { floorData }) });
+    if (result.artifacts.length > 0) {
+      const scratch = createOwnedTemporaryDirectory(ensurePrivateStateDirectory(join(hostUserCacheFolder(), PRODUCT_NAME, "site-artifacts")), "run-");
+      try {
+        const { PUBLIC_REPLAY_BUILDERS } = await import("./build-demo.ts");
+        await assembleLiveArtifacts({ root: process.cwd(), site: result.out, outRoot: join(scratch, "build"), baseurl: result.baseurl,
+          builders: PUBLIC_REPLAY_BUILDERS, statusFile: join(result.out, "floor/data/status.json") });
+      } finally {
+        removeOwnedTemporaryDirectory(scratch);
+      }
+    }
     return `${result.release === null ? "site source" : `release ${result.release} snapshot source`}: ${result.pages} page(s) at ${result.baseurl}; ${result.rewrittenLinks} link(s) resolved; ${result.frontMatterPages} plain page(s) given a header; ${result.redirectedPaths} redirect page(s); ${result.versions.length} released version(s)`;
   }
   if (verb === "finish") {
@@ -52,9 +77,11 @@ async function run({ verb, options }) {
   return `redirect site: ${result.from} → ${result.to} (${result.files.length} file(s) in ${result.out})`;
 }
 
-try {
-  process.stdout.write(`${await run(parseArgs(process.argv.slice(2)))}\n`);
-} catch (error) {
-  process.stderr.write(`build-site failed: ${error.message}\n`);
-  process.exitCode = 1;
+if (isEntryPoint(import.meta.url)) {
+  try {
+    process.stdout.write(`${await run(parseArgs(process.argv.slice(2)))}\n`);
+  } catch (error) {
+    process.stderr.write(`build-site failed: ${error.message}\n`);
+    process.exitCode = 1;
+  }
 }

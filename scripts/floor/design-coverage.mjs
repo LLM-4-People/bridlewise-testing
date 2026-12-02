@@ -9,13 +9,13 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { htmlWithout } from "../../shared/markup.ts";
+import { SITE_SOURCE_ROOT, VERSIONS_FOLDER, readVersions, sitePolicyResolver } from "./site-pages.mjs";
 
 /** The stylesheets the one shell loads on every page (after the generated token sheet). */
 export const SHARED_CSS = ["assets/css/style.css", "assets/floor/floor.css"];
 const FLOOR_CSS = "assets/floor/floor.css";
 export const STANDALONE_ALLOWLIST = new Map([
   ["/policy-lab/", "Standalone interactive governance demo with its own HTML shell and policy-lab.css."],
-  ["/run/", "Standalone interactive run-record demo with its own HTML shell and run-demo.css."],
 ]);
 const STANDALONE_PAGES = [...STANDALONE_ALLOWLIST.keys()].map((prefix) => new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}`, "u"));
 
@@ -110,7 +110,7 @@ function cssClasses(css) {
  * (`/v/<version>/`) was judged by its own build and never changes, so today's
  * stylesheets are not its yardstick.
  */
-export function inventory(siteRoot, { exclude = [] } = {}) {
+export function inventory(siteRoot, { exclude = [], surfaceForPath = null } = {}) {
   const files = walk(siteRoot, ".html").filter((file) => !exclude.some((prefix) => pagePath(siteRoot, file).startsWith(prefix)));
   const pages = [];
   const tags = new Map();
@@ -126,7 +126,7 @@ export function inventory(siteRoot, { exclude = [] } = {}) {
       if (!classes.has(name)) classes.set(name, []);
       classes.get(name).push(path);
     }
-    pages.push({ path, classes: [...foundClasses].sort(), standalone: STANDALONE_PAGES.some((rx) => rx.test(path)) });
+    pages.push({ path, classes: [...foundClasses].sort(), standalone: STANDALONE_PAGES.some((rx) => rx.test(path)) || surfaceForPath?.(path) === "cockpit" });
   }
   return { files, pages, tags, classes };
 }
@@ -168,6 +168,13 @@ export function coverage(siteRoot, options = {}) {
   };
 }
 
+/** Shared-shell coverage uses the same trusted document surface as the rendered and CSP judges. */
+export function siteCoverage(siteRoot, { root = SITE_SOURCE_ROOT, baseurl = "", versions = [], coordinates } = {}) {
+  const policy = sitePolicyResolver({ root, baseurl, versions, coordinates });
+  return coverage(siteRoot, { exclude: versions.map((version) => `/${VERSIONS_FOLDER}/${version}/`),
+    surfaceForPath: (path) => policy(path.slice(1)).surface });
+}
+
 function printReport(result) {
   process.stdout.write(
     `design coverage: ${result.pages} pages (${result.jekyllPages} shared shell, ${result.standalonePages.length} standalone), ${result.tags} distinct elements, ${result.classes} distinct content classes\n`,
@@ -197,7 +204,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     process.stderr.write(`design coverage: built site not found at ${siteRoot}\n`);
     process.exitCode = 2;
   } else {
-    const result = coverage(siteRoot);
+    const versionsFlag = process.argv.indexOf("--versions");
+    const result = siteCoverage(siteRoot, { versions: readVersions(versionsFlag === -1 ? null : process.argv[versionsFlag + 1]) });
     if (process.argv.includes("--json")) process.stdout.write(JSON.stringify({
       pages: result.pages,
       jekyllPages: result.jekyllPages,

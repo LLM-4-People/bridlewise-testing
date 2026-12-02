@@ -8,25 +8,21 @@ permalink: /
 page_class: home
 ---
 
-<section class="hero">
+<section class="hero hero-demo">
 <!-- BEGIN GENERATED: the site's front door, from docs/brand/ (harness sync; engine/scripts/brand/cli.ts) -->
-  <p class="eyebrow">Bridlewise <span class="dot" aria-hidden="true"></span> AGPL-3.0 <span class="dot" aria-hidden="true"></span> Developer preview</p>
-  <h1>Every claim comes with a receipt.</h1>
-  <p class="lede">Bridlewise is a free, open-source, local-first cockpit for AI coding runs. Every claim it makes about itself links to the check that backs it, and a claim whose check fails is struck out automatically.</p>
-  <p class="lede">This repository is the development floor: the source of Bridlewise together with every test, prevention guard, benchmark and decision record. The product repository is projected from it.</p>
-  <div class="actions">
-    <a class="button primary" href="{{ '/quickstart/' | relative_url }}">Start with a disposable copy</a>
-    <a class="button" href="{{ '/floor/claims/' | relative_url }}">Check every claim</a>
-    <a class="button" href="{{ '/floor/roadmap/' | relative_url }}">Read the roadmap</a>
-    <a class="button" href="{{ site.repository_url }}">Read the source</a>
+  <div class="hero-intro">
+    <h1>Every claim comes with a receipt.</h1>
+    <p class="lede">Bridlewise is a free, open-source, local-first cockpit for AI coding runs. Every claim it makes about itself links to the check that backs it, and a claim whose check fails is struck out automatically.</p>
   </div>
-  <p class="hero-note">Developer preview. Not production-ready, not audited, not for sensitive code.</p>
 <!-- END GENERATED: the site's front door -->
 
-  <figure class="hero-figure">
-    <img src="{{ '/assets/hero.png' | relative_url }}" alt="The Bridlewise cockpit: a run rendered as a causal stream of turns, tool calls, file effects, checks, and findings">
-    <figcaption>A recorded run in the cockpit: causal beats, the tool surface, and the composer.</figcaption>
-  </figure>
+  <div class="hero-workspace">
+    {% if site.release_version == "" %}
+    <iframe class="hero-demo-frame" src="{{ site.live_artifact_urls['src/demo/index.html'] }}?view=embedded" title="Try the guided Bridlewise example" height="544" data-demo-presentation="bridlewise-presentation-v1" loading="eager"></iframe>
+    {% else %}
+    <p>The guided example follows the current interface. <a href="{{ site.live_artifact_urls['src/demo/index.html'] }}">Try the current Bridlewise example</a>.</p>
+    {% endif %}
+  </div>
 </section>
 
 <section class="section">
@@ -75,7 +71,7 @@ page_class: home
     <article class="feature">
       <p class="feature-kicker">02 · Read the record</p>
       <h3>Inspect a run, then the project</h3>
-      <p>The interactive run is a synthetic record you can explore. The GitHub map shows how the project records its own checks, findings, and releases.</p>
+      <p>The guided example shows a recorded code change and its real build-time checks in the production interface. The GitHub map shows how the project records its own checks, findings, and releases.</p>
       <p><a href="{{ '/run/' | relative_url }}">Interactive run</a> · <a href="{{ '/policy-lab/' | relative_url }}">Policy lab</a> · <a href="{{ '/github/' | relative_url }}">GitHub map</a> · <a href="{{ '/evidence/' | relative_url }}">Evidence</a></p>
     </article>
     <article class="feature">
@@ -91,13 +87,13 @@ page_class: home
   <div class="section-head">
     <p class="eyebrow">Two instruments, clearly labeled</p>
     <h2>Don't just read the claim. Move through the record.</h2>
-    <p class="section-lede">Both pages are interactive, self-contained illustrations. Neither calls a model, executes a tool, or changes a real policy. That is the point: you can inspect the shape before you install anything.</p>
+    <p class="section-lede">Both pages are interactive, self-contained illustrations. In the browser, neither calls a model, executes a tool, or changes a real policy. That is the point: you can inspect the shape before you install anything.</p>
   </div>
   <div class="feature-grid">
     <article class="feature">
       <p class="feature-kicker">Instrument 01 · The flight recorder</p>
-      <h3>Run 0001: trace the request boundary</h3>
-      <p>Move through eight beats — intent, model turn, governed tool, file effect, check, finding, refusal, release. Follow cause to effect, inspect the evidence, and see where a redaction happened.</p>
+      <h3>Follow a change and its checks</h3>
+      <p>Start the recorded example, inspect the actual patch, then follow its checks, boundary and review. Advanced controls expose the full record.</p>
       <p><a href="{{ '/run/' | relative_url }}">Enter the run record →</a></p>
     </article>
     <article class="feature">
@@ -117,7 +113,7 @@ page_class: home
   <div class="screenshot-grid">
     <figure class="screenshot">
       <img src="{{ '/assets/run-record-preview.png' | relative_url }}" alt="The illustrative Run 0001 record, with a causal timeline of eight beats and an inspector showing a file effect">
-      <figcaption><strong>RUN 0001.</strong> A synthetic record with a causal timeline, evidence inspector, typed refusal, and a redaction. <a href="{{ '/run/' | relative_url }}">Open it →</a></figcaption>
+      <figcaption><strong>EARLIER ILLUSTRATION.</strong> The original run-record sketch. The current demo above uses the production interface with a real patch and build-time checks. <a href="{{ '/run/' | relative_url }}">Open it →</a></figcaption>
     </figure>
     <figure class="screenshot">
       <img src="{{ '/assets/policy-lab-preview.png' | relative_url }}" alt="The illustrative governance lab, showing capability gates, a preflight receipt, action probes, and the immutable safety floor">

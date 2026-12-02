@@ -253,7 +253,7 @@ jobs:
           build_revision: ${{ github.sha }}
 
       - name: Judge every built page as rendered
-        run: node --experimental-strip-types scripts/rendered/judge.ts site --site _site --baseurl /rendered --browser "$RENDERED_BROWSER"
+        run: node --experimental-strip-types scripts/rendered/judge.ts site --site _site --baseurl /rendered --browser "$RENDERED_BROWSER" --versions "$RUNNER_TEMP/versions"
 
   shards:
     if: *qualify

@@ -1100,6 +1100,51 @@ main blockquote > :last-child {
   letter-spacing: var(--f-hero-track);
 }
 
+.hero-demo {
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.3fr);
+  align-items: start;
+  gap: var(--sp-7);
+  padding-block: var(--sp-6);
+}
+
+.hero-intro,
+.hero-workspace {
+  min-width: 0;
+}
+
+.hero-demo h1 {
+  font-size: min(var(--f-hero-size), calc(var(--f-page-h1) * 1.5));
+  max-width: 13ch;
+  text-wrap: balance;
+}
+
+.hero-demo .lede {
+  margin-top: var(--sp-4);
+  font-size: var(--f-page-size);
+}
+
+.hero-workspace {
+  border-top: var(--rule-w) solid var(--ink-1);
+}
+
+.hero-demo-frame {
+  display: block;
+  width: 100%;
+  min-height: calc(var(--hit-min) * 8);
+  border: 0;
+  background: var(--ground-1);
+}
+
+@media (max-width: 1100px) {
+  .hero-demo { grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr); gap: var(--sp-5); }
+  .hero-demo h1 { font-size: min(var(--f-hero-size), calc(var(--f-page-h1) * 1.2)); }
+}
+@media (max-width: 760px) {
+  .hero-demo { grid-template-columns: minmax(0, 1fr); gap: var(--sp-5); }
+  .hero-demo h1 { max-width: 16ch; font-size: var(--f-hero-size); }
+}
+
 .lede {
   max-width: var(--page-measure);
   margin: var(--sp-5) 0 0;

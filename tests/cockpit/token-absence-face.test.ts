@@ -43,6 +43,23 @@ function settled(turn: Partial<NonNullable<Beat["turn"]>>): Beat {
 afterEach(() => cleanup());
 
 describe("the unmeasured turn's face", () => {
+  test("a guided host can defer measurements and restore the same genuine record", async () => {
+    const beat = settled({ inputTokens: 12, outputTokens: 3, responseModel: "recorded-model" });
+    const view = render(TurnBeat, { props: { beat, showMeasurements: false } });
+    expect(view.container.textContent).toContain("The fog lifted.");
+    expect(view.container.querySelector(".footer")).toBeNull();
+    await view.rerender({ beat, showMeasurements: true });
+    expect(view.container.querySelector(".footer")?.textContent).toContain("↑12");
+    expect(view.container.querySelector(".footer")?.textContent).toContain("recorded-model");
+  });
+
+  test("a guided host does not replace deferred telemetry with an absence sentence", () => {
+    const view = render(TurnBeat, { props: { beat: settled({}), showMeasurements: false } });
+    expect(view.container.textContent).toContain("The fog lifted.");
+    expect(view.container.textContent).not.toContain(ABSENT);
+    expect(view.container.querySelector(".footer")).toBeNull();
+  });
+
   test("no usage recorded: the footer says so through the grammar", () => {
     const { container } = render(TurnBeat, { props: { beat: settled({}) } });
     expect(container.querySelector(".footer")?.textContent).toContain(ABSENT);
