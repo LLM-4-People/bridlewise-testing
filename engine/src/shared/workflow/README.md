@@ -1,8 +1,8 @@
 # Shared workflow
 
 The shared workflow machinery: the canonical owners of the merge-manifest
-format and the designated module-owner resolution, kept here so every
-consumer imports one implementation.
+format, designated module-owner resolution and standalone test execution,
+kept here so every consumer imports one implementation.
 
 ## What each file does
 
@@ -11,6 +11,11 @@ consumer imports one implementation.
   `--timeout-ms`): the merge gate passes `DEFAULT_E2E_SUITE_TIMEOUT_MS` from
   `engine/src/workflow/workflow-config.ts`, and this argv-dispatching `.mjs`
   stays outside the harness module graph, so it holds no default of its own.
+  Its standalone child-test environment helper removes the parent node-test
+  context and preserves other markers unless the caller requests their removal.
+- `e2e-runner.d.mts` — TypeScript declarations for the runner's options,
+  results and standalone child-test environment helper, matching the runtime
+  exports in `e2e-runner.mjs`.
 - `manifest-schema.mjs` — the schema and validator for the merge manifest:
   the single canonical owner of that format.
 - `module-owners.mjs` — the data-driven designated module-owner resolver.
