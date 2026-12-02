@@ -100,6 +100,15 @@ afterEach(() => {
 });
 
 describe("the turn footer's masked-input face", () => {
+  test("deferring measurements never conceals a redaction rewrite notice", () => {
+    const { container } = render(TurnBeat, { beat: modelTurn({ redactionNotice: MASKED }), showMeasurements: false });
+    expect(container.textContent).toContain(FACE_MASKED);
+    expect(container.textContent).toContain("done.");
+    expect(container.textContent).not.toContain("↑12");
+    expect(container.textContent).not.toContain("↓3");
+    expect(container.querySelector('[data-field="redaction"]')?.getAttribute("title")).toContain("proven credential");
+  });
+
   test("renders the wire's own numbers from the turn's own record", () => {
     const { container } = render(TurnBeat, { beat: modelTurn({ redactionNotice: MASKED }) });
 

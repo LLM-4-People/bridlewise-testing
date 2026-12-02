@@ -113,17 +113,10 @@ export function readmeFront(m: Words, claims: readonly Claim[], decisions: Reado
 /** The site home's hero text (written by `harness sync` between {@link FRONT_DOORS}' site markers, inside the page's hero section), in the site's own components. */
 export function siteFront(m: Words): string {
   return [
-    `  <p class="eyebrow">${h(m.name)} <span class="dot" aria-hidden="true"></span> ${h(m.license)} <span class="dot" aria-hidden="true"></span> Developer preview</p>`,
-    `  <h1>${h(m.promise)}</h1>`,
-    `  <p class="lede">${h(m.summary)}</p>`,
-    `  <p class="lede">${h(m.repository)}</p>`,
-    `  <div class="actions">`,
-    `    <a class="button primary" href="{{ '/quickstart/' | relative_url }}">Start with a disposable copy</a>`,
-    `    <a class="button" href="{{ '/floor/claims/' | relative_url }}">Check every claim</a>`,
-    `    <a class="button" href="{{ '/floor/roadmap/' | relative_url }}">Read the roadmap</a>`,
-    `    <a class="button" href="{{ site.repository_url }}">Read the source</a>`,
+    `  <div class="hero-intro">`,
+    `    <h1>${h(m.promise)}</h1>`,
+    `    <p class="lede">${h(m.summary)}</p>`,
     `  </div>`,
-    `  <p class="hero-note">${h(m.status)}</p>`,
   ].join("\n");
 }
 

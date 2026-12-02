@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { coverage } from "../../scripts/floor/design-coverage.mjs";
+import { coverage, siteCoverage } from "../../scripts/floor/design-coverage.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
@@ -76,7 +76,7 @@ test("the built site passes the design coverage guard", (t) => {
     t.skip("run node scripts/build-site.mjs source --out .site --baseurl /bridlewise and the Jekyll build (.site → .site/_site) first");
     return;
   }
-  const result = coverage(built);
+  const result = siteCoverage(built, { root: ROOT });
   assert.ok(result.pages >= 150, `expected the full site, found ${result.pages} pages`);
   assert.equal(result.missing.size, 0, `unstyled content classes: ${[...result.missing.keys()].join(", ")}`);
   assert.equal(result.unused.size, 0, `unused floor.css rules: ${[...result.unused.keys()].join(", ")}`);

@@ -23,7 +23,13 @@
  * so a link the build would refuse is red before any build).
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { posix, resolve } from "node:path";
+import { join, posix, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { PAGE_ROUTES, pagePath, readSiteRoutes } from "../../shared/site-routes.ts";
+export { PAGE_ROUTES };
+export const SITE_SOURCE_ROOT = fileURLToPath(new URL("../../", import.meta.url));
+export const VERSIONS_FOLDER = "v";
+export const RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?$/u;
 
 import { COORDINATES, repositoryFileUrl, spelledUrls } from "./repository.mjs";
 
@@ -98,6 +104,72 @@ export function siteUrlForPermalink(permalink, baseurl = "") {
   return path === "/" ? `${base}/` : `${base}${path}`;
 }
 
+/** Strip one exact deployment prefix; a sibling path is outside it. */
+export function sitePathUnderBase(path, baseurl) {
+  const base = baseurl.replace(/\/+$/u, "");
+  if (base === "") return path;
+  if (path === base) return "/";
+  return path.startsWith(`${base}/`) ? path.slice(base.length) : null;
+}
+
+/** The exact policy and render surface of one served page, from trusted source routes and verified versions. */
+export function sitePolicyResolver({ root = SITE_SOURCE_ROOT, baseurl, versions = [], coordinates = COORDINATES }) {
+  const identity = coordinates;
+  if (!Array.isArray(versions) || !versions.every((version) => typeof version === "string" && RELEASE_VERSION.test(version))) throw new Error("site policy versions are not verified version names");
+  const routes = readSiteRoutes(root);
+  const artifacts = routes.artifacts.map((entry) => ({ ...entry, pathname: new URL(entry.outputPath, identity.siteOrigin).pathname }));
+  const basePath = new URL(baseurl === "" ? "/" : baseurl, identity.siteOrigin).pathname.replace(/\/+$/u, "");
+  const folder = VERSIONS_FOLDER;
+  return (path) => {
+    const filePath = path.startsWith("/") ? path : `/${path.split("/").map(encodeURIComponent).join("/")}`;
+    const pathname = new URL(filePath, identity.siteOrigin).pathname;
+    const sitePath = sitePathUnderBase(pathname, path.startsWith("/") ? basePath : "");
+    if (sitePath === null) throw new Error(`site page ${path} is outside deployment ${baseurl}`);
+    const versionRoot = `/${folder}/`;
+    const candidate = sitePath.startsWith(versionRoot) ? sitePath.slice(versionRoot.length).split("/")[0] : null;
+    if (candidate !== null && !["", "index.html", "versions.json"].includes(candidate) && !versions.includes(candidate)) throw new Error(`site page ${path} names unverified documentation version ${candidate}`);
+    const version = candidate !== null && versions.includes(candidate) ? candidate : undefined;
+    const artifact = version === undefined ? artifacts.find((entry) => sitePath.startsWith(entry.pathname)) : undefined;
+    return Object.freeze({
+      baseurl: version !== undefined ? siteUrlForPermalink(`/${folder}/${version}`, baseurl)
+        : artifact !== undefined ? siteUrlForPermalink(artifact.outputPath, baseurl).replace(/\/+$/u, "") : baseurl,
+      connections: artifact?.connections ?? "site",
+      surface: artifact?.surface ?? "site",
+      cspRequired: true,
+    });
+  };
+}
+
+function compareVersions(left, right) {
+  const a = RELEASE_VERSION.exec(left);
+  const b = RELEASE_VERSION.exec(right);
+  for (let index = 1; index <= 3; index += 1) {
+    const difference = Number(b[index]) - Number(a[index]);
+    if (difference !== 0) return difference;
+  }
+  // A release outranks its pre-releases; pre-releases compare as text.
+  if (a[4] === undefined || b[4] === undefined) return (a[4] === undefined ? 0 : 1) - (b[4] === undefined ? 0 : 1);
+  return b[4].localeCompare(a[4]);
+}
+
+/**
+ * The released snapshots in `versionsDir` (`<dir>/<version>/index.html`),
+ * newest first. A name that is not a version, or a version with no
+ * `index.html`, refuses: the folder is the workflow's verified download, so
+ * anything else in it is a defect, not something to skip.
+ */
+export function readVersions(versionsDir) {
+  if (versionsDir === null || versionsDir === undefined) return [];
+  if (!existsSync(versionsDir) || !statSync(versionsDir).isDirectory()) throw new Error(`the versions folder ${versionsDir} does not exist`);
+  const versions = [];
+  for (const entry of readdirSync(versionsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !RELEASE_VERSION.test(entry.name)) throw new Error(`the versions folder holds ${entry.name}, which is not a released version snapshot (<major>.<minor>.<patch>[-pre], the tag without its v)`);
+    if (!existsSync(join(versionsDir, entry.name, "index.html"))) throw new Error(`the snapshot ${entry.name} has no index.html: it is not a built docs site`);
+    versions.push(entry.name);
+  }
+  return versions.sort(compareVersions);
+}
+
 /** Resolve a link target against the page's docs path; `null` when it is not Markdown under docs/. */
 export function resolveDocsTarget(pageDocsPath, target) {
   if (EXTERNAL_OR_ABSOLUTE.test(target)) return null;
@@ -126,42 +198,68 @@ function markdownFiles(root) {
  * permalink (`null` when `published: false`), and a map from each published
  * permalink to its page. Two pages answering one URL refuse the plan.
  */
-export function sitePlan({ root, coordinates = COORDINATES }) {
+export function sitePlan({ root, coordinates = COORDINATES, snapshot = false }) {
   const pages = new Map();
+  const bySource = new Map();
+  const routes = readSiteRoutes(root);
+  const artifacts = routes.artifacts.map((entry) => ({ ...entry, docsPath: entry.sourceEntry, file: resolve(root, entry.sourceEntry), permalink: entry.outputPath, live: true, output: !snapshot, artifact: true, frontMatter: false }));
   const byPermalink = new Map();
   const collisions = [];
   for (const docsPath of markdownFiles(root)) {
     const file = resolve(root, ...docsPath.split("/"));
     const { text, data } = readPage(file);
     const published = String(data["published"]).toLowerCase() !== "false";
+    const key = docsPath.slice(DOCS_ROOT.length + 1);
+    const live = Object.hasOwn(routes.livePages, key);
     const permalink = !published
       ? null
+      : live ? normalizePermalink(routes.livePages[key])
+      : key === routes.docsHome ? "/"
       : typeof data["permalink"] === "string" && data["permalink"].length > 0
         ? normalizePermalink(data["permalink"])
         : prettyPermalink(docsPath);
-    const page = { docsPath, file, permalink, frontMatter: hasFrontMatter(text) };
+    const page = { docsPath, file, permalink, output: permalink !== null && !(snapshot && live), live, frontMatter: hasFrontMatter(text) };
+    bySource.set(docsPath, page);
     pages.set(docsPath, page);
-    if (permalink === null) continue;
+    if (!page.output) continue;
     const owner = byPermalink.get(permalink);
     if (owner !== undefined) collisions.push(`${owner.docsPath} and ${docsPath} both publish ${permalink}`);
     else byPermalink.set(permalink, page);
+  }
+  for (const key of [routes.docsHome, ...Object.keys(routes.livePages)].filter((key) => key !== null)) {
+    const page = pages.get(`${DOCS_ROOT}/${key}`);
+    if (page === undefined || page.permalink === null) collisions.push(`${PAGE_ROUTES} names ${key}, which is not a published page`);
+  }
+  for (const artifact of artifacts) {
+    if (artifact.outputPath.startsWith(`/${VERSIONS_FOLDER}/`)) collisions.push(`${artifact.sourceEntry}'s artifact namespace is reserved for verified documentation versions`);
+    if (existsSync(resolve(root, DOCS_ROOT, artifact.outputPath.slice(1)))) collisions.push(`${artifact.sourceEntry}'s artifact namespace contains authored static documentation`);
+    for (const page of byPermalink.values()) {
+      if (page.permalink.startsWith(artifact.outputPath)) collisions.push(`${artifact.sourceEntry}'s artifact namespace ${artifact.outputPath} contains ${page.docsPath}`);
+    }
+    bySource.set(artifact.docsPath, artifact);
+    if (artifact.output) byPermalink.set(artifact.permalink, artifact);
   }
   for (const [from] of MOVED_PAGES) {
     const owner = byPermalink.get(from);
     if (owner !== undefined) collisions.push(`${owner.docsPath} publishes ${from}, which the site serves as a moved-page redirect`);
   }
-  return { pages, byPermalink, collisions, coordinates };
+  return { pages, bySource, byPermalink, artifacts, snapshot, collisions, coordinates };
 }
 
 /** The published page for a docs-relative Markdown path, or `null` when the site does not publish it. */
 export function publishedDocsPage({ docsPath, root, plan = sitePlan({ root }) }) {
   const page = plan.pages.get(docsPath);
   if (page === undefined || page.permalink === null) return null;
-  return { sourceFile: page.file, permalink: page.permalink };
+  return { sourceFile: page.file, permalink: page.permalink, live: page.live };
+}
+
+/** A live-only source keeps its live deployment when cited by a release snapshot. */
+export function siteUrlForPage(page, { baseurl = "", liveBaseurl = baseurl, plan }) {
+  return siteUrlForPermalink(page.permalink, plan.snapshot && page.live ? liveBaseurl : baseurl);
 }
 
 /** Whether Jekyll serves a static file at this docs-relative path (it skips `_`- and `.`-prefixed names but `.well-known`). */
-function servedStatic(docsRelative) {
+export function servedStatic(docsRelative) {
   return docsRelative.split("/").every((segment) => segment === ".well-known" || !/^[_.]/u.test(segment));
 }
 
@@ -169,11 +267,11 @@ function servedStatic(docsRelative) {
  * Rewrite one relative target by the header's rule: `{ target }` (the link to
  * write) or `{ error }` (the link names nothing).
  */
-export function rewriteTarget(target, { pageDocsPath, root, baseurl = "", plan }) {
+export function rewriteTarget(target, { pageDocsPath, root, baseurl = "", liveBaseurl = baseurl, plan }) {
   if (EXTERNAL_OR_ABSOLUTE.test(target)) return { target };
-  const hashIndex = target.indexOf("#");
-  const hash = hashIndex === -1 ? "" : target.slice(hashIndex);
-  const pathPart = (hashIndex === -1 ? target : target.slice(0, hashIndex)).split("?")[0];
+  const suffixIndex = target.search(/[?#]/u);
+  const suffix = suffixIndex === -1 ? "" : target.slice(suffixIndex);
+  const pathPart = suffixIndex === -1 ? target : target.slice(0, suffixIndex);
   if (pathPart.length === 0) return { target };
   const repoPath = posix.normalize(posix.join(posix.dirname(pageDocsPath), pathPart)).replace(/\/+$/u, "");
   if (repoPath === ".." || repoPath.startsWith("../")) {
@@ -184,21 +282,23 @@ export function rewriteTarget(target, { pageDocsPath, root, baseurl = "", plan }
     return { error: `${pageDocsPath}: link '${target}' names ${repoPath}, which does not exist` };
   }
   const directory = statSync(file).isDirectory();
+  const artifact = plan.bySource.get(repoPath);
+  if (artifact?.artifact === true) return { target: `${siteUrlForPage(artifact, { baseurl, liveBaseurl, plan })}${suffix}` };
   if (repoPath === DOCS_ROOT || repoPath.startsWith(`${DOCS_ROOT}/`)) {
     if (directory) {
       for (const name of ["index.md", "README.md"]) {
         const page = publishedDocsPage({ docsPath: posix.join(repoPath, name), root, plan });
-        if (page !== null) return { target: `${siteUrlForPermalink(page.permalink, baseurl)}${hash}` };
+        if (page !== null) return { target: `${siteUrlForPage(page, { baseurl, liveBaseurl, plan })}${suffix}` };
       }
     } else if (repoPath.endsWith(".md")) {
       const page = publishedDocsPage({ docsPath: repoPath, root, plan });
-      if (page !== null) return { target: `${siteUrlForPermalink(page.permalink, baseurl)}${hash}` };
+      if (page !== null) return { target: `${siteUrlForPage(page, { baseurl, liveBaseurl, plan })}${suffix}` };
     } else {
       const docsRelative = repoPath.slice(DOCS_ROOT.length + 1);
-      if (servedStatic(docsRelative)) return { target: `${siteUrlForPermalink(`/${docsRelative}`, baseurl)}${hash}` };
+      if (servedStatic(docsRelative)) return { target: `${siteUrlForPermalink(`/${docsRelative}`, baseurl)}${suffix}` };
     }
   }
-  return { target: `${repositoryFileUrl(repoPath, directory ? "tree" : "blob", plan.coordinates)}${hash}` };
+  return { target: `${repositoryFileUrl(repoPath, directory ? "tree" : "blob", plan.coordinates)}${suffix}` };
 }
 
 /**
@@ -278,7 +378,7 @@ export function landingPath(oldPath, plan) {
  * declaration (`repository.mjs`) and the deployment: the builder refuses a
  * source config that declares one (a second owner of that value).
  */
-export const BUILDER_OWNED_CONFIG_KEYS = Object.freeze(["url", "baseurl", "repository", "repository_url", "security_url", "product_repository", "product_repository_url", "docs_url", "preview_repository_url", "versions_url", "release_version"]);
+export const BUILDER_OWNED_CONFIG_KEYS = Object.freeze(["url", "baseurl", "repository", "repository_url", "security_url", "product_repository", "product_repository_url", "docs_url", "preview_repository_url", "versions_url", "release_version", "live_artifact_urls"]);
 
 /**
  * The record collections under `docs/`: data and dated records the site

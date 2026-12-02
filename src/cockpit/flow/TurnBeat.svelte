@@ -64,7 +64,7 @@
   import Answer from "../response/Answer.svelte";
   import { absent } from "../response/grammar.ts";
 
-  let { beat }: { beat: Beat } = $props();
+  let { beat, showMeasurements = true }: { beat: Beat; showMeasurements?: boolean } = $props();
 
   const turn = $derived(beat.turn!);
 
@@ -413,14 +413,18 @@
      had drifted — the absence line lived in the bubble's only, so a settled
      tool-only turn with a ttft and no usage said nothing about its tokens). -->
 {#snippet footer()}
+  {#if showMeasurements || redactionSay !== null}
   <div class="footer">
     <!-- THE TWO MEASURED RATES LEAD THE ROW, and they are the only chromatic
          pixels in it. Ordering and hue are a design decision (see the .beam
          rule below), not a user instruction. -->
-    {#if latency.ttftMs !== undefined}<span class="beam" data-field="ttft">ttft {ms(latency.ttftMs)}</span>{/if}
-    {#if rateSay !== null}<span class="beam" data-field="tps">{rateSay}</span>{/if}
-    {#if dedupSay !== null}<span data-field="dedup">{dedupSay}</span>{/if}
+    {#if showMeasurements}
+      {#if latency.ttftMs !== undefined}<span class="beam" data-field="ttft">ttft {ms(latency.ttftMs)}</span>{/if}
+      {#if rateSay !== null}<span class="beam" data-field="tps">{rateSay}</span>{/if}
+      {#if dedupSay !== null}<span data-field="dedup">{dedupSay}</span>{/if}
+    {/if}
     {#if redactionSay !== null}<span data-field="redaction" title={redactionWhy ?? undefined}>{redactionSay}</span>{/if}
+    {#if showMeasurements}
     {#if turn.inputTokens !== undefined}<span>↑{fmt(turn.inputTokens)}</span>{/if}
     {#if turn.outputTokens !== undefined}<span>↓{fmt(turn.outputTokens)} tok</span>{/if}
     {#if turn.responseModel !== undefined}<span>{turn.responseModel}</span>{/if}
@@ -439,7 +443,9 @@
     {#if !turn.streaming && turn.inputTokens === undefined && turn.outputTokens === undefined}
       <Answer as="inline" answer={absent("tokens not measured for this turn")} />
     {/if}
+    {/if}
   </div>
+  {/if}
 {/snippet}
 
 {#if isSilent}
@@ -545,7 +551,7 @@
     margin: var(--sp-1) 0 0;
     font-family: var(--face-mono);
     font-size: var(--f-micro-size);
-    color: var(--ink-3);
+    color: var(--ink-2);
   }
   /* The electron-beam caret rides the END of the last rendered block, so it
    * sits at the tip of the streaming sentence exactly like a terminal caret
@@ -572,7 +578,7 @@
     font-family: var(--face-mono);
     font-size: var(--f-data-size);
     font-variant-numeric: tabular-nums;
-    color: var(--ink-3);
+    color: var(--ink-2);
   }
   /* ── THE MEASURED RATES WEAR THE LIVE HUE ─────────────────────────────
    *
@@ -605,7 +611,7 @@
   .silent-line {
     font-family: var(--face-mono);
     font-size: var(--f-data-size);
-    color: var(--ink-3);
+    color: var(--ink-2);
     font-style: italic;
   }
 </style>

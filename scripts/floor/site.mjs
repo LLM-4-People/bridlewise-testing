@@ -26,21 +26,22 @@
  * Nothing here reads another repository or a network: the inputs are this
  * tree and the snapshot folder the workflow downloaded and verified.
  */
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
+import { identityOverlapIndex, resolveLocation } from "../../engine/src/filesystem/path-identity.ts";
 import { join, resolve } from "node:path";
 
 import { isMap, isScalar, parseDocument } from "yaml";
 
 import { escapeHtml } from "../../shared/markup.ts";
 import { buildAtlas } from "./atlas.mjs";
-import { coverage } from "./design-coverage.mjs";
-import { stableJson } from "./files.mjs";
+import { siteCoverage } from "./design-coverage.mjs";
+import { relativePosix, stableJson } from "./files.mjs";
 import { COORDINATES, LEGACY_SITE_URL, SITE_URL } from "./repository.mjs";
 import { crawlSiteLinks } from "./site-links.mjs";
 import { writeSiteDesign } from "./site-design.mjs";
 import { builtPolicyViolations, judgeSiteStyles } from "./site-style.mjs";
-import { BUILDER_OWNED_CONFIG_KEYS, DOCS_ROOT, landingMap, landingPath, legacyAliases, rewritePageLinks, siteLinkTargets, siteSourceViolations, sitePlan, siteUrlForPermalink } from "./site-pages.mjs";
+import { BUILDER_OWNED_CONFIG_KEYS, DOCS_ROOT, RELEASE_VERSION as VERSION, SITE_SOURCE_ROOT, VERSIONS_FOLDER, landingMap, landingPath, legacyAliases, readVersions, rewritePageLinks, servedStatic, siteLinkTargets, siteSourceViolations, sitePlan, siteUrlForPermalink } from "./site-pages.mjs";
 import { buildStatus } from "./status.mjs";
 
 /**
@@ -51,19 +52,24 @@ const JEKYLL_WRITES = Object.freeze(new Map([["/sitemap.xml", "jekyll-sitemap (d
 
 /**
  * The one markup owner, served to the browser pages that render markup
- * (`docs/run/run-demo.js` imports it): generated at build time from
+ * (for published pages that import it): generated at build time from
  * `shared/markup.ts` with its types stripped, so the page runs the same code
  * and the tree holds no second copy.
  */
 export const BROWSER_MARKUP_MODULE = "assets/js/markup.js";
 const MARKUP_OWNER = "shared/markup.ts";
 
-/** A released version the versions folder may hold: its tag's semantic version, without the tag's `v` (`v0.1.0` → `0.1.0`, served at `/v/0.1.0/`). */
-const VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?$/u;
-/** The site folder that holds the released snapshots; the source must not publish into it. */
-export const VERSIONS_FOLDER = "v";
+export { VERSIONS_FOLDER, readVersions };
 /** The file beside each moved page that forwards the reader to its new place. */
 export const MOVED_SCRIPT = "moved.js";
+
+function requireNewOutput(root, out) {
+  const target = resolveLocation(resolve(out), "site output");
+  if (lstatSync(target, { throwIfNoEntry: false }) !== undefined) fail(`site output must be a new directory; existing work is preserved: ${target}`);
+  const source = resolveLocation(resolve(root, DOCS_ROOT), "documentation input");
+  if (identityOverlapIndex().atOrUnder(target, source)) fail(`site output must stay outside its documentation input: ${target}`);
+  return target;
+}
 
 function fail(message) {
   throw new Error(message);
@@ -102,34 +108,17 @@ function frontMatter(fields) {
   return `---\n${Object.entries(fields).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join("\n")}\n---\n\n`;
 }
 
-function compareVersions(left, right) {
-  const a = VERSION.exec(left);
-  const b = VERSION.exec(right);
-  for (let index = 1; index <= 3; index += 1) {
-    const difference = Number(b[index]) - Number(a[index]);
-    if (difference !== 0) return difference;
-  }
-  // A release outranks its pre-releases; pre-releases compare as text.
-  if (a[4] === undefined || b[4] === undefined) return (a[4] === undefined ? 0 : 1) - (b[4] === undefined ? 0 : 1);
-  return b[4].localeCompare(a[4]);
-}
-
-/**
- * The released snapshots in `versionsDir` (`<dir>/<version>/index.html`),
- * newest first. A name that is not a version, or a version with no
- * `index.html`, refuses: the folder is the workflow's verified download, so
- * anything else in it is a defect, not something to skip.
- */
-export function readVersions(versionsDir) {
-  if (versionsDir === null || versionsDir === undefined) return [];
-  if (!existsSync(versionsDir) || !statSync(versionsDir).isDirectory()) fail(`the versions folder ${versionsDir} does not exist`);
-  const versions = [];
-  for (const entry of readdirSync(versionsDir, { withFileTypes: true })) {
-    if (!entry.isDirectory() || !VERSION.test(entry.name)) fail(`the versions folder holds ${entry.name}, which is not a released version snapshot (<major>.<minor>.<patch>[-pre], the tag without its v)`);
-    if (!existsSync(join(versionsDir, entry.name, "index.html"))) fail(`the snapshot ${entry.name} has no index.html: it is not a built docs site`);
-    versions.push(entry.name);
-  }
-  return versions.sort(compareVersions);
+/** The accessible moved-page shell, shared by older paths and versioned live-artifact links. */
+function writeMovedPage(directory, target, name) {
+  writeFileSync(
+      join(directory, "index.html"),
+      frontMatter({ layout: "default", page_class: "article", title: `Moved: ${name}` })
+        + `<div class="callout-warning" role="status">\n  <p>This page moved to <a href="${escapeHtml(target)}">${escapeHtml(target)}</a>.</p>\n</div>\n`
+        // The forward is a file beside the page, not an inline script: the
+        // page's Content-Security-Policies run only files under the site's path.
+        + `<script src="${MOVED_SCRIPT}"></script>\n`,
+    );
+    writeFileSync(join(directory, MOVED_SCRIPT), `location.replace(${JSON.stringify(target)} + location.search + location.hash);\n`);
 }
 
 function versionsPage(versions, baseurl) {
@@ -165,7 +154,7 @@ export async function buildSiteSource({ root, out, baseurl, versionsDir = null, 
   if (existsSync(join(docs, VERSIONS_FOLDER))) fail(`${DOCS_ROOT}/${VERSIONS_FOLDER}/ exists: that folder is the released snapshots' place on the site`);
   const violations = siteSourceViolations({ root: repositoryRoot, coordinates });
   if (violations.length > 0) fail(`the site source refuses (${String(violations.length)}):\n  ${violations.join("\n  ")}`);
-  const plan = sitePlan({ root: repositoryRoot, coordinates });
+  const plan = sitePlan({ root: repositoryRoot, coordinates, snapshot: release !== null });
   // A release snapshot is built once, at release time, for its own place on
   // the site (`<base>/v/<version>`); it carries no versions list of its own
   // and links the live one.
@@ -184,9 +173,12 @@ export async function buildSiteSource({ root, out, baseurl, versionsDir = null, 
   let rewrittenLinks = 0;
   let frontMatterPages = 0;
   for (const page of plan.pages.values()) {
-    if (page.permalink === null) continue;
     const target = join(outRoot, ...page.docsPath.slice(DOCS_ROOT.length + 1).split("/"));
-    const result = rewritePageLinks(readFileSync(target, "utf8"), { pageDocsPath: page.docsPath, root: repositoryRoot, baseurl, plan });
+    if (!page.output) {
+      if (page.live) rmSync(target);
+      continue;
+    }
+    const result = rewritePageLinks(readFileSync(target, "utf8"), { pageDocsPath: page.docsPath, root: repositoryRoot, baseurl, liveBaseurl: siteBase, plan });
     errors.push(...result.errors);
     rewrittenLinks += result.rewritten;
     let text = result.text;
@@ -222,16 +214,17 @@ export async function buildSiteSource({ root, out, baseurl, versionsDir = null, 
     mkdirSync(directory, { recursive: true });
     const target = siteUrlForPermalink(permalink, baseurl);
     const name = permalink.replace(/\/$/u, "").split("/").pop() || "home";
-    writeFileSync(
-      join(directory, "index.html"),
-      frontMatter({ layout: "default", page_class: "article", title: `Moved: ${name}` })
-        + `<div class="callout-warning" role="status">\n  <p>This page moved to <a href="${escapeHtml(target)}">${escapeHtml(target)}</a>.</p>\n</div>\n`
-        // The forward is a file beside the page, not an inline script: the
-        // page's Content-Security-Policies run only files under the site's path.
-        + `<script src="${MOVED_SCRIPT}"></script>\n`,
-    );
-    writeFileSync(join(directory, MOVED_SCRIPT), `location.replace(${JSON.stringify(target)});\n`);
+    writeMovedPage(directory, target, name);
     redirectedPaths += 1;
+  }
+
+  if (release !== null) {
+    for (const page of [...plan.bySource.values()].filter((page) => page.live)) {
+      const directory = join(outRoot, page.permalink.slice(1));
+      mkdirSync(directory, { recursive: true });
+      writeMovedPage(directory, siteUrlForPermalink(page.permalink, siteBase), page.artifact ? "the current guided example" : "the current page");
+      redirectedPaths += 1;
+    }
   }
 
   if (release === null) {
@@ -255,6 +248,7 @@ export async function buildSiteSource({ root, out, baseurl, versionsDir = null, 
     preview_repository_url: coordinates.previewRepositoryUrl,
     versions_url: `${siteBase.replace(/\/$/u, "")}/${VERSIONS_FOLDER}/`,
     release_version: release ?? "",
+    live_artifact_urls: Object.fromEntries(plan.artifacts.map((artifact) => [artifact.sourceEntry, siteUrlForPermalink(artifact.outputPath, siteBase)])),
   }));
   const markupModule = join(outRoot, ...BROWSER_MARKUP_MODULE.split("/"));
   mkdirSync(join(markupModule, ".."), { recursive: true });
@@ -278,7 +272,7 @@ export async function buildSiteSource({ root, out, baseurl, versionsDir = null, 
   // a page, a redirect, the versions page, a served file, or one Jekyll
   // writes itself. The built crawl (finish) judges the output again; this
   // check is what makes a release snapshot whole before it is ever merged.
-  const built = new Set([...plan.byPermalink.keys(), ...legacyAliases(plan).map(([alias]) => alias), ...(release === null ? [`/${VERSIONS_FOLDER}/`] : [])]);
+  const built = new Set([...plan.byPermalink.keys(), ...plan.artifacts.map((artifact) => artifact.outputPath), ...legacyAliases(plan).map(([alias]) => alias), ...(release === null ? [`/${VERSIONS_FOLDER}/`] : [])]);
   const served = (sitePath) => {
     if (built.has(sitePath) || built.has(`${sitePath}/`) || JEKYLL_WRITES.has(sitePath)) return true;
     const relative = sitePath.replace(/^\/+/u, "");
@@ -288,7 +282,7 @@ export async function buildSiteSource({ root, out, baseurl, versionsDir = null, 
   };
   const missing = [];
   const pagesAndLayouts = [
-    ...[...plan.byPermalink.values()].map((page) => ({ path: page.docsPath.slice(DOCS_ROOT.length + 1), url: page.permalink })),
+    ...[...plan.byPermalink.values()].filter((page) => !page.artifact).map((page) => ({ path: page.docsPath.slice(DOCS_ROOT.length + 1), url: page.permalink })),
     ...readdirSync(join(outRoot, "_layouts")).map((name) => ({ path: `_layouts/${name}`, url: null })),
   ];
   for (const { path, url } of pagesAndLayouts) {
@@ -298,16 +292,54 @@ export async function buildSiteSource({ root, out, baseurl, versionsDir = null, 
   }
   if (missing.length > 0) fail(`${String(missing.length)} site link(s) name a path this ${release === null ? "site" : `release ${release} snapshot`} does not build:\n  ${[...new Set(missing)].join("\n  ")}`);
 
+
   return {
     out: outRoot,
     baseurl,
     pages: [...plan.byPermalink.keys()].length,
     rewrittenLinks,
     frontMatterPages,
+    artifacts: release === null ? plan.artifacts : [],
     redirectedPaths,
     versions,
     release,
   };
+}
+
+/** Build declared live artifacts from trusted source builders, then copy their complete fresh outputs. */
+export async function assembleLiveArtifacts({ root, site, outRoot, baseurl, builders, statusFile, coordinates = COORDINATES }) {
+  const repositoryRoot = resolveLocation(resolve(root), "artifact source checkout");
+  const siteRoot = resolveLocation(resolve(site), "built site");
+  if (!lstatSync(siteRoot, { throwIfNoEntry: false })?.isDirectory()) fail("live artifacts need an existing built site directory");
+  const plan = sitePlan({ root: repositoryRoot, coordinates });
+  if (plan.collisions.length > 0) fail(`live artifacts require a valid publish plan: ${plan.collisions.join("; ")}`);
+  const output = requireNewOutput(repositoryRoot, outRoot);
+  const overlap = identityOverlapIndex();
+  if (overlap.overlaps(output, repositoryRoot) || overlap.overlaps(output, siteRoot)) fail("live artifact build output must be outside the checkout and built site");
+  const work = plan.artifacts.map((artifact, index) => {
+    const builder = Object.hasOwn(builders, artifact.sourceEntry) ? builders[artifact.sourceEntry] : undefined;
+    if (typeof builder !== "function") fail(`no trusted builder owns live artifact ${artifact.sourceEntry}`);
+    const destination = join(siteRoot, artifact.outputPath.slice(1));
+    if (lstatSync(destination, { throwIfNoEntry: false }) !== undefined) fail(`live artifact destination already exists; existing work is preserved: ${artifact.outputPath}`);
+    return { artifact, builder, destination, out: join(output, String(index)) };
+  });
+  // Validate the whole plan before the first producer writes anything.
+  mkdirSync(output, { recursive: true });
+  const artifacts = [];
+  for (const entry of work) {
+    const result = await entry.builder({ root: repositoryRoot, out: entry.out, baseurl: siteUrlForPermalink(entry.artifact.outputPath, baseurl).replace(/\/+$/u, ""), ...(statusFile === undefined ? {} : { statusFile }) });
+    if (result === null || typeof result !== "object" || typeof result.out !== "string" || resolveLocation(resolve(result.out), "artifact result") !== entry.out) fail(`live artifact ${entry.artifact.sourceEntry} returned a different output; an uploaded bundle is not accepted`);
+    if (!lstatSync(join(entry.out, "index.html"), { throwIfNoEntry: false })?.isFile()) fail(`live artifact ${entry.artifact.sourceEntry} did not build a regular index.html`);
+    cpSync(entry.out, entry.destination, { recursive: true, errorOnExist: true, force: false, filter: (file, destination) => {
+      const item = lstatSync(file);
+      if (!item.isFile() && !item.isDirectory()) fail(`live artifact ${entry.artifact.sourceEntry} contains a non-regular output entry`);
+      const path = relativePosix(siteRoot, destination);
+      if (!servedStatic(path)) fail(`live artifact ${entry.artifact.sourceEntry} contains output Jekyll will omit: ${path}`);
+      return true;
+    } });
+    artifacts.push({ sourceEntry: entry.artifact.sourceEntry, outputPath: entry.artifact.outputPath });
+  }
+  return { artifacts };
 }
 
 /**
@@ -315,7 +347,7 @@ export async function buildSiteSource({ root, out, baseurl, versionsDir = null, 
  * `site/v/<version>/`, then judge the whole output. Throws with every
  * unresolved link or design finding; answers the counts.
  */
-export function finishSite({ site, baseurl, versionsDir = null }) {
+export function finishSite({ site, baseurl, versionsDir = null, root = SITE_SOURCE_ROOT, coordinates = COORDINATES }) {
   const siteRoot = resolve(site);
   if (!existsSync(join(siteRoot, "index.html"))) fail(`${siteRoot} is not a built site (no index.html)`);
   const versions = readVersions(versionsDir);
@@ -330,11 +362,11 @@ export function finishSite({ site, baseurl, versionsDir = null }) {
   }
 
   const links = crawlSiteLinks({ siteRoot, baseurl });
-  const design = coverage(siteRoot, { exclude: versions.map((version) => `/${VERSIONS_FOLDER}/${version}/`) });
+  const design = siteCoverage(siteRoot, { root, baseurl, versions, coordinates });
   const findings = [
     // An allow-list judged on what was built: every HTML file Pages serves
     // carries the site's two policies first, whatever produced it.
-    ...builtPolicyViolations({ siteRoot, baseurl, versions }).map((finding) => `policy: ${finding}`),
+    ...builtPolicyViolations({ siteRoot, baseurl, versions, root, coordinates }).map((finding) => `policy: ${finding}`),
     ...links.unresolved.map((entry) => `link: ${entry.page}: ${entry.href} → ${entry.resolved}`),
     ...[...design.missing].map(([name, pages]) => `design: .${name} has no CSS rule (${pages.slice(0, 3).join(", ")})`),
     ...[...design.unused].map(([name]) => `design: floor.css declares .${name} but no page uses it`),

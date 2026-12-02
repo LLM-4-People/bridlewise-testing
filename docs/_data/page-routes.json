@@ -1,0 +1,13 @@
+{
+  "schemaVersion": "bridlewise-site-page-routes/v1",
+  "docsHome": "index.md",
+  "livePages": {},
+  "artifacts": [
+    {
+      "sourceEntry": "src/demo/index.html",
+      "outputPath": "/run/",
+      "connections": "none",
+      "surface": "cockpit"
+    }
+  ]
+}

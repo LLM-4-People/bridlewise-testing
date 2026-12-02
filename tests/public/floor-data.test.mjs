@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -8,7 +8,9 @@ import { fileURLToPath } from "node:url";
 import { buildAtlas, readInventory } from "../../scripts/floor/atlas.mjs";
 import { parse } from "yaml";
 
-import { buildSiteSource } from "../../scripts/floor/site.mjs";
+import { run as buildSite } from "../../scripts/build-site.mjs";
+import { bootstrapProcess } from "../../engine/src/runtime/cli-debug.ts";
+import { armTestKeyHome } from "../../engine/test/support/test-key-home.ts";
 import { buildStatus } from "../../scripts/floor/status.mjs";
 import { repoInfo } from "../../scripts/floor/files.mjs";
 import { memoryCredential } from "../../engine/src/workflow/forge/credentials.ts";
@@ -57,11 +59,35 @@ test("the floor atlas reconciles its generated counts with tracked sources", () 
   assert.equal(serialized.includes(ROOT), false, "atlas must not leak an absolute checkout path");
 });
 
-test("the one site's source is this tree's docs/, with no second repository", async () => {
+test("the normal site command uses this tree and its one observed floor snapshot for both pages and replay", async () => {
+  bootstrapProcess({ role: "cli" });
+  armTestKeyHome();
   const work = mkdtempSync(join(tmpdir(), "bridlewise-site-"));
   const out = join(work, "site");
   try {
-    const result = await buildSiteSource({ root: ROOT, out, baseurl: "/bridlewise" });
+    const sourceCommit = repoInfo(ROOT).commit;
+    const { requested, client } = forgeClient((request) => {
+      if (request.path.endsWith("/actions/runs")) return { body: { workflow_runs: [{ id: 19, name: "CI", path: ".github/workflows/ci.yml", status: "completed", conclusion: "success", head_sha: sourceCommit, head_branch: "main", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:05:00Z", html_url: `${IDENTITY.webUrl}/actions/runs/19` }] } };
+      if (request.path.endsWith("/actions/runs/19/jobs")) return { body: { jobs: [{ id: 1, name: "Fixture check", status: "completed", conclusion: "success", html_url: `${IDENTITY.webUrl}/actions/runs/19/job/1` }] } };
+      if (request.path.includes("/branches/")) return { status: 404, body: { message: "Branch not found" } };
+      return { body: [] };
+    });
+    const atlas = buildAtlas({ root: ROOT });
+    const status = await buildStatus({ root: ROOT, client, maxPages: 5, counts: atlas.counts });
+    assert.equal(status.github.available, true);
+    const staged = join(work, "observed-floor");
+    mkdirSync(staged, { mode: 0o700 });
+    writeFileSync(join(staged, "atlas.json"), JSON.stringify(atlas));
+    writeFileSync(join(staged, "status.json"), JSON.stringify(status));
+    const reads = requested.length;
+    const result = await buildSite({ verb: "source", options: { "--out": out, "--baseurl": "/bridlewise", "--floor-data": staged } });
+    assert.equal(requested.length, reads, "assembly consumes the single observed ledger without another GitHub call");
+    const replay = JSON.parse(readFileSync(join(out, "run/public-replay.json"), "utf8"));
+    assert.equal(replay.github.availability, "observed");
+    assert.equal(replay.github.sourceCommit, sourceCommit);
+    assert.equal(replay.github.observedAt, status.github.checkedAt);
+    assert.deepEqual(replay.github.checks, status.checks.map((check) => ({ title: check.label, status: check.status, url: check.runUrl ?? null })));
+    assert.deepEqual(JSON.parse(readFileSync(join(out, "floor/data/status.json"), "utf8")), status);
     // Every coordinate the pages read is written from the repository identity, the one source.
     const repositoryUrl = IDENTITY.webUrl;
     const config = parse(readFileSync(join(out, "_config.yml"), "utf8"));
@@ -90,9 +116,11 @@ test("the one site's source is this tree's docs/, with no second repository", as
     // The mirror landing is gone; its URL is a redirect to the front door.
     assert.equal(existsSync(join(out, "product.md")), false);
     assert.match(readFileSync(join(out, "product/index.html"), "utf8"), /<script src="moved\.js"><\/script>/u, "a moved page forwards through a file (no inline script under the policy)");
-    assert.equal(readFileSync(join(out, "product/moved.js"), "utf8"), 'location.replace("/bridlewise/");\n');
-    assert.ok(result.pages > 100);
-    assert.deepEqual(result.versions, []);
+    let destination;
+    Function("location", readFileSync(join(out, "product/moved.js"), "utf8"))({ search: "?view=embedded", hash: "#event", replace: (value) => { destination = value; } });
+    assert.equal(destination, "/bridlewise/?view=embedded#event", "the shared moved-page owner preserves supported URL state");
+    assert.match(result, /site source: [1-9]\d{2} page\(s\)/u);
+    assert.match(result, /0 released version\(s\)/u);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

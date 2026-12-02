@@ -112,16 +112,18 @@ jobs:
       - name: Collect the released docs snapshots
         run: mkdir -p "$RUNNER_TEMP/versions"
 
-      - name: Build the site source
-        env:
-          BASEURL: ${{ steps.pages.outputs.base_path }}
-        run: node scripts/build-site.mjs source --out .site --baseurl "$BASEURL" --versions "$RUNNER_TEMP/versions"
-
-      # The builder wrote the floor data offline; this refreshes the live status.
+      # Produce one observed snapshot before either the pages or replay consume it.
       - name: Generate floor data
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node scripts/build-floor-data.mjs --root . --out .site/floor/data
+        run: |
+          install -d -m 700 "$RUNNER_TEMP/bridlewise-observed-floor"
+          node scripts/build-floor-data.mjs --root . --out "$RUNNER_TEMP/bridlewise-observed-floor"
+
+      - name: Build the site source
+        env:
+          BASEURL: ${{ steps.pages.outputs.base_path }}
+        run: node scripts/build-site.mjs source --out .site --baseurl "$BASEURL" --versions "$RUNNER_TEMP/versions" --floor-data "$RUNNER_TEMP/bridlewise-observed-floor"
 
       - name: Judge and render the claims
         run: |
