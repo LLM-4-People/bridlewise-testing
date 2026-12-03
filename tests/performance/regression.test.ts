@@ -70,10 +70,11 @@ import type { Page, Request as PlaywrightRequest, Response } from "@playwright/t
 
 import { readMeasuredSurfaceHash } from "../../engine/src/shared/tree-identity.ts";
 import { judgeableProfileReport, readProfileReport } from "../../scripts/testing/performance-measurements.ts";
-import { PerfHarness, REPORT_PATH, profileApiRoutes, qualifyProjectRecovery, seedChatMessagesViaDb, type ApiCall, type ProfileReport, type LatencyMeasurement, type TypingMeasurement, type ScrollCensus, type DiscoveredRoute } from "./lib/perf-harness";
+import { PerfHarness, REPORT_PATH, PROFILE_CHATS_BATCH_PATH, measureChatBatchReads, profileApiRoutes, qualifyProjectRecovery, seedChatMessagesViaDb, type ApiCall, type ProfileReport, type LatencyMeasurement, type TypingMeasurement, type ScrollCensus, type DiscoveredRoute } from "./lib/perf-harness";
 // The switch feed's concurrency bound, from the leaf config owner (the
 // profile's Node context cannot import the feed's store graph for one
 // number — the constant lives where both the feed and this gate reach it).
+import { CHATS_BATCH_MAX_PROJECTS } from "../../shared/constants.ts";
 import { FEED_CONCURRENCY } from "../../src/cockpit/rooms/switch-config.ts";
 
 /** The repository root the report's tree identity is judged against — the
@@ -223,7 +224,17 @@ function judgeProjectPopulation(value: ProfileReport["realData"]["manyProjects"]
   assert.equal(value.completedProjects, value.projectCount, "complete actual project response population");
   assert.equal(value.loadedProjects, value.projectCount, "complete actual ingested project population");
   assert(value.chatCount >= 10000, "complete actual chat population");
-  assert(value.chatsFetches >= value.projectCount, "complete issuer-attributed feed population");
+  assert.equal(value.chatProjectsRequested, value.projectCount, "complete issuer-attributed feed population");
+  assert(Number.isSafeInteger(value.maxChatProjectsPerRead) && value.maxChatProjectsPerRead > 0
+    && value.maxChatProjectsPerRead <= CHATS_BATCH_MAX_PROJECTS, "every feed request respects the project bound");
+  assert(Number.isSafeInteger(value.chatsFetches) && Number.isSafeInteger(value.chatFollowupReads)
+    && value.chatFollowupReads >= 0, "actual batch requests and page follow-ups were measured");
+  const initialReads = value.chatsFetches - value.chatFollowupReads;
+  assert(initialReads >= Math.ceil(value.projectCount / value.maxChatProjectsPerRead), "the initial reads cover the population at the measured width");
+  // Each ensure or recovery can end with a short batch. The donor's half-full
+  // average guards per-project fan-out independently of mandatory row paging.
+  const issuedProjects = value.projectCount + value.retriedProjectIds.length;
+  assert(initialReads <= Math.ceil(2 * issuedProjects / CHATS_BATCH_MAX_PROJECTS), "the feed batches initial project reads");
   assert(Number.isFinite(value.completionMs) && value.completionMs >= value.renderMs, "completion is measured separately from initial render");
 }
 
@@ -241,19 +252,43 @@ describe("real population gate boundaries", () => {
     expect(() => qualifyProjectRecovery(expected, completed, ["loaded"], [{ projectId: "loaded", errorText: "net::ERR_FAILED" }])).toThrowError(refused("failed project must be an expected uncompleted identity"));
   });
   it("refuses missing or partial project populations independently of ok and mounted rows", () => {
-    const valid: ProfileReport["realData"]["manyProjects"] = { retriedProjectIds: [], projectCount: 10000, completedProjects: 10000, loadedProjects: 10000, chatCount: 10000, mountedCaps: 6, mountedReels: 8, populationMatches: true, completionMs: 150000, renderMs: 600, ok: true, chatsFetches: 10000, maxChatsInFlight: 2 };
+    const valid: ProfileReport["realData"]["manyProjects"] = { retriedProjectIds: [], projectCount: 10000, completedProjects: 10000, loadedProjects: 10000, chatCount: 10000, mountedCaps: 6, mountedReels: 8, populationMatches: true, completionMs: 150000, renderMs: 600, ok: true, chatsFetches: 100, maxChatProjectsPerRead: CHATS_BATCH_MAX_PROJECTS, chatFollowupReads: 0, chatProjectsRequested: 10000, maxChatsInFlight: 2 };
     expect(() => judgeProjectPopulation(valid)).not.toThrow();
     expect(() => judgeProjectPopulation(undefined)).toThrowError(refused("required real project section"));
     for (const [change, reason] of [
       [{ projectCount: 9999, completedProjects: 9999, loadedProjects: 9999 }, "complete actual project population"],
       [{ completedProjects: 9999 }, "complete actual project response population"],
       [{ loadedProjects: 9999 }, "complete actual ingested project population"],
+      [{ loadedProjects: null }, "complete actual ingested project population"],
       [{ chatCount: 9999 }, "complete actual chat population"],
-      [{ chatsFetches: 9999 }, "complete issuer-attributed feed population"],
+      [{ chatProjectsRequested: 9999 }, "complete issuer-attributed feed population"],
+      [{ maxChatProjectsPerRead: CHATS_BATCH_MAX_PROJECTS + 1 }, "every feed request respects the project bound"],
+      [{ chatsFetches: 99 }, "the initial reads cover the population at the measured width"],
+      [{ chatsFetches: 10000, maxChatProjectsPerRead: 1 }, "the feed batches initial project reads"],
+      [{ chatFollowupReads: -1 }, "actual batch requests and page follow-ups were measured"],
       [{ populationMatches: false }, "exact prepared/current API/ingested populations must agree"],
       [{ completionMs: NaN }, "completion is measured separately from initial render"],
     ] as const) expect(() => judgeProjectPopulation({ ...valid, ...change })).toThrowError(refused(reason));
-    expect(() => judgeProjectPopulation({ ...valid, projectCount: 10001, completedProjects: 10001, loadedProjects: 10001, chatCount: 10002, chatsFetches: 10001 })).not.toThrow();
+    expect(() => judgeProjectPopulation({ ...valid, projectCount: 10001, completedProjects: 10001, loadedProjects: 10001, chatCount: 10002, chatProjectsRequested: 10001, chatsFetches: 101 })).not.toThrow();
+  });
+  it("credits only an issued continuation or deferral, once, to the previous response that requested it", () => {
+    const url = (projectIds: string, cursor?: string) => {
+      const next = new URL(PROFILE_CHATS_BATCH_PATH, "http://localhost");
+      next.searchParams.set("projectIds", projectIds);
+      if (cursor !== undefined) next.searchParams.set("cursor", cursor);
+      return next.href;
+    };
+    const requests = [
+      { url: url("a,b"), followups: [{ projectIds: ["b"], cursor: null }] },
+      { url: url("b"), followups: [{ projectIds: ["b"], cursor: "page-two" }] },
+      { url: url("b", "page-two"), followups: [] },
+      { url: url("b", "page-two"), followups: [] },
+    ];
+    expect(measureChatBatchReads(requests)).toEqual({
+      initialProjectIds: ["a", "b", "b"], maxChatProjectsPerRead: 2, chatFollowupReads: 2,
+    });
+    expect(measureChatBatchReads([requests[2]!, requests[1]!]).chatFollowupReads,
+      "a future instruction cannot explain an earlier request").toBe(0);
   });
   it("refuses partial long-chat wire and ingestion despite a full server count", () => {
     const valid: ProfileReport["realData"]["longChat"] = { visibleConversation: true, inputScrollPixels: 960, messageCount: 1000, wireMessages: 1000, loadedMessages: 1000, populationMatches: true, renderMs: 600, domNodes: 300, ok: true, scroll: { longTaskTotalMs: 0, longTaskCount: 0, longTaskWorstMs: 0, scrolledPixels: 1000, ok: true, note: "actual scope is separately driven" } };

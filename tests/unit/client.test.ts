@@ -5,6 +5,8 @@ import {
   ClientError,
   ClientTimeoutError,
   listProjects,
+  listChats,
+  listChatsBatch,
   startRun,
   openRunStream,
   beginChatRun,
@@ -31,11 +33,11 @@ import {
   LIVE_STREAM_PATH,
   LIVE_STREAM_REFUSED_RETRY_MS,
 } from "../../shared/constants.ts";
-import { HYDRATED_TOOL_CALL_RECONCILE_MAX_MS, HYDRATED_TOOL_CALL_RECONCILE_POLL_MS, RUN_STATUS_CLEAR_DELAY_MS } from "../../src/client-config";
+import { DEFAULT_REQUEST_TIMEOUT_MS, HYDRATED_TOOL_CALL_RECONCILE_MAX_MS, HYDRATED_TOOL_CALL_RECONCILE_POLL_MS, RUN_STATUS_CLEAR_DELAY_MS } from "../../src/client-config";
 import { wholeConversationPage } from "../helpers/history-page.ts";
 import { currentRun, isRunActive, queuedSteers, setRun } from "../../src/state/run-state";
 import { messages, clearMessages, streamingTail, commitStreamingTail, isStreaming, setStreaming, type ChatMessage } from "../../src/state/chat-messages";
-import { currentChatId } from "../../src/state/chats";
+import { chatChanges, chatsSnapshot, currentChatId, projectChatsFor, resetChats, setChats } from "../../src/state/chats";
 import { clearErrors, errors } from "../../src/state/errors";
 import { onInvalidation } from "../../src/data/broker.ts";
 import { gitRefusal, gitStatus, resetGitStatus, setGitStatus } from "../../src/state/git";
@@ -258,6 +260,391 @@ describe("client: replay and history share one transcript", () => {
       "history timing remains authoritative even when later replayed usage arrives").toEqual(recordedTiming);
     source.close();
     clock.mockRestore();
+  });
+});
+
+describe("client: switch chat batches", () => {
+  const chat = (id: string, projectId: string) => ({
+    id, projectId, title: id, createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z", modelId: null, pinned: false,
+  });
+  const page = (byProject: Record<string, unknown>, deferredProjectIds: string[] = [], partial: unknown = null) => ({
+    byProject, deferredProjectIds, partial,
+  });
+  const part = (projectId: string, id: string, nextCursor: string | null) => ({ projectId, rows: [chat(id, projectId)], nextCursor });
+  let revision = 0;
+  const answered = (data: unknown) => Response.json({ data, meta: { etag: String(++revision), asOf: revision } });
+  beforeEach(() => resetChats());
+
+  test.each([["B", "A"], ["A", "B"]])("a moved chat keeps its new owner when the batch replaces %s before %s", async (first, second) => {
+    const { chatCount, chatForId, currentChat, selectChat } = await import("../../src/state/chats");
+    const moved = { ...chat("x", "B"), title: "moved to B" };
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(answered(page({ A: [chat("x", "A"), chat("removed", "A")], B: [] })))
+      .mockResolvedValueOnce(answered(page({ B: [moved], A: [] })));
+    globalThis.fetch = fetcher;
+    expect(await listChatsBatch(["A", "B"])).toEqual([]);
+    selectChat("x");
+
+    const publications: (readonly string[] | null)[] = [];
+    const stop = chatChanges.listen(change => publications.push(change.projectIds));
+    expect(await listChatsBatch([first, second]).finally(stop)).toEqual([]);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(publications).toEqual([[first, second]]);
+    expect(projectChatsFor("A")).toEqual([]);
+    expect(projectChatsFor("B")).toEqual([moved]);
+    expect(chatForId("x")).toEqual(moved);
+    expect(chatForId("removed")).toBeNull();
+    expect(chatsSnapshot()).toEqual([moved]);
+    expect(chatCount.get()).toBe(1);
+    expect(currentChat.get()).toEqual(moved);
+  });
+
+  test("complete, deferred, oversized and absent groups share one publication in request order", async () => {
+    const requests: [string | null, string | null][] = [];
+    const replies = [
+      page({ first: [chat("c1", "first")] }, ["deferred", "__proto__"], part("large", "a", "opaque &?=")),
+      page({}, [], part("large", "b", "further")),
+      page({}, [], part("large", "c", null)),
+      page({ deferred: [], ["__proto__"]: [chat("unusual", "__proto__")] }),
+    ];
+    globalThis.fetch = vi.fn(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      expect(url.pathname).toBe("/api/b/chats.byProjects");
+      requests.push([url.searchParams.get("projectIds"), url.searchParams.get("cursor")]);
+      expect(chatsSnapshot()).toEqual([]);
+      return answered(replies.shift());
+    });
+    const published: (readonly string[] | null)[] = [];
+    const stop = chatChanges.listen(change => published.push(change.projectIds));
+    const ids = ["large", "first", "deferred", "__proto__", "absent"];
+    expect(await listChatsBatch([...ids, "large"]).finally(stop)).toEqual(["absent"]);
+    expect(published).toEqual([ids.slice(0, -1)]);
+    expect(requests).toEqual([[ids.join(","), null], ["large", "opaque &?="], ["large", "further"], ["deferred,__proto__", null]]);
+    expect(projectChatsFor("large").map(row => row.id)).toEqual(["a", "b", "c"]);
+    expect(chatsSnapshot().map(row => row.id)).toEqual(["a", "b", "c", "c1", "unusual"]);
+  });
+
+  test.each([
+    ["unwrapped answer", { first: [] }],
+    ["unasked group", page({ foreign: [] })],
+    ["wrong list", page({ first: "bad" })],
+    ["foreign chat", page({ first: [chat("bad", "foreign")] })],
+    ["incomplete chat", page({ first: [{ id: "bad", projectId: "first" }] })],
+    ["overlapping answers", page({ first: [] }, ["first"])],
+    ["foreign deferral", page({}, ["foreign"])],
+    ["repeated deferral", page({}, ["first", "first"])],
+    ["all deferred", page({}, ["first", "large"])],
+    ["unasked partial group", page({}, [], part("foreign", "c", null))],
+    ["missing cursor field", page({}, [], { projectId: "large", rows: [] })],
+    ["empty continuation", page({}, [], { projectId: "large", rows: [], nextCursor: "next" })],
+    ["invalid cursor type", page({}, [], { projectId: "large", rows: [], nextCursor: 2 })],
+  ])("refuses %s before publication or a follow-up", async (_name, response) => {
+    const fetcher = vi.fn(async () => answered(response));
+    globalThis.fetch = fetcher;
+    await expect(listChatsBatch(["first", "large"])).rejects.toMatchObject({ code: "malformed" });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(chatsSnapshot()).toEqual([]);
+  });
+
+  test.each([
+    ["repeated cursor", page({}, [], part("large", "b", "next"))],
+    ["repeated row", page({}, [], part("large", "a", "different"))],
+    ["foreign cursor subject", page({}, [], part("foreign", "b", null))],
+    ["whole list at cursor", page({ large: [chat("b", "large")] })],
+    ["deferred cursor subject", page({}, ["large"])],
+  ])("refuses %s during continuation and keeps the previous complete store", async (_name, secondPage) => {
+    setChats([chat("previous", "first")]);
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(answered(page({ first: [] }, [], part("large", "a", "next"))))
+      .mockResolvedValueOnce(answered(secondPage));
+    globalThis.fetch = fetcher;
+    await expect(listChatsBatch(["first", "large"])).rejects.toMatchObject({ code: "malformed" });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(chatsSnapshot().map(row => row.id)).toEqual(["previous"]);
+  });
+
+  test("a vanished cursor subject drops its prefix while the surviving group's answer lands", async () => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(answered(page({}, ["survives"], part("vanished", "a", "next"))))
+      .mockResolvedValueOnce(answered(page({})))
+      .mockResolvedValueOnce(answered(page({ survives: [chat("b", "survives")] })));
+    globalThis.fetch = fetcher;
+    expect(await listChatsBatch(["vanished", "survives"])).toEqual(["vanished"]);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(chatsSnapshot().map(row => row.id)).toEqual(["b"]);
+  });
+
+  test("failed cursor drops its prefix, tries the authorized deferred groups, and publishes both good groups once", async () => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(answered(page({ first: [chat("before", "first")] }, ["later"], part("large", "prefix", "cursor"))))
+      .mockRejectedValueOnce(new TypeError("connection dropped"))
+      .mockResolvedValueOnce(answered(page({ later: [chat("after", "later")] })));
+    globalThis.fetch = fetcher;
+    const warn = vi.spyOn(await import("../../src/client-debug"), "clientWarn");
+    const updates: (readonly string[] | null)[] = [];
+    const stop = chatChanges.listen(change => updates.push(change.projectIds));
+    const ids = ["first", "large", "later"];
+    expect(await listChatsBatch(ids).finally(stop)).toEqual(["large"]);
+    expect(fetcher.mock.calls.map(([input]) => Array.from(new URL(String(input), "http://localhost").searchParams))).toEqual([
+      [["projectIds", ids.join(",")]], [["projectIds", "large"], ["cursor", "cursor"]], [["projectIds", "later"]],
+    ]);
+    expect(updates).toEqual([["first", "later"]]);
+    expect(chatsSnapshot().map(row => row.id)).toEqual(["before", "after"]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]?.at(-1)).toMatchObject({ code: "network", message: expect.stringContaining("connection dropped") });
+  });
+
+  test.each([429, 500, 502, 503, 504])("a deferred HTTP %i preserves every whole group already returned", async status => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(answered(page({ known: [chat("saved", "known")], empty: [] }, ["deferred", "another"])))
+      .mockResolvedValueOnce(new Response(null, { status }));
+    globalThis.fetch = fetcher;
+    const warn = vi.spyOn(await import("../../src/client-debug"), "clientWarn");
+    const updates: (readonly string[] | null)[] = [];
+    const stop = chatChanges.listen(change => updates.push(change.projectIds));
+    expect(await listChatsBatch(["known", "empty", "deferred", "another"]).finally(stop)).toEqual(["deferred", "another"]);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(updates).toEqual([["known", "empty"]]);
+    expect(chatsSnapshot().map(row => row.id)).toEqual(["saved"]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]?.at(-1)).toMatchObject({ code: `http_${status}`, statusCode: status });
+  });
+
+  test("the first failed request rethrows its transport error for the feed to report", async () => {
+    const fetcher = vi.fn().mockRejectedValueOnce(new TypeError("first request refused"));
+    globalThis.fetch = fetcher;
+    const warn = vi.spyOn(await import("../../src/client-debug"), "clientWarn");
+    await expect(listChatsBatch(["first", "second"])).rejects.toMatchObject({ code: "network", message: expect.stringContaining("first request refused") });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(chatsSnapshot()).toEqual([]);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  test("when no group completes, the first error is rethrown and the second is diagnosed once", async () => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(answered(page({}, ["later"], part("large", "prefix", "next"))))
+      .mockResolvedValueOnce(new Response(null, { status: 502 }))
+      .mockRejectedValueOnce(new TypeError("deferred socket refused"));
+    globalThis.fetch = fetcher;
+    const warn = vi.spyOn(await import("../../src/client-debug"), "clientWarn");
+    await expect(listChatsBatch(["large", "later"])).rejects.toMatchObject({ code: "http_502", statusCode: 502 });
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(chatsSnapshot()).toEqual([]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]?.at(-1)).toMatchObject({ code: "network", message: expect.stringContaining("deferred socket refused") });
+  });
+
+  test("successful HTTP with invalid JSON invalidates every unpublished group", async () => {
+    setChats([chat("previous", "kept")]);
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(answered(page({ kept: [chat("new", "kept")] }, ["later"])))
+      .mockResolvedValueOnce(new Response("<html>not JSON</html>", { status: 200 }));
+    globalThis.fetch = fetcher;
+    await expect(listChatsBatch(["kept", "later"])).rejects.toMatchObject({ code: "malformed" });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(chatsSnapshot().map(row => row.id)).toEqual(["previous"]);
+  });
+
+  test("an interrupted HTTP response body leaves whole groups eligible to publish", async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) { controller.error(new TypeError("connection lost while reading the body")); },
+    });
+    globalThis.fetch = vi.fn()
+      .mockResolvedValueOnce(answered(page({ kept: [chat("saved", "kept")] }, ["later"])))
+      .mockResolvedValueOnce(new Response(body, { status: 200 }));
+    expect(await listChatsBatch(["kept", "later"])).toEqual(["later"]);
+    expect(chatsSnapshot().map(row => row.id)).toEqual(["saved"]);
+  });
+
+  test("a typed 503 refusal invalidates the batch", async () => {
+    setChats([chat("previous", "kept")]);
+    globalThis.fetch = vi.fn()
+      .mockResolvedValueOnce(answered(page({ kept: [] }, ["later"])))
+      .mockResolvedValueOnce(Response.json({ error: "read_declined", message: "Read declined" }, { status: 503 }));
+    await expect(listChatsBatch(["kept", "later"])).rejects.toMatchObject({ code: "read_declined", statusCode: 503 });
+    expect(chatsSnapshot().map(row => row.id)).toEqual(["previous"]);
+  });
+
+  test.each(["continuation", "CSRF retry"])("an outstanding %s is aborted at the original batch deadline", async stage => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const stalled = Promise.withResolvers<Response>();
+    const fetcher = vi.fn<typeof fetch>()
+      .mockImplementationOnce(() => new Promise(resolve => {
+        setTimeout(() => resolve(answered(page({ kept: [] }, [], part("large", "prefix", "next")))), DEFAULT_REQUEST_TIMEOUT_MS - 100);
+      }));
+    if (stage === "CSRF retry") {
+      fetcher.mockImplementationOnce(() => new Promise(resolve => {
+        setTimeout(() => resolve(Response.json({ error: "csrf_blocked" }, { status: 403 })), 40);
+      }));
+    }
+    fetcher.mockImplementationOnce((_input, init) => {
+      const signal = init?.signal;
+      signal?.addEventListener("abort", () => stalled.reject(signal.reason), { once: true });
+      return stalled.promise;
+    });
+    globalThis.fetch = fetcher;
+    setChats([chat("previous", "kept")]);
+    const outcome = listChatsBatch(["kept", "large"]).catch((error: unknown) => error);
+    try {
+      await vi.advanceTimersByTimeAsync(DEFAULT_REQUEST_TIMEOUT_MS - 1);
+      const signal = fetcher.mock.calls.at(-1)?.[1]?.signal;
+      expect(fetcher).toHaveBeenCalledTimes(stage === "CSRF retry" ? 3 : 2);
+      expect(signal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(signal?.aborted).toBe(true);
+      expect(await outcome).toBeInstanceOf(ClientTimeoutError);
+      expect(chatsSnapshot().map(row => row.id)).toEqual(["previous"]);
+    } finally {
+      stalled.resolve(answered(page({}, [], part("large", "tail", null))));
+      await outcome;
+      vi.useRealTimers();
+    }
+  });
+
+  test("ordinary readers share their full transport budget beside a deadline-bound read of the same page", async () => {
+    const { read } = await import("../../src/data/broker.ts");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const bounded = Promise.withResolvers<Response>();
+    const shared = Promise.withResolvers<Response>();
+    const fetcher = vi.fn<typeof fetch>()
+      .mockImplementationOnce((_input, init) => {
+        const signal = init?.signal;
+        signal?.addEventListener("abort", () => bounded.reject(signal.reason), { once: true });
+        return bounded.promise;
+      })
+      .mockImplementationOnce(() => shared.promise);
+    globalThis.fetch = fetcher;
+    const params = { projectIds: "concurrent-deadline" };
+    const ownResult = read("chats.byProjects", { params, force: true, deadline: performance.now() + 10 })
+      .catch((error: unknown) => error);
+    const peers = Promise.all([read("chats.byProjects", { params }), read("chats.byProjects", { params })])
+      .catch((error: unknown) => error);
+    try {
+      await vi.advanceTimersByTimeAsync(10);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(await ownResult).toBeInstanceOf(ClientTimeoutError);
+      expect(fetcher.mock.calls[1]?.[1]?.signal?.aborted).toBe(false);
+      const data = page({ [params.projectIds]: [] });
+      shared.resolve(answered(data));
+      expect(await peers).toEqual([data, data]);
+    } finally {
+      const data = page({ [params.projectIds]: [] });
+      bounded.resolve(answered(data));
+      shared.resolve(answered(data));
+      await Promise.allSettled([ownResult, peers]);
+      vi.useRealTimers();
+    }
+  });
+
+  test("the absolute deadline prevents publishing early groups", async () => {
+    setChats([chat("previous", "kept")]);
+    let elapsed = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+    const fetcher = vi.fn(async () => {
+      elapsed = DEFAULT_REQUEST_TIMEOUT_MS;
+      return answered(page({ kept: [] }, ["later"]));
+    });
+    globalThis.fetch = fetcher;
+    await expect(listChatsBatch(["kept", "later"])).rejects.toMatchObject({ code: "timeout" });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(chatsSnapshot().map(row => row.id)).toEqual(["previous"]);
+  });
+
+  test.each(["whole group", "terminal cursor", "transient failure"])(
+    "the final %s settling past the batch deadline cannot publish earlier groups",
+    async ending => {
+      setChats([chat("previous", "kept")]);
+      let elapsed = 0;
+      vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+      const fetcher = vi.fn()
+        .mockImplementationOnce(async () => {
+          elapsed = DEFAULT_REQUEST_TIMEOUT_MS - 1;
+          return answered(ending === "terminal cursor"
+            ? page({ kept: [] }, [], part("later", "prefix", "next"))
+            : page({ kept: [] }, ["later"]));
+        })
+        .mockImplementationOnce(async () => {
+          elapsed = DEFAULT_REQUEST_TIMEOUT_MS + 1;
+          if (ending === "transient failure") return new Response(null, { status: 502 });
+          return answered(ending === "terminal cursor"
+            ? page({}, [], part("later", "tail", null))
+            : page({ later: [chat("whole", "later")] }));
+        });
+      globalThis.fetch = fetcher;
+      await expect(listChatsBatch(["kept", "later"])).rejects.toMatchObject({ code: "timeout" });
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(chatsSnapshot().map(row => row.id)).toEqual(["previous"]);
+    },
+  );
+
+  test.each([
+    ["single", "fresh", false],
+    ["single", "empty", true],
+    ["single", "failed", false],
+    ["single", "failed", true],
+    ["batch", "empty", true],
+    ["batch", "failed", true],
+  ] as const)("superseding %s read returns %s (previous successful read: %s)", async (source, outcome, previous) => {
+    if (previous) {
+      globalThis.fetch = vi.fn(async () => Response.json([chat("cached", "large")]));
+      await listChats("large");
+    }
+    const waiting = Promise.withResolvers<Response>();
+    const started = Promise.withResolvers<void>();
+    const fresh = outcome === "fresh" ? [chat("fresh", "large")] : [];
+    globalThis.fetch = vi.fn()
+      .mockResolvedValueOnce(answered(page({ other: [chat("b", "other")] }, [], part("large", "a", "next"))))
+      .mockImplementationOnce(() => { started.resolve(); return waiting.promise; })
+      .mockImplementationOnce(async () => {
+        if (outcome === "failed") throw new TypeError("newer read lost its connection");
+        return source === "single" ? Response.json(fresh) : answered(page({ large: fresh }));
+      });
+    const batch = listChatsBatch(["large", "other"]);
+    await started.promise;
+    const newer = source === "single" ? listChats("large") : listChatsBatch(["large"]);
+    if (outcome === "failed") await expect(newer).rejects.toMatchObject({ code: "network" });
+    else await newer;
+    waiting.resolve(answered(page({}, [], part("large", "old", null))));
+    expect(await batch).toEqual(outcome === "failed" ? ["large"] : []);
+    expect(projectChatsFor("other")).toEqual([chat("b", "other")]);
+    const expectedChats = outcome === "failed" && previous ? [chat("cached", "large")] : fresh;
+    expect(projectChatsFor("large")).toEqual(expectedChats);
+    expect(chatsSnapshot().map(row => row.id).sort()).toEqual(["b", ...expectedChats.map(row => row.id)].sort());
+  });
+
+  test.each(["answer", "offline"])("reset during an active %s drops its result and stops the remaining requests", async outcome => {
+    const waiting = Promise.withResolvers<Response>();
+    const started = Promise.withResolvers<void>();
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(answered(page({}, ["later"], part("large", "a", "next"))))
+      .mockImplementationOnce(() => { started.resolve(); return waiting.promise; });
+    globalThis.fetch = fetcher;
+    const ids = ["large", "later"];
+    const batch = listChatsBatch(ids);
+    await started.promise;
+    resetChats();
+    if (outcome === "answer") {
+      waiting.resolve(answered(page({}, [], part("large", "b", "more"))));
+      expect(await batch).toEqual(ids);
+    } else {
+      waiting.reject(new TypeError("old connection lost"));
+      await expect(batch).rejects.toMatchObject({ code: "network" });
+    }
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(chatsSnapshot()).toEqual([]);
+  });
+
+  test("an endless series of fresh cursors is refused at the request time budget", async () => {
+    let elapsed = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+    const fetcher = vi.fn(async () => {
+      elapsed += DEFAULT_REQUEST_TIMEOUT_MS / 2;
+      return answered(page({}, [], part("large", String(elapsed), String(elapsed))));
+    });
+    globalThis.fetch = fetcher;
+    await expect(listChatsBatch(["large"])).rejects.toMatchObject({ code: "timeout" });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(chatsSnapshot()).toEqual([]);
   });
 });
 

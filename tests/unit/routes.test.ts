@@ -1,10 +1,13 @@
 // @vitest-environment node
+import { DatabaseSync } from "node:sqlite";
 import { describe, test, expect, beforeAll, afterAll } from "vitest";
 
-import { registerProjectRoutes } from "../../server/routes/projects.ts";
-import { registerChatRoutes } from "../../server/routes/chats.ts";
-import { registerAutoCheckRoutes } from "../../server/routes/auto-checks.ts";
-import { createTestUser } from "../helpers/multi-user.ts";
+import { registerAllRoutes } from "../../server/routes/registry.ts";
+import type { ChatSummaryView } from "../../server/routes/views.ts";
+import type { BlockResponse } from "../../shared/block-contract.ts";
+import { TRACE_ID_HEADER } from "../../shared/constants.ts";
+import type { ProjectChatsBatch } from "../../shared/wire-types.ts";
+import { createTestUser, type TestUser } from "../helpers/multi-user.ts";
 import { startHttpTestServer, type HttpTestServer } from "../helpers/http-server.ts";
 import { makeJsonRequest } from "../helpers/json-request.ts";
 
@@ -15,22 +18,19 @@ import { makeJsonRequest } from "../helpers/json-request.ts";
  */
 
 let srv: HttpTestServer;
-let req: (path: string, init?: { method?: string; body?: unknown }) => Promise<{ status: number; body: unknown }>;
+let tester: TestUser;
+let req: ReturnType<typeof makeJsonRequest>;
 
 beforeAll(async () => {
   srv = await startHttpTestServer({
     prefix: "ch-web-routes-",
-    register: (router, db, adb) => {
-      registerProjectRoutes(router, adb);
-      registerChatRoutes(router, adb);
-      registerAutoCheckRoutes(router, adb);
-    },
+    register: (router, _db, adb) => registerAllRoutes(router, adb),
   });
   // v12: multi-user — register a user + create an auth session so the routes'
   // requireUserContext gate resolves a caller. The auth cookie is sent with
   // every request below.
-  const authCookie = createTestUser(srv.db, "routes-tester").cookie;
-  req = makeJsonRequest(() => srv.baseUrl, () => authCookie);
+  tester = createTestUser(srv.db, "routes-tester");
+  req = makeJsonRequest(() => srv.baseUrl, () => tester.cookie);
 });
 
 afterAll(async () => {
@@ -339,5 +339,148 @@ describe("routes: projects + chats + auto-checks", () => {
     const r = await req("/api/projects", { method: "POST", body: { name: "", path: "/x" } });
     expect(r.status).toBe(400);
     expect((r.body as { error: string }).error).toBe("invalid_project_input");
+  });
+});
+
+describe("chats.byProjects over HTTP", () => {
+  function seedProject(name: string, chatCount = 0, userId = tester.userId): string {
+    const project = srv.db.createProject({ name, path: `/${name}` }, userId);
+    for (let i = 0; i < chatCount; i++) {
+      srv.db.createChat({ project_id: project.id, title: `chat ${String(i)}` }, userId);
+    }
+    return project.id;
+  }
+
+  function batchPath(ids: readonly string[], options: Record<string, string> = {}): string {
+    const query = new URLSearchParams({ projectIds: ids.join(","), rowLimit: "3", ...options });
+    return `/api/b/chats.byProjects?${query.toString()}`;
+  }
+
+  async function readBatch(
+    ids: readonly string[],
+    options?: Record<string, string>,
+    user = tester,
+  ): Promise<ProjectChatsBatch<ChatSummaryView>> {
+    const response = await req(batchPath(ids, options), { cookie: user.cookie });
+    expect(response.status).toBe(200);
+    const { data, meta } = response.body as BlockResponse<ProjectChatsBatch<ChatSummaryView>>;
+    expect(meta.actor).toBe(`user:${user.userId}`);
+    expect(meta.traceId).toBeTruthy();
+    expect(meta.traceId).toBe(response.headers.get(TRACE_ID_HEADER));
+    expect(meta).not.toHaveProperty("eventId");
+    return data;
+  }
+
+  async function singleProject(projectId: string): Promise<readonly ChatSummaryView[]> {
+    const response = await req(`/api/projects/${projectId}/chats`);
+    expect(response.status).toBe(200);
+    return response.body as readonly ChatSummaryView[];
+  }
+
+  test("only owned live projects appear, including empty ones, with the same chats as their own GET", async () => {
+    const full = seedProject("batch-full", 2);
+    const second = seedProject("batch-second", 1);
+    const empty = seedProject("batch-empty");
+    const trashed = seedProject("batch-trashed", 1);
+    const foreign = seedProject("batch-foreign", 1, createTestUser(srv.db, "batch-other").userId);
+    const removed = srv.db.createChat({ project_id: full, title: "removed" }, tester.userId);
+    expect(srv.db.deleteChat(removed.id, tester.userId)).toBe(true);
+    expect(srv.db.deleteProject(trashed, tester.userId)).toBe(true);
+
+    const ids = [full, empty, foreign, trashed, "no-such-project", second, full];
+    expect((await req(batchPath(ids), { cookie: null })).status).toBe(401);
+    expect(await readBatch(ids, { rowLimit: "4" })).toEqual({
+      byProject: { [full]: await singleProject(full), [second]: await singleProject(second), [empty]: [] },
+      deferredProjectIds: [],
+      partial: null,
+    });
+  });
+
+  test("a full page defers only the other owned groups and every deferred group can finish", async () => {
+    const projects = ["first", "second", "third"].map((name) => seedProject(`batch-defer-${name}`, 3));
+    const foreign = seedProject("batch-defer-foreign", 1, createTestUser(srv.db, "batch-defer-other").userId);
+    const trashed = seedProject("batch-defer-trashed", 1);
+    expect(srv.db.deleteProject(trashed, tester.userId)).toBe(true);
+
+    let pending = [...projects];
+    let request = [...pending, foreign, trashed, "absent-id", projects[0]!];
+    for (let i = 0; i < projects.length; i++) {
+      const page = await readBatch(request, { rowLimit: i === 0 ? "4" : "3" });
+      expect(page.partial).toBeNull();
+      const id = pending[0]!;
+      expect(Object.keys(page.byProject)).toEqual([id]);
+      expect(page.byProject[id]).toEqual(await singleProject(id));
+      expect(page.byProject[id]).toHaveLength(3);
+      pending = pending.slice(1);
+      expect(page.deferredProjectIds).toEqual(pending);
+      request = [...page.deferredProjectIds];
+    }
+    expect(pending).toEqual([]);
+  });
+
+  test("a single oversized group finishes in bounded pages in the per-project order", async () => {
+    // One timestamp across page boundaries forces the stable chat tiebreaker.
+    const projectId = seedProject("batch-oversized", 7);
+    // Older chat timestamps are valid ordering keys even when stored without fractional seconds.
+    const raw = new DatabaseSync(srv.db.path);
+    try {
+      raw.prepare("UPDATE chats SET updated_at = ? WHERE project_id = ?").run("2026-09-28T00:00:00Z", projectId);
+    } finally {
+      raw.close();
+    }
+    const oldest = (await singleProject(projectId)).at(-1)!;
+    expect(srv.db.setChatPinned(oldest.id, true, tester.userId)).not.toBeNull();
+    const expected = await singleProject(projectId);
+    expect(expected.map((chat) => chat.title)).toEqual(["chat 0", "chat 6", "chat 5", "chat 4", "chat 3", "chat 2", "chat 1"]);
+
+    let cursor: string | null = null;
+    const cursors = new Set<string>();
+    for (let offset = 0; offset < expected.length; offset += 3) {
+      const page = await readBatch([projectId], cursor === null ? {} : { cursor });
+      expect(page.byProject).toEqual({});
+      expect(page.deferredProjectIds).toEqual([]);
+      expect(page.partial?.projectId).toBe(projectId);
+      expect(page.partial!.rows).toEqual(expected.slice(offset, offset + 3));
+      cursor = page.partial!.nextCursor;
+      if (offset + 3 < expected.length) {
+        expect(cursor).toEqual(expect.any(String));
+        expect(cursor).not.toBe("");
+        expect(cursors.has(cursor!)).toBe(false);
+        cursors.add(cursor!);
+      } else {
+        expect(cursor).toBeNull();
+      }
+    }
+
+    const otherProject = seedProject("batch-cursor-other");
+    const firstCursor = [...cursors][0]!;
+    for (const ids of [[otherProject], [projectId, otherProject]]) {
+      expect((await req(batchPath(ids, { cursor: firstCursor }))).status).toBe(400);
+    }
+    expect((await req(batchPath([projectId], { cursor: "malformed" }))).status).toBe(400);
+
+    const absent = { byProject: {}, deferredProjectIds: [], partial: null };
+    const continuation = { cursor: firstCursor };
+    const otherUser = createTestUser(srv.db, "batch-cursor-reader");
+    expect(await readBatch([projectId], continuation, otherUser)).toEqual(absent);
+    expect(await readBatch(["absent-project"], continuation)).toEqual(absent);
+    expect(srv.db.deleteProject(projectId, tester.userId)).toBe(true);
+    expect(await readBatch([projectId], continuation)).toEqual(absent);
+  });
+
+  test("the project limit counts distinct ids, and missing ids and invalid row limits are refused", async () => {
+    const { CHATS_BATCH_MAX_PROJECTS, CHATS_BATCH_MAX_ROWS } = await import("../../shared/constants.ts");
+    const ids = Array.from({ length: CHATS_BATCH_MAX_PROJECTS }, (_, i) => `unowned-${String(i)}`);
+    expect((await req(batchPath(ids))).status).toBe(200);
+    expect((await req(batchPath([...ids, ids[0]!]))).status).toBe(200);
+    const over = await req(batchPath([...ids, "one-more"]));
+    expect(over.status).toBe(400);
+    expect(over.body).toMatchObject({ error: "invalid_query" });
+    expect((await req("/api/b/chats.byProjects")).status).toBe(400);
+    expect((await req(batchPath(["", ""]))).status).toBe(400);
+    expect((await req(batchPath(ids, { rowLimit: String(CHATS_BATCH_MAX_ROWS) }))).status).toBe(200);
+    for (const rowLimit of ["0", "-1", "1.5", "invalid", String(CHATS_BATCH_MAX_ROWS + 1)]) {
+      expect((await req(batchPath([ids[0]!], { rowLimit }))).status).toBe(400);
+    }
   });
 });
