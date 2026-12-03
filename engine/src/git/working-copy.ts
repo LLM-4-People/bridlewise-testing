@@ -85,6 +85,7 @@ import { dirname, join, resolve } from "node:path";
 import { ROOT_POLICY } from "../kernel/root-policy.ts";
 import { HarnessError, InputError } from "../kernel/errors.ts";
 import { abandonedTemporaries, ownedTemporaryName, sweepAbandonedTemporaries } from "../filesystem/private-state.ts";
+import { atomicWriteFile } from "../filesystem/atomic-write.ts";
 import { intentToAddPaths } from "./index-entries.ts";
 import { directoryGitEnvironment, gitAcceptsRefName, indexFilePath, ownedFiles, repositoryToplevel, trackedFiles } from "./repository-ownership.ts";
 
@@ -130,21 +131,29 @@ export type WorkingCopy = Readonly<{
   paths: readonly string[];
 }>;
 
-function git(cwd: string, argv: readonly string[], input?: string, statusOneIsAnswer = false, environment: Readonly<Record<string, string>> = {}): string {
+function gitBytes(cwd: string, argv: readonly string[], input?: string | Uint8Array, statusOneIsAnswer = false, environment: Readonly<Record<string, string>> = {}): Buffer {
   try {
     return execFileSync("git", ["-c", "gc.auto=0", ...argv], {
       cwd,
       env: { ...directoryGitEnvironment(), ...environment },
-      encoding: "utf8",
       maxBuffer: ROOT_POLICY.runtime.limits.maximumGitOutputBytes,
       ...(input === undefined ? {} : { input }),
-    }).trimEnd();
+    });
   } catch (error) {
-    // `update-index --refresh` exits 1 when an entry still differs (a
-    // modified file): that is its answer, not a failure.
-    if (statusOneIsAnswer && (error as { status?: unknown }).status === 1) return String((error as { stdout?: unknown }).stdout ?? "").trimEnd();
+    // A caller can ask for native status 1 as an answer: an index refresh
+    // reporting differences or a config query with no matching key. A cap,
+    // spawn or signal failure is never absence, even with coincident status 1.
+    const failure = error as { status?: unknown; code?: unknown; signal?: unknown; error?: unknown; stdout?: unknown };
+    if (statusOneIsAnswer && failure.status === 1 && failure.code === undefined && failure.error === undefined && failure.signal === null) {
+      const stdout = failure.stdout;
+      return Buffer.isBuffer(stdout) ? stdout : Buffer.from(typeof stdout === "string" ? stdout : "");
+    }
     throw error;
   }
+}
+
+function git(cwd: string, argv: readonly string[], input?: string, statusOneIsAnswer = false, environment: Readonly<Record<string, string>> = {}): string {
+  return gitBytes(cwd, argv, input, statusOneIsAnswer, environment).toString("utf8").trimEnd();
 }
 
 function gitOptional(cwd: string, argv: readonly string[]): string | undefined {
@@ -599,16 +608,79 @@ function borrowCanonicalObjects(sourceObjects: string, targetObjects: string): v
   }
 }
 
+/** The existing NUL/first-newline config framing, kept as bytes: bare != empty. */
+function configurationEntries(listed: Buffer): readonly (readonly [Buffer, Buffer | null])[] {
+  const entries: (readonly [Buffer, Buffer | null])[] = [];
+  for (let offset = 0; offset < listed.length;) {
+    const end = listed.indexOf(0, offset);
+    if (end < 0) throw new HarnessError("Git configuration records are not NUL terminated", "working_copy_config_invalid");
+    const record = listed.subarray(offset, end);
+    const newline = record.indexOf(10);
+    const key = record.subarray(0, newline < 0 ? record.length : newline);
+    if (key.length === 0) throw new HarnessError("Git configuration contains an empty key", "working_copy_config_invalid");
+    entries.push([key, newline < 0 ? null : record.subarray(newline + 1)]);
+    offset = end + 1;
+  }
+  return entries;
+}
+
+/** Git's quoted subsection/value grammar; opaque non-UTF-8 bytes stay opaque. */
+function escapeConfigurationBytes(value: Buffer, context: "subsection" | "value"): Buffer {
+  const escaped = Buffer.allocUnsafe(value.length * 2);
+  let length = 0;
+  for (const byte of value) {
+    if (byte === 34 || byte === 92) {
+      escaped[length++] = 92;
+      escaped[length++] = byte;
+    } else if (context === "value" && (byte === 10 || byte === 9 || byte === 8)) {
+      escaped[length++] = 92;
+      escaped[length++] = byte === 10 ? 110 : byte === 9 ? 116 : 98;
+    } else {
+      escaped[length++] = byte;
+    }
+  }
+  return escaped.subarray(0, length);
+}
+
+/** One header per entry retains effective order, including interleaved keys. */
+function renderRemoteConfiguration(listed: Buffer): Buffer {
+  const rendered: Buffer[] = [];
+  for (const [key, value] of configurationEntries(listed)) {
+    const first = key.indexOf(46);
+    const last = key.lastIndexOf(46);
+    if (first <= 0 || last === key.length - 1) {
+      throw new HarnessError("Git configuration key has no section or variable", "working_copy_config_invalid");
+    }
+    rendered.push(Buffer.from("["), key.subarray(0, first));
+    if (first !== last) rendered.push(Buffer.from(' "'), escapeConfigurationBytes(key.subarray(first + 1, last), "subsection"), Buffer.from('"'));
+    rendered.push(Buffer.from("]\n\t"), key.subarray(last + 1));
+    if (value !== null) rendered.push(Buffer.from(' = "'), escapeConfigurationBytes(value, "value"), Buffer.from('"'));
+    rendered.push(Buffer.from("\n"));
+  }
+  return Buffer.concat(rendered);
+}
+
 /**
  * The source's remotes and branch upstreams, so `@{upstream}`, `status
  * --branch` and `remote -v` answer in the copy as in the source.
  */
 function copyRemoteConfiguration(sourceRoot: string, targetRoot: string): void {
-  const listed = gitOptional(sourceRoot, ["config", "--null", "--get-regexp", "^(remote|branch)\\."]);
-  if (listed === undefined) return;
-  for (const record of listed.split("\0")) {
-    const newline = record.indexOf("\n");
-    if (newline <= 0) continue;
-    git(targetRoot, ["config", "--add", record.slice(0, newline), record.slice(newline + 1)]);
+  // Keep the source's effective scopes/includes. Only native no-match (1)
+  // is empty; malformed config, spawn and output-limit failures propagate.
+  const listed = gitBytes(sourceRoot, ["config", "--null", "--get-regexp", "^(remote|branch)\\."], undefined, true);
+  if (listed.length === 0) return;
+  const configPath = join(targetRoot, ".git", "config");
+  const initialized = readFileSync(configPath);
+  const originalRecords = gitBytes(targetRoot, ["config", "--no-includes", "--file", configPath, "--null", "--list"]);
+  const proposed = Buffer.concat([initialized, Buffer.from("\n"), renderRemoteConfiguration(listed)]);
+  // Native Git validates the COMPLETE target before its atomic publication.
+  // File/stdin projections exclude includes: compare literal initialized
+  // entries plus the already-expanded effective source selection, in order.
+  const roundTrip = gitBytes(targetRoot, ["config", "--no-includes", "--file", "-", "--null", "--list"], proposed);
+  if (!roundTrip.equals(Buffer.concat([originalRecords, listed]))) {
+    throw new HarnessError("Git configuration did not preserve its ordered native projection", "working_copy_config_roundtrip_mismatch");
   }
+  // Preserve the initialized target's bytes and mode, not source config text.
+  const written = atomicWriteFile(configPath, proposed);
+  if (!written.success) throw written.error ?? new HarnessError("Could not publish working-copy Git configuration", "working_copy_config_write_failed");
 }

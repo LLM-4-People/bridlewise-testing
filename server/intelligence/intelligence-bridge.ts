@@ -1062,6 +1062,7 @@ export function findReuse(
   query: string,
   limit?: number,
   gate?: FsGate,
+  signature?: string,
 ): readonly { symbol: { name: string; kind: string; location: { filePath: string; line: number; column: number } }; filePath: string; score: number; reasons: readonly string[] }[] {
   if (gate !== undefined) {
     assertProjectPathOwnership(projectPath, gate);
@@ -1073,7 +1074,7 @@ export function findReuse(
   return findReuseCandidates(map, {
     name: query,
     kind: null,
-    signature: null,
+    signature: signature ?? null,
     directory: null,
     limit: effectiveLimit,
   } as Parameters<typeof findReuseCandidates>[1]);
