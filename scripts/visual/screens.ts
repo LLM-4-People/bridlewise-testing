@@ -22,7 +22,7 @@
  * refuses. Refusals are typed (`visual_*`).
  */
 import { createReadStream, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:http";
+import { createServer, type Server, type ServerResponse } from "node:http";
 import { extname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -53,13 +53,17 @@ const TYPES: Readonly<Record<string, string>> = Object.freeze({
  * files and the pictures are taken under the policy the site ships, with no
  * exception. Derived from the base, never spelled.
  */
-const freezePath = (base: string): string => `${base}/__visual-freeze.css`;
+export const freezePath = (base: string): string => `${base}/__visual-freeze.css`;
+
+export function sendFreezeSheet(response: ServerResponse): void {
+  response.writeHead(200, { "content-type": TYPES[".css"] }).end(FREEZE_CSS);
+}
 
 async function serve(siteRoot: string, baseurl: string): Promise<{ server: Server; origin: string }> {
   const base = baseurl.replace(/\/+$/u, "");
   const server = createServer((request, response) => {
     const path = decodeURIComponent(new URL(request.url ?? "/", "http://site").pathname);
-    if (path === freezePath(base)) { response.writeHead(200, { "content-type": TYPES[".css"] }).end(FREEZE_CSS); return; }
+    if (path === freezePath(base)) { sendFreezeSheet(response); return; }
     if (!path.startsWith(`${base}/`) && path !== base) { response.writeHead(404).end(); return; }
     let file = join(siteRoot, path.slice(base.length));
     if (!file.startsWith(siteRoot)) { response.writeHead(403).end(); return; }
@@ -74,7 +78,7 @@ async function serve(siteRoot: string, baseurl: string): Promise<{ server: Serve
   return { server, origin: `http://127.0.0.1:${String(address.port)}` };
 }
 
-async function context(browser: Browser, shot: Shot): Promise<BrowserContext> {
+export async function context(browser: Browser, shot: Shot): Promise<BrowserContext> {
   const ctx = await browser.newContext({ viewport: { width: shot.viewport.width, height: shot.viewport.height }, deviceScaleFactor: 1, reducedMotion: "reduce", colorScheme: "light" });
   await ctx.addInitScript(({ key, value, carbon }) => {
     try {
@@ -85,7 +89,7 @@ async function context(browser: Browser, shot: Shot): Promise<BrowserContext> {
   return ctx;
 }
 
-async function settle(page: Page, origin: string, base: string, path: string): Promise<void> {
+export async function settle(page: Page, origin: string, base: string, path: string): Promise<void> {
   const url = `${origin}${base}${path}`;
   // The site's faces are font-display: optional: a face not ready at the
   // first paint leaves the fallback for that view. The page is loaded once

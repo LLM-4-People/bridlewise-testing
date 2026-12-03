@@ -29,7 +29,7 @@ import { HarnessError, InputError } from "../../src/kernel/errors.ts";
 import { bootstrapProcess, isEntryPoint } from "../../src/runtime/cli-debug.ts";
 import { decisionStates, readClaims } from "./claims.ts";
 import { readWords } from "./words.ts";
-import { claimsPage, CLAIMS_PAGE_BLOCK, FRONT_DOORS, judgeClaims, orgProfile, readmeHero, releaseHeader, type CheckResult } from "./render.ts";
+import { claimsPage, CLAIMS_PAGE_BLOCK, FRONT_DOORS, judgeClaims, orgProfile, readmeHero, releaseHeader, socialCard, socialPreview, SOCIAL_CARD_BLOCK, verdictCounts, type CheckResult } from "./render.ts";
 
 const REPOSITORY_ROOT = dirname(fileURLToPath(new URL("../../", import.meta.url)));
 const SURFACES = ["readme-hero", "org-profile", "release-header"] as const;
@@ -106,6 +106,31 @@ function writeFile(path: string, text: string): void {
   if (!written.success) throw new HarnessError(`Failed to write ${path}: ${written.reason ?? "unknown error"}`, "brand_write_failed");
 }
 
+/** One snapshot and one judgment fill the register and every available presentation of it. */
+export function writeJudgedPages(root: string, site: string, checks: string): ReturnType<typeof buildSummary> {
+  const status = readStatus(checks);
+  const judged = judgeClaims(readClaims(root), status.checks, status.commit);
+  const words = readWords(root);
+  const counts = verdictCounts(judged);
+  const pages: { path: string; markers: { begin: string; end: string }; body: string }[] = [{
+    path: join(site, "floor", "claims.md"), markers: CLAIMS_PAGE_BLOCK,
+    body: claimsPage(words, judged, status.commit, decisionStates(root), counts),
+  }];
+  const card = join(site, SOCIAL_CARD_BLOCK.path);
+  if (existsSync(card)) pages.push({
+    path: card, markers: SOCIAL_CARD_BLOCK,
+    body: socialCard(words, counts, status.commit),
+  });
+  const outputs = pages.map(({ path, markers, body }) => {
+    const content = withFrontBlock(readFileSync(path, "utf8"), markers.begin, markers.end, body);
+    if (content === null) throw new InputError(`${path} carries no single judged block between its markers`, "claims_page_shell_invalid");
+    return { path, content };
+  });
+  if (existsSync(card)) outputs.push({ path: join(site, "_includes", "social-preview.html"), content: socialPreview(words, counts) });
+  for (const { path, content } of outputs) writeFile(path, content);
+  return buildSummary(status.commit, judged);
+}
+
 function run(argv: readonly string[]): number {
   const [command, ...rest] = argv;
   if (command === "render") {
@@ -120,15 +145,7 @@ function run(argv: readonly string[]): number {
   if (command === "build") {
     const { values } = parseArgs({ args: rest, options: { site: { type: "string" }, checks: { type: "string" } } });
     if (values.site === undefined || values.checks === undefined) throw new InputError("brand build needs --site and --checks", "input_error");
-    const status = readStatus(values.checks);
-    const judged = judgeClaims(readClaims(REPOSITORY_ROOT), status.checks, status.commit);
-    // The page is the site's own (docs/floor/claims.md, assembled into the site); its block is the judged claims.
-    const page = join(values.site, "floor", "claims.md");
-    const shell = readFileSync(page, "utf8");
-    const filled = withFrontBlock(shell, CLAIMS_PAGE_BLOCK.begin, CLAIMS_PAGE_BLOCK.end, claimsPage(readWords(REPOSITORY_ROOT), judged, status.commit, decisionStates(REPOSITORY_ROOT)));
-    if (filled === null) throw new InputError(`${page} carries no single claims block between its markers`, "claims_page_shell_invalid");
-    writeFile(page, filled);
-    process.stdout.write(`${JSON.stringify(buildSummary(status.commit, judged))}\n`);
+    process.stdout.write(`${JSON.stringify(writeJudgedPages(REPOSITORY_ROOT, values.site, values.checks))}\n`);
     return 0;
   }
   if (command === "sync") {
