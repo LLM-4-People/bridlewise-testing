@@ -14,8 +14,8 @@
  * This registry is the single authoritative owner of:
  * - file-extension → language-id mapping (dynamic, not hardcoded at
  * each call site);
- * - which languages have a tree-sitter grammar WASM available (the
- * `tree-sitter-wasms` package already in `node_modules`);
+ * - which languages have a grammar WASM available, and its declared package
+ * subpath when supplied outside the aggregate grammar package;
  * - the definition node-types per language (function/method/class/type)
  * used by the tree-sitter symbol extractor;
  * - the comment-line prefixes per language (for doc-comment text
@@ -24,8 +24,7 @@
  * It is data, not logic: consumers query it; they never duplicate it.
  * Per the binding directive "no static constants app-wide", this is the
  * ONE place the language table lives; every other module imports from
- * here. Adding a language = adding one entry here + its grammar WASM in
- * `tree-sitter-wasms/out/`.
+ * here. Adding a language means declaring its entry and grammar supplier.
  *
  * Tree-sitter grammar node-types were verified by probing each WASM with
  * real source samples (see `exp437-lang-agnostic/ts-one.mjs` probe +
@@ -120,8 +119,10 @@ export type LanguageSpec = Readonly<{
   name: string;
   /** File extensions (lowercase, dot-prefixed), ordered by precedence. */
   extensions: readonly string[];
-  /** Tree-sitter WASM grammar file name in `tree-sitter-wasms/out/`. */
+  /** Tree-sitter WASM grammar file name, resolved by the shared loader. */
   treeSitterWasm: string | null;
+  /** Declared package subpath when the grammar is supplied outside the aggregate WASM package. */
+  treeSitterWasmModule?: string;
   /**
    * Whether the tree-sitter backend is the primary parser for this
    * language. `true` for JS/TS and every grammar-backed language.
@@ -352,6 +353,10 @@ export const LANGUAGE_SPECS: readonly LanguageSpec[] = deepFreeze([
     name: "Bash",
     extensions: [".sh", ".bash"],
     treeSitterWasm: "tree-sitter-bash.wasm",
+    // The aggregate grammar imports narrow `isalpha`, outside the runtime's
+    // supported WASM standard library. This canonical ABI14 grammar uses
+    // the supported wide-character functions instead.
+    treeSitterWasmModule: "tree-sitter-bash/tree-sitter-bash.wasm",
     treeSitter: true,
     lineCommentPrefixes: ["#"],
     definitions: [
@@ -469,6 +474,15 @@ const EXTENSION_TO_LANGUAGE_ID: ReadonlyMap<string, LanguageId> = (() => {
 const LANGUAGE_BY_ID: ReadonlyMap<string, LanguageSpec> = new Map(
   LANGUAGE_SPECS.map((spec) => [spec.id, spec]),
 );
+
+const LANGUAGE_BY_WASM: ReadonlyMap<string, LanguageSpec> = new Map(
+  LANGUAGE_SPECS.filter((spec) => spec.treeSitterWasm !== null).map((spec) => [spec.treeSitterWasm!, spec]),
+);
+
+/** The declaration owning a grammar file, including its package subpath. */
+export function getLanguageByTreeSitterWasm(wasmFile: string): LanguageSpec | undefined {
+  return LANGUAGE_BY_WASM.get(wasmFile);
+}
 
 export function getLanguageByExtension(filePath: string): LanguageSpec | undefined {
   const ext = extractExtension(filePath);

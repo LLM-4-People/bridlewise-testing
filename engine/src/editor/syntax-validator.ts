@@ -107,7 +107,7 @@ export function createDefaultSyntaxValidatorRegistry(): SyntaxValidatorRegistry 
 /**
  * Register a syntax validator for every tree-sitter-backed language. The
  * validator parses the source with tree-sitter and reports syntax errors
- * (nodes with `hasError === true` or `ERROR`/`MISSING` node types).
+ * (error nodes and missing tokens within a tree marked `hasError`).
  *
  * Requires `await initTreeSitterBackend([...])` to have been awaited for
  * the languages first; languages whose grammar is not yet loaded are
@@ -164,23 +164,31 @@ function validateTreeSitter(spec: LanguageSpec, content: string): SyntaxValidati
     });
   }
   try {
-    // Native descendantsOfType — no JS recursion (avoids stack overflow on
-    // large files), no `.text` reads (avoids WASM-OOM). We only need
-    // ERROR/MISSING node positions.
-    const errorNodes = handle.root.descendantsOfType(["ERROR", "MISSING"]);
+    // Missing tokens carry isMissing; their type is the expected token,
+    // such as "fi", rather than "MISSING". Include unnamed children while
+    // walking only error branches, without recursion or source text reads.
     const diagnostics: SyntaxDiagnostic[] = [];
-    for (const node of errorNodes) {
-      if (diagnostics.length >= 50) break;
-      diagnostics.push(deepFreeze({
-        severity: "error" as const,
-        line: node.startPosition.row + 1,
-        column: node.startPosition.column,
-        message: node.type === "MISSING" ? "missing syntax node" : "syntax error",
-        code: "syntax_tree_sitter_parse_error",
-      }));
+    const pending = [handle.root];
+    while (pending.length > 0 && diagnostics.length < 50) {
+      const node = pending.pop()!;
+      if (node.type === "ERROR" || node.isMissing) {
+        diagnostics.push(deepFreeze({
+          severity: "error" as const,
+          line: node.startPosition.row + 1,
+          column: node.startPosition.column,
+          message: node.isMissing ? "missing syntax node" : "syntax error",
+          code: "syntax_tree_sitter_parse_error",
+        }));
+      }
+      if (!node.hasError) continue;
+      const children = node.children;
+      for (let index = children.length - 1; index >= 0; index -= 1) {
+        const child = children[index]!;
+        if (child.hasError || child.isMissing) pending.push(child);
+      }
     }
     return deepFreeze({
-      valid: diagnostics.length === 0,
+      valid: !handle.root.hasError && diagnostics.length === 0,
       language: spec.id,
       diagnostics: deepFreeze(diagnostics),
     });

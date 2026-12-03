@@ -855,10 +855,6 @@
       "reason": "#563"
     },
     {
-      "key": "architecture-effect-owner:src/intelligence/tree-sitter-backend.ts:node:fs/promises:filesystem-read",
-      "reason": "#563"
-    },
-    {
       "key": "architecture-effect-owner:src/intelligence/tree-sitter-backend.ts:node:fs:filesystem-read",
       "reason": "#563"
     },
@@ -2787,10 +2783,6 @@
       "reason": "#563"
     },
     {
-      "key": "governed-sink-unmodeled:src/intelligence/tree-sitter-backend.ts",
-      "reason": "#563"
-    },
-    {
       "key": "governed-sink-unmodeled:src/mcp/core.ts",
       "reason": "#563"
     },
@@ -2940,10 +2932,6 @@
     },
     {
       "key": "nonliteral-module-load:src/quality-packs/prevention/esm-cjs-detector.ts",
-      "reason": "#563"
-    },
-    {
-      "key": "nonliteral-module-load:src/quality/languages/shared/tree-sitter-loader.ts",
       "reason": "#563"
     },
     {
@@ -3292,10 +3280,6 @@
     },
     {
       "key": "production-effect-builtin:node:dns/promises",
-      "reason": "#563"
-    },
-    {
-      "key": "production-effect-builtin:node:fs/promises",
       "reason": "#563"
     },
     {
