@@ -193,3 +193,40 @@ test("malformed Svelte is an explicit source failure rather than an empty extrac
   assert.throws(() => svelteWritingSpans("Broken.svelte", '<button title="Unclosed>Text</button>'), (error: unknown) => error instanceof SyntaxError
     && /^Broken\.svelte:\d+: Svelte writing parse failed$/u.test(error.message));
 });
+
+test("Cockpit answer words use the imported grammar and rendered component", () => {
+  const source = [
+    '<script>import Reason from "../response/Answer.svelte"; import * as grammar from "../response/grammar.ts";',
+    'import { refused as decline, present } from "../response/grammar.ts"; import { failed } from "./other.ts";</script>',
+    '<Reason answer={decline(`reason — ${model.reason}`)} />',
+    '<Reason answer={grammar.pending("loading files")} />',
+    '<Reason answer={grammar.absent("nothing — " + external)} />',
+    '<Reason answer={grammar.failed(external)} />',
+    '<Reason answer={present("untrusted — payload")} />',
+    '<Other answer={decline("unrelated — prop")} /><Reason answer={failed("unrelated — factory")} />',
+    '<Reason answer={decline(reasonOf("machine — identifier"))} data-key="machine — identifier" />',
+    '<Reason answer={grammar.failed(`${external} Read — again`)} />',
+  ].join("\n");
+  const rules = findingsForSpans(svelteWritingSpans("src/cockpit/editor/Example.svelte", source), writingMatcher());
+  assert.deepEqual(rules.map(({ line, rule }) => [line, rule]), [
+    [3, "writing_em_dash"], [3, "writing_sentence_case"], [4, "writing_sentence_case"],
+    [5, "writing_em_dash"], [5, "writing_sentence_case"], [10, "writing_em_dash"],
+  ]);
+});
+
+test("Cockpit answer imports respect template-local bindings and their boundaries", () => {
+  const source = [
+    '<script>import Answer from "../response/Answer.svelte"; import { refused } from "../response/grammar.ts";</script>',
+    '{#each values as {factory: refused}}<Answer answer={refused("unrelated — local")} />',
+    '{:else}<Answer answer={refused("Genuine — fallback")} />{/each}',
+    '{#await work then Answer}<Answer answer={refused("unrelated — component")} />{/await}',
+    '{#snippet example({refused})}<Answer answer={refused("unrelated — snippet")} />{/snippet}',
+    '{#if ok}{@const refused = foreign}<Answer answer={refused("unrelated — local")} />{/if}',
+    '<Host let:factory={refused}><Answer answer={refused("unrelated — slot")} /></Host>',
+    '<Answer answer={refused("Genuine — sibling")} />',
+    '<Host let:refused><Answer slot="named" answer={refused("Genuine — named slot")} /></Host>',
+    '<Host><Answer slot="named" let:factory={refused} answer={refused("unrelated — slot binding")} /></Host>',
+  ].join("\n");
+  const rules = findingsForSpans(svelteWritingSpans("src/cockpit/render/Example.svelte", source), writingMatcher());
+  assert.deepEqual(rules.map(({ line, rule }) => [line, rule]), [[3, "writing_em_dash"], [8, "writing_em_dash"], [9, "writing_em_dash"]]);
+});

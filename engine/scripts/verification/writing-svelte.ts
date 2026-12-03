@@ -1,8 +1,10 @@
+import { posix } from "node:path";
 import { parse, type AST } from "svelte/compiler";
 
+import { ANSWER_STATE_IDS, ANSWER_STATES } from "../../../src/cockpit/response/grammar.ts";
 import { extractMarkdownWriting, linkifyStreamText } from "../../../shared/markdown.ts";
 import { WRITING_MARKUP, writingMarkupFlow, type MarkupWritingFlow, type WritingSpan } from "../../../shared/writing/policy.ts";
-import { astNode, astNodeArray, type AstNode } from "../../src/quality-packs/prevention/ast-helpers.ts";
+import { astNode, astNodeArray, bindingNames, type AstNode } from "../../src/quality-packs/prevention/ast-helpers.ts";
 import { cssWritingSpans } from "./writing-css.ts";
 import {
   decodedHtmlWritingValue, htmlWritingAttributeRange, htmlWritingValueLineAt,
@@ -12,6 +14,90 @@ import { sourceViewOf } from "./source-view.ts";
 
 type PendingSpan = { -readonly [Key in keyof WritingSpan]: WritingSpan[Key] } & { offset: number; sequence?: number };
 type Flow = Omit<MarkupWritingFlow, "inline"> & { inline: boolean; baseInline: boolean; unit: string; seenWord: boolean; segment: number; chunk: number; lines: Map<string, PendingSpan> };
+
+type AnswerImport = "component" | "factory" | "namespace";
+type AnswerImports = ReadonlyMap<string, AnswerImport>;
+const wordFactories: ReadonlySet<string> = new Set(ANSWER_STATE_IDS.filter((id) => {
+  const evidence = ANSWER_STATES[id].evidence;
+  return evidence === "subject" || evidence === "reason";
+}));
+
+/** Resolve the instance imports that supply the cockpit's visible answer words. */
+function answerImports(path: string, root: AST.Root): AnswerImports {
+  const imports = new Map<string, AnswerImport>();
+  for (const declaration of root.instance?.content.body ?? []) {
+    if (declaration.type !== "ImportDeclaration" || astNode(declaration)?.importKind === "type" || typeof declaration.source.value !== "string") continue;
+    const specifier = declaration.source.value;
+    if (!specifier.startsWith("./") && !specifier.startsWith("../")) continue;
+    const target = posix.join(posix.dirname(path), specifier);
+    for (const item of declaration.specifiers) {
+      if (astNode(item)?.importKind === "type") continue;
+      const imported = item.type === "ImportSpecifier" && item.imported.type === "Identifier" ? item.imported.name : undefined;
+      if (target === "src/cockpit/response/Answer.svelte" && (item.type === "ImportDefaultSpecifier" || imported === "default")) {
+        imports.set(item.local.name, "component");
+      } else if (target === "src/cockpit/response/grammar.ts") {
+        if (item.type === "ImportNamespaceSpecifier") imports.set(item.local.name, "namespace");
+        else if (imported !== undefined && wordFactories.has(imported)) imports.set(item.local.name, "factory");
+      }
+    }
+  }
+  return imports;
+}
+
+/** Legacy slot directives encode destructuring as expressions in the Svelte AST. */
+function slotBindings(node: AstNode): readonly string[] {
+  if (node.type === "ObjectExpression") return astNodeArray(node.properties).flatMap((property) => {
+    const value = astNode(property.type === "SpreadElement" ? property.argument : property.value);
+    return value === undefined ? [] : slotBindings(value);
+  });
+  if (node.type === "ArrayExpression") return astNodeArray(node.elements).flatMap(slotBindings);
+  if (node.type === "SpreadElement" || node.type === "AssignmentExpression") {
+    const value = astNode(node.type === "SpreadElement" ? node.argument : node.left);
+    return value === undefined ? [] : slotBindings(value);
+  }
+  return bindingNames(node);
+}
+
+/** Limit imported bindings to the fragment in which the compiler keeps them visible. */
+function visibleAnswerImports(imports: AnswerImports, fragment: AstNode | undefined, owner?: AstNode, branch?: string): AnswerImports {
+  if (imports.size === 0) return imports;
+  const locals = astNodeArray(fragment?.nodes).flatMap((child) => {
+    if (child.type === "SnippetBlock") return bindingNames(astNode(child.expression));
+    return astNodeArray(astNode(child.declaration)?.declarations).flatMap((item) => bindingNames(astNode(item.id)));
+  });
+  if (owner?.type === "EachBlock" && branch === "body") {
+    locals.push(...bindingNames(astNode(owner.context)));
+    if (typeof owner.index === "string") locals.push(owner.index);
+  } else if (owner?.type === "AwaitBlock") {
+    if (branch === "then") locals.push(...bindingNames(astNode(owner.value)));
+    if (branch === "catch") locals.push(...bindingNames(astNode(owner.error)));
+  } else if (owner?.type === "SnippetBlock") {
+    locals.push(...astNodeArray(owner.parameters).flatMap(bindingNames));
+  }
+  for (const attribute of astNodeArray(owner?.attributes)) {
+    if (attribute.type !== "LetDirective") continue;
+    const pattern = astNode(attribute.expression);
+    locals.push(...(pattern === undefined ? [String(attribute.name)] : slotBindings(pattern)));
+  }
+  if (!locals.some((name) => imports.has(name))) return imports;
+  const visible = new Map(imports);
+  for (const name of locals) visible.delete(name);
+  return visible;
+}
+
+function answerEvidence(attribute: AstNode, imports: AnswerImports): AstNode | undefined {
+  const value = Array.isArray(attribute.value) ? astNodeArray(attribute.value) : [astNode(attribute.value)];
+  if (value.length !== 1 || value[0]?.type !== "ExpressionTag") return undefined;
+  const call = astNode(value[0].expression);
+  if (call?.type !== "CallExpression") return undefined;
+  const callee = astNode(call.callee);
+  if (callee?.type === "Identifier" && imports.get(String(callee.name)) === "factory") return astNodeArray(call.arguments)[0];
+  if (callee?.type === "MemberExpression" && !callee.computed && astNode(callee.object)?.type === "Identifier"
+    && imports.get(String(astNode(callee.object)?.name)) === "namespace" && wordFactories.has(String(astNode(callee.property)?.name))) {
+    return astNodeArray(call.arguments)[0];
+  }
+  return undefined;
+}
 
 /** Static Svelte presentation text. Script values and JS comments stay with the code adapter. */
 export function svelteWritingSpans(path: string, source: string, parsed?: AST.Root): readonly WritingSpan[] {
@@ -157,8 +243,8 @@ export function svelteWritingSpans(path: string, source: string, parsed?: AST.Ro
     if (["TSAsExpression", "TSSatisfiesExpression", "TSNonNullExpression", "ParenthesizedExpression"].includes(node.type)) return outputStarts(astNode(node.expression));
     return [];
   };
-  const emitExpression = (node: AstNode, current: Flow): void => {
-    const expression = astNode(node.expression), values = expressionValues(expression);
+  const emitExpression = (node: AstNode, current: Flow, expression = astNode(node.expression)): void => {
+    const values = expressionValues(expression);
     const previousWord = current.seenWord, starts = new Set(outputStarts(expression));
     const previous = [...current.lines.values()].at(-1);
     const separator = previous?.unit === `${current.unit}:${current.segment}` ? /\s+$/u.exec(previous.text)?.[0] ?? "" : "";
@@ -202,10 +288,18 @@ export function svelteWritingSpans(path: string, source: string, parsed?: AST.Ro
     const map = (index: number): number => index - offset < prefix.length ? lineAt(offset) : mapped(value.offset + index - offset - prefix.length);
     for (const span of cssWritingSpans(path, prefix + value.value, { context: "declarationList", offset, lineAt: map })) spans.push({ ...span, decoded: true, offset });
   };
-  const visitFragment = (fragment: AstNode | undefined, current: Flow, parentTag: string): void => {
-    for (const node of astNodeArray(fragment?.nodes)) visit(node, current, parentTag);
+  const visitFragment = (fragment: AstNode | undefined, current: Flow, parentTag: string,
+    imports: AnswerImports, owner?: AstNode, branch?: string): void => {
+    if (fragment === undefined) return;
+    const visible = visibleAnswerImports(imports, fragment, owner, branch);
+    for (const node of astNodeArray(fragment.nodes)) {
+      // Each named slot gets its own scope. Its let directives can bind the slot element's own props.
+      const namedSlot = (owner?.type === "Component" || owner?.type === "SvelteComponent" || owner?.type === "SvelteSelf")
+        && astNodeArray(node.attributes).some((attribute) => attribute.type === "Attribute" && attribute.name === "slot");
+      visit(node, current, parentTag, namedSlot ? visibleAnswerImports(imports, undefined, node) : visible);
+    }
   };
-  const visit = (node: AstNode, current: Flow, parentTag: string): void => {
+  const visit = (node: AstNode, current: Flow, parentTag: string, imports: AnswerImports): void => {
     if (node.type === "Text") { emit(textValue(node, parentTag), current); return; }
     if (node.type === "ExpressionTag") { emitExpression(node, current); return; }
     if (node.type === "Comment") {
@@ -223,7 +317,11 @@ export function svelteWritingSpans(path: string, source: string, parsed?: AST.Ro
       const inputType = staticAttribute(find("type"), tag)?.value.trim().toLowerCase() ?? "";
       for (const attribute of attributes) {
         const name = String(attribute.name ?? "").toLowerCase();
-        if (attribute.type === "StyleDirective") {
+        if (node.type === "Component" && imports.get(node.name) === "component"
+          && attribute.type === "Attribute" && attribute.name === "answer") {
+          const evidence = answerEvidence(attribute, imports);
+          if (evidence !== undefined) emitExpression(evidence, flow("prose", false, range(evidence).start), evidence);
+        } else if (attribute.type === "StyleDirective") {
           const value = staticAttribute(attribute, tag);
           if (value !== undefined) cssAttribute(value, range(attribute).start, name);
         } else if (attribute.type === "Attribute" && name === "style") {
@@ -243,7 +341,7 @@ export function svelteWritingSpans(path: string, source: string, parsed?: AST.Ro
       const nextFlow = writingMarkupFlow(tag, roles, { kind: current.kind, inline: current.inline });
       const next = nextFlow.boundary ? flow(nextFlow.kind, nextFlow.inline, range(node).start) : current;
       if (nextFlow.boundary) boundary(current, false);
-      visitFragment(astNode(node.fragment), next, tag);
+      visitFragment(astNode(node.fragment), next, tag, imports, node);
       if (nextFlow.boundary) boundary(current, false);
       return;
     }
@@ -251,11 +349,11 @@ export function svelteWritingSpans(path: string, source: string, parsed?: AST.Ro
       const fragment = astNode(node[key]);
       if (fragment?.type !== "Fragment") continue;
       const nested = flow(current.kind, current.inline, typeof node.start === "number" ? node.start : 0, current.seenWord);
-      visitFragment(fragment, nested, parentTag);
+      visitFragment(fragment, nested, parentTag, imports, node, key);
     }
     boundary(current);
   };
-  visitFragment(astNode(astNode(root)?.fragment), flow("prose", false, 0), "div");
+  visitFragment(astNode(astNode(root)?.fragment), flow("prose", false, 0), "div", answerImports(path, root));
   const css = astNode(astNode(root)?.css), content = css?.content;
   if (content !== null && typeof content === "object") {
     const data = content as Record<string, unknown>;
