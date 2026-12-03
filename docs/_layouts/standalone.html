@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   {% include csp.html %}
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  {% if page.sitemap == false %}<meta name="robots" content="noindex">{% endif %}
   <title>{{ page.title }} · {{ site.title }}</title>
   <meta name="description" content="{{ page.description | escape }}">
   <link rel="canonical" href="{{ page.url | absolute_url }}">
@@ -13,7 +14,7 @@
   <meta property="og:title" content="{{ page.title }}">
   <meta property="og:description" content="{{ page.description | escape }}">
   <meta property="og:url" content="{{ page.url | absolute_url }}">
-  <meta property="og:image" content="{{ page.image | absolute_url }}">
+  {% include social-preview.html %}
   <link rel="icon" href="{{ '/assets/mark.svg' | relative_url }}" type="image/svg+xml">
   {% include design-head.html %}
   {%- for script in page.head_scripts %}

@@ -25,7 +25,6 @@ defaults:
       type: pages
     values:
       layout: default
-      image: /assets/social-preview.png
 
   # Text endpoints need Liquid rendering without the HTML page layout.
   - scope:

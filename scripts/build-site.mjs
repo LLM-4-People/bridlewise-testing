@@ -5,7 +5,7 @@
  *   node scripts/build-site.mjs source   --out .site --baseurl <base> [--versions <dir>]
  *   node scripts/build-site.mjs source   --out .site --baseurl <base>/v/<version> --release <version>
  *   (Jekyll: .site → _site)
- *   node scripts/build-site.mjs finish   --site _site --baseurl <base> [--versions <dir>]
+ *   node scripts/build-site.mjs finish   --site _site --baseurl <base> [--versions <dir>] [--browser <executable>]
  *   node scripts/build-site.mjs redirect --out <dir>   (the organisation site's tree for the old base)
  *
  * `--versions <dir>` is the folder of released docs snapshots
@@ -20,8 +20,8 @@
  */
 import { buildRedirectSite, buildSiteSource, finishSite } from "./floor/site.mjs";
 
-const USAGE = "usage: build-site.mjs source --out <dir> --baseurl <base> [--versions <dir> | --release <version>] | finish --site <dir> --baseurl <base> [--versions <dir>] | redirect --out <dir>";
-const FLAGS = { source: ["--out", "--baseurl", "--versions", "--release"], finish: ["--site", "--baseurl", "--versions"], redirect: ["--out"] };
+const USAGE = "usage: build-site.mjs source --out <dir> --baseurl <base> [--versions <dir> | --release <version>] | finish --site <dir> --baseurl <base> [--versions <dir>] [--browser <executable>] | redirect --out <dir>";
+const FLAGS = { source: ["--out", "--baseurl", "--versions", "--release"], finish: ["--site", "--baseurl", "--versions", "--browser"], redirect: ["--out"] };
 const REQUIRED = { source: ["--out", "--baseurl"], finish: ["--site", "--baseurl"], redirect: ["--out"] };
 
 function parseArgs(argv) {
@@ -45,8 +45,10 @@ async function run({ verb, options }) {
     return `${result.release === null ? "site source" : `release ${result.release} snapshot source`}: ${result.pages} page(s) at ${result.baseurl}; ${result.rewrittenLinks} link(s) resolved; ${result.frontMatterPages} plain page(s) given a header; ${result.redirectedPaths} redirect page(s); ${result.versions.length} released version(s)`;
   }
   if (verb === "finish") {
+    const { shootSocialCards } = await import("./visual/social.ts");
+    const cards = await shootSocialCards({ site: options["--site"], baseurl: options["--baseurl"], executable: options["--browser"] ?? null });
     const result = finishSite({ site: options["--site"], baseurl: options["--baseurl"], versionsDir });
-    return `site: clean (${result.pages} page(s), ${result.links} internal link(s), ${result.designPages} design-judged page(s), ${result.versions.length} released version(s))`;
+    return `site: clean (${result.pages} page(s), ${result.links} internal link(s), ${result.designPages} design-judged page(s), ${cards.length} judged social image(s), ${result.versions.length} released version(s))`;
   }
   const result = buildRedirectSite({ root: process.cwd(), out: options["--out"] });
   return `redirect site: ${result.from} → ${result.to} (${result.files.length} file(s) in ${result.out})`;
