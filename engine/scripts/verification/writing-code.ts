@@ -8,6 +8,7 @@ import {
   astChildren,
   astNode,
   astNodeArray,
+  bindingNames,
   babelParserPluginsForSourcePath,
   walkAst,
   type AstNode,
@@ -67,6 +68,232 @@ function excludedCall(node: AstNode): boolean {
   if (!callee) return false;
   const root = callee.split(".")[0]!;
   return FIXTURE_CALLS.has(root) || TRANSLATION_CALLS.has(root) || root === "i18n" || root === "intl";
+}
+
+type ReportBinding = Readonly<{ owner: "test" | "assert"; member?: string; namespace?: true }>;
+type ReportNamespace = {
+  exports: Set<string>;
+  namespaces: Map<string, ReportNamespace>;
+  contexts: Map<ReportNamespaceContext | undefined, ReportNamespaceContext>;
+};
+type ReportNamespaceContext = {
+  namespace: ReportNamespace;
+  parent?: ReportNamespaceContext;
+  resolved: Map<string, boolean>;
+};
+type ReportScope = {
+  parent?: ReportScope;
+  varScope?: ReportScope;
+  bindings: Map<string, ReportBinding | null>;
+  resolved: Map<string, ReportBinding | null>;
+  present: Set<string>;
+  children: ReportScope[];
+  requests: Set<string>;
+  namespaces: Map<string, ReportNamespace>;
+  namespaceContext?: ReportNamespaceContext;
+};
+type ReportCall = { node: AstNode; scope: ReportScope; root: string; protected: boolean; parentData?: ReportData; translations?: ReportData };
+type ReportData = { call: ReportCall; parent?: ReportData; inverse?: true; suppressed?: boolean; payloadSuppressed?: boolean };
+const REPORT_WRAPPERS = new Set(["TSAsExpression", "TSSatisfiesExpression", "TSNonNullExpression", "ParenthesizedExpression"]);
+
+function reportExpression(node: AstNode | undefined): AstNode | undefined {
+  while (node && REPORT_WRAPPERS.has(node.type)) node = astNode(node.expression);
+  return node;
+}
+
+function reportScope(parent?: ReportScope, functionBoundary = false): ReportScope {
+  const scope: ReportScope = { ...(parent ? { parent } : {}), ...(!functionBoundary && parent ? { varScope: parent.varScope ?? parent } : {}),
+    bindings: new Map(), resolved: new Map(), present: new Set(), children: [], requests: new Set(), namespaces: new Map(),
+    ...(parent?.namespaceContext ? { namespaceContext: parent.namespaceContext } : {}) };
+  parent?.children.push(scope);
+  return scope;
+}
+
+/** Keep namespace exports shared while each declaration keeps its own locals. */
+function reportNamespace(scope: ReportScope, node: AstNode, exported?: ReportNamespace): Readonly<{ namespace: ReportNamespace; context: ReportNamespaceContext }> {
+  // Babel represents a dotted declaration as one TSQualifiedName, not as
+  // nested declaration bodies. Follow those native left/right nodes once.
+  const segments: AstNode[] = [];
+  let id = astNode(node.id);
+  while (id?.type === "TSQualifiedName") {
+    const right = astNode(id.right);
+    if (!right) throw new InputError("Code writing namespace cannot be mapped to lexical owners.", "writing_code_mapping_invalid");
+    segments.push(right);
+    id = astNode(id.left);
+  }
+  if (id) segments.push(id);
+  segments.reverse();
+  let siblings = exported?.namespaces ?? scope.namespaces;
+  let parentContext = scope.namespaceContext;
+  let namespace: ReportNamespace | undefined;
+  let context: ReportNamespaceContext | undefined;
+  for (const segment of segments) {
+    const value = segment.type === "StringLiteral" ? String(segment.value) : name(segment);
+    if (value === undefined) throw new InputError("Code writing namespace cannot be mapped to lexical owners.", "writing_code_mapping_invalid");
+    if (segment.type !== "StringLiteral") {
+      if (namespace) namespace.exports.add(value);
+      else {
+        scope.bindings.set(value, null);
+        exported?.exports.add(value);
+      }
+    }
+    const key = `${segment.type}:${value}`;
+    let selected = siblings.get(key);
+    if (!selected) {
+      selected = { exports: new Set(), namespaces: new Map(), contexts: new Map() };
+      siblings.set(key, selected);
+    }
+    let selectedContext = selected.contexts.get(parentContext);
+    if (!selectedContext) {
+      selectedContext = { namespace: selected, ...(parentContext ? { parent: parentContext } : {}), resolved: new Map() };
+      selected.contexts.set(parentContext, selectedContext);
+    }
+    namespace = selected;
+    context = selectedContext;
+    parentContext = selectedContext;
+    siblings = selected.namespaces;
+  }
+  if (!namespace || !context) throw new InputError("Code writing namespace cannot be mapped to lexical owners.", "writing_code_mapping_invalid");
+  return { namespace, context };
+}
+
+/** Resolve each namespace-context/name pair once, including later exports. */
+function reportNamespaceExport(context: ReportNamespaceContext | undefined, identifier: string): boolean {
+  const visited: ReportNamespaceContext[] = [];
+  let present = false;
+  for (let current = context; current; current = current.parent) {
+    const known = current.resolved.get(identifier);
+    if (known !== undefined) { present = known; break; }
+    visited.push(current);
+    if (current.namespace.exports.has(identifier)) { present = true; break; }
+  }
+  for (const current of visited) current.resolved.set(identifier, present);
+  return present;
+}
+
+function reportBinding(scope: ReportScope, identifier: string): ReportBinding | null {
+  return scope.resolved.get(identifier) ?? null;
+}
+
+/** Resolve collected scope frames once; calls never scan nodes or ancestors. */
+function resolveReportScopes(root: ReportScope): void {
+  const active = new Map<string, ReportBinding | null>();
+  type Restore = Readonly<{ name: string; present: boolean; value: ReportBinding | null }>;
+  const pending: Array<{ scope: ReportScope; restore?: readonly Restore[] }> = [{ scope: root }];
+  while (pending.length) {
+    const frame = pending.pop()!;
+    if (frame.restore) {
+      for (const previous of frame.restore) {
+        if (previous.present) active.set(previous.name, previous.value);
+        else active.delete(previous.name);
+      }
+      continue;
+    }
+    const restore: Restore[] = [];
+    for (const [name, value] of frame.scope.bindings) {
+      restore.push({ name, present: active.has(name), value: active.get(name) ?? null });
+      active.set(name, value);
+    }
+    for (const name of frame.scope.requests) {
+      const namespaceExport = reportNamespaceExport(frame.scope.namespaceContext, name);
+      frame.scope.resolved.set(name, namespaceExport ? null : active.get(name) ?? null);
+      if (namespaceExport || active.has(name)) frame.scope.present.add(name);
+    }
+    pending.push({ scope: frame.scope, restore });
+    for (let index = frame.scope.children.length - 1; index >= 0; index -= 1) pending.push({ scope: frame.scope.children[index]! });
+  }
+}
+
+function reportCallee(node: AstNode | undefined): Readonly<{ root: string; members: readonly string[]; static: boolean }> | undefined {
+  const members: string[] = [];
+  let exact = true;
+  while (node) {
+    if (REPORT_WRAPPERS.has(node.type)) { node = astNode(node.expression); continue; }
+    if (node.type === "Identifier") return { root: String(node.name), members: members.reverse(), static: exact };
+    if (node.type !== "MemberExpression" && node.type !== "OptionalMemberExpression") return undefined;
+    const property = astNode(node.property);
+    const member = node.computed === true ? property?.type === "StringLiteral" ? String(property.value) : undefined : name(property);
+    if (member === undefined) exact = false;
+    else members.push(member);
+    node = astNode(node.object);
+  }
+  return undefined;
+}
+
+function reportString(node: AstNode | undefined): boolean {
+  if (!node) return false;
+  if (node.type === "StringLiteral" || node.type === "TemplateLiteral") return true;
+  if (node.type === "BinaryExpression" && node.operator === "+") return reportString(astNode(node.left)) || reportString(astNode(node.right));
+  if (node.type === "ConditionalExpression") return reportString(astNode(node.consequent)) && reportString(astNode(node.alternate));
+  if (REPORT_WRAPPERS.has(node.type)) return reportString(astNode(node.expression));
+  return false;
+}
+
+const NATIVE_MESSAGE_ERRORS = new Set(["Error", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError"]);
+
+function reportMessage(node: AstNode | undefined, nativeErrors: WeakMap<AstNode, ReportScope>): AstNode | undefined {
+  if (reportString(node)) return node;
+  node = reportExpression(node);
+  const constructor = node?.type === "NewExpression" ? reportExpression(astNode(node.callee)) : undefined;
+  const constructorName = constructor?.type === "Identifier" ? String(constructor.name) : undefined;
+  const scope = node ? nativeErrors.get(node) : undefined;
+  if (node && constructorName && NATIVE_MESSAGE_ERRORS.has(constructorName) && scope && !scope.present.has(constructorName)) {
+    const message = astNodeArray(node.arguments)[0];
+    if (reportString(message)) return message;
+  }
+  return undefined;
+}
+
+/** Node's declared report/message slots, never actual, expected, error or option data. */
+function reportSlot(call: ReportCall, nativeErrors: WeakMap<AstNode, ReportScope>): Readonly<{ value: AstNode; kind: "prose" | "label" }> | undefined {
+  const callee = reportCallee(astNode(call.node.callee));
+  const binding = reportBinding(call.scope, call.root);
+  if (!callee?.static || !binding) return undefined;
+  const args = astNodeArray(call.node.arguments);
+  const spread = args.findIndex((argument) => argument.type === "SpreadElement");
+  const path = binding.namespace ? [...callee.members] : [binding.member ?? "default", ...callee.members];
+  let index: number | undefined;
+  if (binding.owner === "test") {
+    if (path[0] === "default") path[0] = "test";
+    if (path[0] === "test" && ["test", "it", "describe", "suite"].includes(path[1] ?? "")) path.shift();
+    if (["test", "it", "describe", "suite"].includes(path[0] ?? "") && (path.length === 1 || path.length === 2 && ["skip", "only", "todo"].includes(path[1]!))) index = 0;
+    return index !== undefined && (spread < 0 || spread > index) && reportString(args[index]) ? { value: args[index]!, kind: "label" } : undefined;
+  }
+  if (path[0] === "default" || path[0] === "strict") path[0] = "assert";
+  if (path[0] === "assert" && path[1] === "strict") path.splice(1, 1);
+  const method = path[0] === "assert" ? path.length === 1 ? "ok" : path.length === 2 ? path[1] : undefined : path.length === 1 ? path[0] : undefined;
+  if (method === "ok") index = 1;
+  else if (["equal", "notEqual", "deepEqual", "notDeepEqual", "strictEqual", "notStrictEqual", "deepStrictEqual", "notDeepStrictEqual", "partialDeepStrictEqual", "match", "doesNotMatch"].includes(method ?? "")) index = 2;
+  else if (method === "fail" && spread < 0) index = args.length === 1 ? 0 : args.length >= 3 && args.length <= 5 ? 2 : undefined;
+  else if ((method === "throws" || method === "rejects") && spread < 0) index = args.length === 2 && reportString(args[1]) ? 1 : args.length === 3 && !reportString(args[1]) ? 2 : undefined;
+  else if (method === "doesNotThrow" || method === "doesNotReject") index = args.length >= 2 && reportString(args[1]) ? 1 : args.length === 3 && spread < 0 ? 2 : undefined;
+  const message = index === undefined || spread >= 0 && spread <= index ? undefined : reportMessage(args[index], nativeErrors);
+  return message ? { value: message, kind: "prose" } : undefined;
+}
+
+function reportDataSuppressed(group: ReportData): boolean {
+  const visited: ReportData[] = [];
+  let result = false;
+  for (let current: ReportData | undefined = group; current; current = current.parent) {
+    if (current.suppressed !== undefined) { result = current.suppressed; break; }
+    visited.push(current);
+    const bound = reportBinding(current.call.scope, current.call.root) !== null;
+    if (current.inverse ? !bound : bound) { result = true; break; }
+  }
+  for (const current of visited) current.suppressed = result;
+  return result;
+}
+
+function reportPayloadSuppressed(group: ReportData): boolean {
+  const visited: ReportData[] = [];
+  let result = false;
+  for (let current: ReportData | undefined = group; current; current = current.parent) {
+    if (current.payloadSuppressed !== undefined) { result = current.payloadSuppressed; break; }
+    visited.push(current);
+    if (reportBinding(current.call.scope, current.call.root)?.owner === "assert") { result = true; break; }
+  }
+  for (const current of visited) current.payloadSuppressed = result;
+  return result;
 }
 
 /** Select literal fragments only. Interpolations and identifiers are not evaluated. */
@@ -186,20 +413,27 @@ export function codeWritingSpans(path: string, source: string, parsed: ParseResu
   if (parsed.errors?.length) throw parsed.errors[0];
   type Group = { kind: "prose" | "label"; inline: boolean; baseInline: boolean; unit: string; segment: number; first: boolean; seenWord: boolean };
   type JsxContext = Readonly<{ tag: string; attributes: ReadonlyMap<string, string | undefined>; group: Group }>;
-  type Context = Readonly<{ blocked: boolean; presentationOnly?: boolean; parentType?: string; jsx?: JsxContext; diagnosticPosition?: boolean; diagnosticObject?: boolean }>;
+  type Context = Readonly<{ blocked: boolean; presentationOnly?: boolean; parentType?: string; jsx?: JsxContext; diagnosticPosition?: boolean; diagnosticObject?: boolean;
+    scope: ReportScope; namespaceMembers?: ReportNamespace; namespaceExport?: ReportNamespace; scopeEstablished?: boolean; decoratorScope?: ReportScope | undefined; variableKind?: string; reportProtected?: boolean; reportData?: ReportData; translations?: ReportData }>;
   const contexts = new WeakMap<AstNode, Context>();
   const commandCache = new WeakMap<AstNode, boolean>();
   const excluded: Array<{ start: number; end: number }> = [];
   const commands = new Set<string>();
   const constructors = new Set<string>();
-  const spans: Array<WritingSpan & { offset: number }> = [];
+  const spans: Array<WritingSpan & { offset: number; reportData?: ReportData }> = [];
+  const moduleScope = reportScope(undefined, true);
+  const reportRoots = new Set<string>();
+  const reportCalls: ReportCall[] = [];
+  const nativeErrors = new WeakMap<AstNode, ReportScope>();
+  let activeReportData: ReportData | undefined;
   let nextGroup = 0;
-  const group = (kind: Group["kind"], inline: boolean, offset: number): Group => ({ kind, inline, baseInline: inline,
-    unit: `code-jsx:${path}:${offset}:${nextGroup++}`, segment: 0, first: true, seenWord: false });
+  const group = (kind: Group["kind"], inline: boolean, offset: number, origin = "jsx"): Group => ({ kind, inline, baseInline: inline,
+    unit: `code-${origin}:${path}:${offset}:${nextGroup++}`, segment: 0, first: true, seenWord: false });
   const boundary = (current: Group): void => { current.segment += 1; current.first = true; current.seenWord = false; current.inline = current.baseInline; };
   // Test helpers can construct messages outside a test callback. Their comments
   // remain authored prose, while fixture literals keep their original meaning.
   const fixtureSource = /(?:^|\/)(?:test|tests|__tests__|fixtures|__fixtures__|test-fixtures)(?:\/|$)|\.(?:test|spec)\.[cm]?[jt]sx?$/iu.test(path.replaceAll("\\", "/"));
+  const fixturePayload = /(?:^|\/)(?:fixtures|__fixtures__|test-fixtures)(?:\/|$)/iu.test(path.replaceAll("\\", "/"));
   const lineStarts = [0];
   for (const match of source.matchAll(/\r\n|[\r\n\u2028\u2029]/gu)) lineStarts.push(match.index + match[0].length);
   const physicalLine = (offset: number): number => {
@@ -224,6 +458,7 @@ export function codeWritingSpans(path: string, source: string, parsed: ParseResu
       const text = current ? rendered : rendered.trim();
       if (text) {
         spans.push({ line: physicalLine(physicalStart), text, kind, offset: physicalStart, decoded: true,
+          ...(activeReportData ? { reportData: activeReportData } : {}),
           ...(current ? { unit: `${current.unit}:${current.segment}` } : {}),
           ...(current ? current.first ? { sentenceStart: true } : {} : opener ? { sentenceStart: true } : {}) });
         if (current) { current.first = false; if (/\p{L}/u.test(text)) { current.seenWord = true; current.inline = true; } }
@@ -276,7 +511,7 @@ export function codeWritingSpans(path: string, source: string, parsed: ParseResu
   };
   const opaque = (current: Group, offset: number): void => {
     spans.push({ line: physicalLine(offset), text: "", kind: current.kind, unit: `${current.unit}:${current.segment}`,
-      opaque: true, decoded: true, offset });
+      opaque: true, decoded: true, offset, ...(activeReportData ? { reportData: activeReportData } : {}) });
     current.first = false; current.seenWord = true; current.inline = true;
   };
   const renderedExpression = (node: AstNode | undefined, current: Group): void => {
@@ -307,14 +542,95 @@ export function codeWritingSpans(path: string, source: string, parsed: ParseResu
   // This shallow import pre-scan is not another AST traversal. The native
   // walker below propagates context directly to each immediate child once.
   for (const node of astNodeArray(parsed.program.body)) {
-    if (node.type !== "ImportDeclaration" || String(astNode(node.source)?.value) !== "commander") continue;
+    if (node.type !== "ImportDeclaration" || node.importKind === "type") continue;
+    const source = String(astNode(node.source)?.value);
     for (const item of astNodeArray(node.specifiers)) {
-      if (name(astNode(item.imported)) === "Command") constructors.add(String(astNode(item.local)?.name));
-      if (name(astNode(item.imported)) === "program") commands.add(String(astNode(item.local)?.name));
+      if (item.importKind === "type") continue;
+      const local = name(astNode(item.local));
+      const imported = astNode(item.imported);
+      const member = imported?.type === "StringLiteral" ? String(imported.value) : name(imported);
+      if (source === "commander") {
+        if (member === "Command") constructors.add(String(local));
+        if (member === "program") commands.add(String(local));
+      }
+      if (local && (source === "node:test" || source === "node:assert/strict")) {
+        moduleScope.bindings.set(local, { owner: source === "node:test" ? "test" : "assert",
+          ...(item.type === "ImportNamespaceSpecifier" ? { namespace: true } : { member: member ?? "default" }) });
+        reportRoots.add(local);
+      } else if (local) moduleScope.bindings.set(local, null);
     }
   }
   walkAst(parsed, (node) => {
-    const inherited: Context = contexts.get(node) ?? { blocked: fixtureSource };
+    const inherited: Context = contexts.get(node) ?? { blocked: fixtureSource, scope: moduleScope };
+    let scope = inherited.scope;
+    const namespaceExport = inherited.namespaceExport ?? (node.type === "TSImportEqualsDeclaration" && node.isExport === true ? inherited.namespaceMembers : undefined);
+    let namespaceMembers: ReportNamespace | undefined;
+    let functionBody: AstNode | undefined;
+    let parameterScope = false;
+    if (reportRoots.size) {
+      if (["FunctionDeclaration", "ClassDeclaration", "TSEnumDeclaration", "TSDeclareFunction"].includes(node.type)
+        || node.type === "TSImportEqualsDeclaration" && node.importKind !== "type" && node.isTypeOnly !== true) {
+        for (const declared of bindingNames(astNode(node.id))) {
+          scope.bindings.set(declared, null);
+          namespaceExport?.exports.add(declared);
+        }
+      }
+      if (["FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression", "ObjectMethod", "ClassMethod", "ClassPrivateMethod"].includes(node.type)) {
+        scope = reportScope(scope, true);
+        parameterScope = true;
+        if (node.type === "FunctionExpression") for (const declared of bindingNames(astNode(node.id))) scope.bindings.set(declared, null);
+        for (const parameter of astNodeArray(node.params)) for (const declared of bindingNames(parameter.type === "TSParameterProperty" ? astNode(parameter.parameter) : parameter)) scope.bindings.set(declared, null);
+        functionBody = astNode(node.body);
+      } else if (node.type === "ClassDeclaration" || node.type === "ClassExpression") {
+        scope = reportScope(scope);
+        for (const declared of bindingNames(astNode(node.id))) scope.bindings.set(declared, null);
+      } else if (node.type === "StaticBlock") {
+        scope = reportScope(scope, true);
+      } else if (node.type === "TSModuleDeclaration") {
+        const shared = reportNamespace(scope, node, namespaceExport);
+        scope = reportScope(scope, true);
+        scope.namespaceContext = shared.context;
+        namespaceMembers = shared.namespace;
+      } else if (node.type === "TSEnumDeclaration") {
+        scope = reportScope(scope, true);
+        for (const member of astNodeArray(node.members ?? astNode(node.body)?.members)) {
+          const id = astNode(member.id);
+          const declared = id?.type === "StringLiteral" ? String(id.value) : name(id);
+          if (declared) scope.bindings.set(declared, null);
+        }
+      } else if (["BlockStatement", "TSModuleBlock", "CatchClause", "ForStatement", "ForOfStatement", "ForInStatement", "SwitchStatement"].includes(node.type) && !inherited.scopeEstablished) {
+        scope = reportScope(scope);
+        if (node.type === "CatchClause") for (const declared of bindingNames(astNode(node.param))) scope.bindings.set(declared, null);
+      }
+      if (node.type === "VariableDeclarator") for (const declared of bindingNames(astNode(node.id))) {
+        (inherited.variableKind === "var" ? scope.varScope ?? scope : scope).bindings.set(declared, null);
+        namespaceExport?.exports.add(declared);
+      }
+    }
+    let reportData = inherited.reportData;
+    let translations = inherited.translations;
+    let reportCall: ReportCall | undefined;
+    if (reportRoots.size && ["CallExpression", "OptionalCallExpression", "NewExpression"].includes(node.type)) {
+      const callee = reportCallee(astNode(node.callee));
+      const constructor = node.type === "NewExpression" ? reportExpression(astNode(node.callee)) : undefined;
+      if (constructor?.type === "Identifier" && NATIVE_MESSAGE_ERRORS.has(String(constructor.name))) {
+        scope.requests.add(String(constructor.name));
+        nativeErrors.set(node, scope);
+      }
+      if (callee && reportRoots.has(callee.root)) {
+        scope.requests.add(callee.root);
+        reportCall = { node, scope, root: callee.root, protected: true, ...(reportData ? { parentData: reportData } : {}) };
+        reportCalls.push(reportCall);
+        reportData = { call: reportCall, ...(reportData ? { parent: reportData } : {}) };
+      }
+      if (callee && (TRANSLATION_CALLS.has(callee.root) || callee.root === "i18n" || callee.root === "intl")) {
+        scope.requests.add(callee.root);
+        const translationCall = reportCall ?? { node, scope, root: callee.root, protected: true };
+        translations = { call: translationCall, inverse: true, ...(translations ? { parent: translations } : {}) };
+      }
+      if (reportCall && translations) reportCall.translations = translations;
+    }
+    activeReportData = reportData;
     let jsx = inherited.jsx;
     let literalElement = false;
     let nonEnglish = false;
@@ -350,15 +666,34 @@ export function codeWritingSpans(path: string, source: string, parsed: ParseResu
     const humanAttribute = attributeName !== undefined && (WRITING_MARKUP.textAttributes.has(attributeName)
       || (attributeName === "value" && jsx?.tag === "input" && WRITING_MARKUP.inputLabelTypes.has(jsx.attributes.get("type") ?? "")));
     const presentationOnly = inherited.presentationOnly === true && node.type !== "JSXElement" && node.type !== "JSXFragment";
+    const reportProtected = inherited.reportProtected === true || fixturePayload || literalElement || nonEnglish || presentationOnly;
+    if (reportCall) reportCall.protected = reportProtected;
     const diagnosticPosition = node.type === "ReturnStatement" || node.type === "ArrowFunctionExpression"
       || (node.type === "CallExpression" && /\.(?:addIssue|reportDiagnostic)$/u.test(callName(node) ?? ""))
       || (["TSAsExpression", "TSSatisfiesExpression", "ParenthesizedExpression"].includes(node.type) && inherited.diagnosticPosition === true);
     const childContext: Context = {
       blocked, presentationOnly: presentationOnly || renderedContainer || humanAttribute, parentType: node.type, ...(jsx ? { jsx } : {}),
+      scope, reportProtected, ...(reportData ? { reportData } : {}),
+      ...(namespaceMembers ? { namespaceMembers } : node.type === "TSModuleBlock" && inherited.namespaceMembers ? { namespaceMembers: inherited.namespaceMembers } : {}),
+      ...(parameterScope ? { decoratorScope: inherited.scope } : inherited.decoratorScope ? { decoratorScope: inherited.decoratorScope } : {}),
+      ...(translations ? { translations } : {}),
+      ...(node.type === "VariableDeclaration" ? { variableKind: String(node.kind) } : {}),
       ...(diagnosticPosition ? { diagnosticPosition: true } : {}),
       ...(node.type === "ObjectExpression" && inherited.diagnosticPosition ? { diagnosticObject: true } : {}),
     };
-    for (const child of astChildren(node)) contexts.set(child, childContext);
+    for (const child of astChildren(node)) {
+      // Export wrappers only forward a value mask to their declaration. A
+      // dotted namespace body is implicitly exported from its outer namespace.
+      const childNamespaceExport = node.type === "ExportNamedDeclaration" && child === astNode(node.declaration) ? inherited.namespaceMembers
+        : node.type === "VariableDeclaration" && child.type === "VariableDeclarator" ? namespaceExport
+        : node.type === "TSModuleDeclaration" && child.type === "TSModuleDeclaration" ? namespaceMembers : undefined;
+      const descendantContext = childNamespaceExport ? { ...childContext, namespaceExport: childNamespaceExport } : childContext;
+      const outerEvaluation = child.type === "Decorator" || (node.computed === true && child === astNode(node.key))
+        || node.type === "SwitchStatement" && child === astNode(node.discriminant);
+      contexts.set(child, child === functionBody ? { ...descendantContext, scope: child.type === "BlockStatement" ? reportScope(scope, true) : scope,
+        scopeEstablished: child.type === "BlockStatement", decoratorScope: undefined }
+        : outerEvaluation ? { ...descendantContext, scope: child.type === "Decorator" ? childContext.decoratorScope ?? inherited.scope : inherited.scope } : descendantContext);
+    }
     if (blocked || presentationOnly) return;
     if (node.type === "VariableDeclarator") {
       const init = astNode(node.init);
@@ -385,6 +720,17 @@ export function codeWritingSpans(path: string, source: string, parsed: ParseResu
       for (const part of callText(node, commands, constructors, commandCache)) emitLiteral(part, "prose");
     }
   });
+  // Resolve only after the one walk has seen lexical and hoisted declarations.
+  // Authenticated report slots cross test-data suppression, not literal/quote,
+  // translation, localized, or opaque-presentation boundaries.
+  activeReportData = undefined;
+  if (reportRoots.size) resolveReportScopes(moduleScope);
+  for (const call of reportCalls) {
+    if (call.protected || call.node.type === "NewExpression" || call.translations && reportDataSuppressed(call.translations)
+      || call.parentData && reportPayloadSuppressed(call.parentData)) continue;
+    const slot = reportSlot(call, nativeErrors);
+    if (slot) renderedExpression(slot.value, group(slot.kind, true, Number(slot.value.start), "node-report"));
+  }
   // Merge excluded elements once. Each ordered comment then advances one
   // cursor, including when code elements are nested inside quoted elements.
   excluded.sort((left, right) => left.start - right.start || right.end - left.end);
@@ -450,9 +796,10 @@ export function codeWritingSpans(path: string, source: string, parsed: ParseResu
   }
   const seen = new Set<string>();
   return spans.sort((left, right) => left.offset - right.offset).filter((span) => {
+    if (span.reportData && reportDataSuppressed(span.reportData)) return false;
     const key = canonicalJson([span.offset, span.line, span.text, span.kind, span.unit ?? null, span.opaque ?? null]);
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
-  }).map(({ offset: _offset, ...span }) => span);
+  }).map(({ offset: _offset, reportData: _reportData, ...span }) => span);
 }

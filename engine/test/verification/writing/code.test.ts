@@ -29,6 +29,329 @@ test("strict source parsing supports JS, TS, JSX, TSX and declarations", () => {
   assert.throws(() => parseWritingCode("generic.ts", "const value = <h1>Current status</h1>;"));
 });
 
+test("Recognizes import-bound test report titles", () => {
+  const source = [
+    'import report, { test as scenario, it as example, describe as group, suite as cases } from "node:test";',
+    'import * as specs from "node:test";',
+    'report("Default — report", () => {});',
+    'scenario("Alias — report", { skip: "Fixture — reason" }, () => { const values = ["Fixture — case"]; });',
+    'example.skip("Example — report", () => {});',
+    'group("Group — report", () => {});',
+    'cases.only("Suite — report", () => {});',
+    'specs.test.todo("Namespace — report", () => {});',
+    'specs["describe"]("Computed — report", () => {});',
+    'specs.run({ testNamePatterns: ["Fixture — selector"] });',
+    'specs[selector]("Fixture — dynamic selector", () => {});',
+  ].join("\n");
+  const parts = codeWritingSpans("engine/test/report.test.ts", source);
+  assert.deepEqual(parts.filter((part) => !part.opaque).map((part) => part.text), [
+    "Default — report", "Alias — report", "Example — report", "Group — report", "Suite — report", "Namespace — report", "Computed — report",
+  ]);
+  assert.ok(parts.every((part) => part.kind === "label" && part.decoded));
+});
+
+test("Keeps report template values opaque at physical source lines", () => {
+  const source = [
+    'import { test as scenario } from "node:test";',
+    'scenario(`Reports ${caseName}',
+    'with a physical continuation`, () => {});',
+  ].join("\n");
+  const parts = codeWritingSpans("engine/test/report.test.ts", source);
+  assert.ok(parts.some((part) => part.opaque && part.text === "" && part.line === 2));
+  assert.deepEqual(parts.filter((part) => !part.opaque).map(({ line, text }) => ({ line, text })), [
+    { line: 2, text: "Reports " }, { line: 3, text: "\nwith a physical continuation" },
+  ]);
+  assert.equal(new Set(parts.map((part) => part.unit)).size, 1);
+  assert.ok(parts.every((part) => !part.text.includes("caseName")));
+  assert.deepEqual(findingsForSpans(parts, writingMatcher({ names: [], filler: [] })), []);
+  for (const expression of ['"Load " + kind + " records"', '`Load plain records`']) {
+    const concatenated = codeWritingSpans("engine/test/report.test.ts", 'import report from "node:test"; report(' + expression + ', () => {});');
+    assert.equal(new Set(concatenated.map((part) => part.unit)).size, 1);
+    assert.deepEqual(findingsForSpans(concatenated, writingMatcher({ names: [], filler: [] })), []);
+    assert.ok(concatenated.every((part) => !part.text.includes("kind")));
+  }
+});
+
+test("Selects assertion messages without selecting compared values", () => {
+  const source = [
+    'import check, { strictEqual as same, ok as t } from "node:assert/strict";',
+    'import * as checks from "node:assert/strict";',
+    'check(true, "Callable — report");',
+    'check.ok(true, "Boolean — report");',
+    'same("Actual — fixture", "Expected — fixture", "Equality — report");',
+    'checks.match("Actual — fixture", /Fixture/, "Match — report");',
+    't(true, "Alias — report");',
+    'check.partialDeepStrictEqual({ message: "Actual — fixture" }, { message: "Expected — fixture" }, "Partial — report");',
+    'check.ifError(new Error("Fixture — error"));',
+  ].join("\n");
+  const parts = codeWritingSpans("engine/test/report.test.ts", source);
+  assert.deepEqual(parts.filter((part) => !part.opaque).map((part) => part.text), [
+    "Callable — report", "Boolean — report", "Equality — report", "Match — report", "Alias — report", "Partial — report",
+  ]);
+  assert.ok(parts.every((part) => part.kind === "prose" && part.decoded));
+});
+
+test("Uses the actual assertion overload message priority", () => {
+  const source = [
+    'import check from "node:assert/strict";',
+    'check.throws(() => {}, "Throws — report");',
+    'check.rejects(async () => {}, /Fixture/, "Rejects — report");',
+    'check.throws(() => {}, new Error("Fixture — expected error"));',
+    'check.throws(() => {}, "Fixture — invalid predicate", "Fixture — invalid third argument");',
+    'check.rejects(async () => {}, "Fixture — invalid predicate", "Fixture — invalid third argument");',
+    'check.doesNotThrow(() => {}, "Priority — report", "Fixture — ignored third argument");',
+    'check.doesNotReject(async () => {}, /Fixture/, "Promise — report");',
+    'check.doesNotReject(async () => {}, "Priority promise — report", "Fixture — ignored third argument");',
+    'check.throws(() => {}, SyntaxError, new Error("Thrown error — report"));',
+    'check.equal(new Error("Fixture — actual error"), new Error("Fixture — expected error"), new Error("Error — report"));',
+    'check.fail("Failure — report");',
+    'check.fail("Fixture — actual", "Fixture — expected");',
+    'check.fail("Fixture — actual", "Fixture — expected", "Legacy — report", "Fixture — operator", helper);',
+    'check.strictEqual(...caseValues, "Fixture — unstable slot", "Fixture — unknown slot");',
+  ].join("\n");
+  const parts = codeWritingSpans("engine/test/report.test.ts", source);
+  assert.deepEqual(parts.filter((part) => !part.opaque).map((part) => part.text), [
+    "Throws — report", "Rejects — report", "Priority — report", "Promise — report", "Priority promise — report", "Thrown error — report", "Error — report", "Failure — report", "Legacy — report",
+  ]);
+});
+
+test("Keeps nested assertion specimens inside outer assertion data", () => {
+  const source = [
+    'import { test as scenario } from "node:test";',
+    'import check from "node:assert/strict";',
+    'scenario("Outer — test report", () => {',
+    '  check.throws(() => check.fail("Fixture — nested failure"), { message: "Fixture — expected message" }, "Outer — assertion report");',
+    '  check.ok(true, "Body — assertion report");',
+    '});',
+  ].join("\n");
+  assert.deepEqual(codeWritingSpans("engine/test/report.test.ts", source).filter((part) => !part.opaque).map((part) => part.text), [
+    "Outer — test report", "Outer — assertion report", "Body — assertion report",
+  ]);
+});
+
+test("Respects lexical and hoisted shadows of imported reports", () => {
+  const source = [
+    'import { test as scenario } from "node:test";',
+    'import check from "node:assert/strict";',
+    'function parameters(scenario, check) { scenario("Fixture — parameter", () => {}); check.ok(true, "Fixture — parameter"); }',
+    'function hoisted() { check.ok(true, "Fixture — hoisted"); if (false) { var check; } }',
+    '{ scenario("Fixture — temporal binding", () => {}); let scenario; }',
+    'try {} catch ({ reason: check }) { check.ok(true, "Fixture — catch"); }',
+    'for (const scenario of cases) { scenario("Fixture — loop", () => {}); }',
+    'switch (kind) { case 0: scenario("Fixture — switch", () => {}); break; default: let scenario; }',
+    'function classes() { class check { method() { check.ok(true, "Fixture — class"); } } }',
+    'function destructured() { check.ok(true, "Fixture — destructured"); const { reader: check } = value; }',
+  ].join("\n");
+  assert.deepEqual(codeWritingSpans("engine/test/report.test.ts", source), []);
+});
+
+test("Separates parameter evaluation from hoisted body variables", () => {
+  const source = [
+    'import check from "node:assert/strict";',
+    'function reader(value = check.ok(true, "Parameter — report")) {',
+    '  check.ok(true, "Fixture — body shadow");',
+    '  var check;',
+    '}',
+    'class Reader { static { var check; check.ok(true, "Fixture — static block"); } }',
+    'check.ok(true, "Outer — report");',
+  ].join("\n");
+  assert.deepEqual(codeWritingSpans("engine/test/report.test.ts", source).filter((part) => !part.opaque).map((part) => part.text), ["Parameter — report", "Outer — report"]);
+});
+
+test("Preserves literal fixtures and protected presentation contexts", () => {
+  const fixture = 'import report from "node:test"; report("Fixture — title", () => {});';
+  assert.deepEqual(codeWritingSpans("engine/test/fixtures/external.ts", fixture), []);
+  const source = [
+    'import check from "node:assert/strict";',
+    'const view = <><code>{() => check.ok(true, "Fixture — code")}</code><q>{() => check.ok(true, "Fixture — quote")}</q></>;',
+    'translate(() => check.ok(true, "Fixture — translation"));',
+    'const localized = <span lang="fr">{() => check.ok(true, "Fixture — localized")}</span>;',
+  ].join("\n");
+  assert.deepEqual(codeWritingSpans("engine/test/report.test.tsx", source), []);
+  const typed = 'import type { test as scenario } from "node:test"; scenario("Fixture — type only", () => {});';
+  assert.deepEqual(codeWritingSpans("engine/test/report.test.ts", typed), []);
+});
+
+test("Recognizes authenticated aliases that resemble translation helpers", () => {
+  const source = [
+    'import t from "node:test";',
+    'import { ok as translate } from "node:assert/strict";',
+    't("Alias — test report", () => { translate(true, "Alias — message report"); });',
+    'function shadowed(t) { t(() => translate(true, "Fixture — translated payload")); }',
+  ].join("\n");
+  assert.deepEqual(codeWritingSpans("engine/test/report.test.ts", source).filter((part) => !part.opaque).map((part) => part.text), [
+    "Alias — test report", "Alias — message report",
+  ]);
+});
+
+test("Resolves nested report scopes without losing lexical shadows", () => {
+  const source = ['import check from "node:assert/strict";'];
+  for (let level = 0; level < 64; level += 1) {
+    source.push("{");
+    if (level === 32) source.push("let check;");
+    source.push('check.ok(true, "Nested — report");');
+  }
+  source.push("}".repeat(64), 'check.ok(true, "Outer — report");');
+  const text = source.join("\n");
+  const parsed = parseWritingCode("engine/test/report.test.ts", text);
+  const parts = codeWritingSpans("engine/test/report.test.ts", text, parsed);
+  assert.equal(parts.filter((part) => !part.opaque).length, 33);
+  assert.equal(parts.at(-1)!.text, "Outer — report");
+});
+
+test("Keeps proven report ordinals before trailing spreads", () => {
+  const source = [
+    'import report from "node:test";',
+    'import check from "node:assert/strict";',
+    'report("Getting Started", ...[() => {}]);',
+    'check.ok(value, "Authored — message", ...extras);',
+    'check.equal(actual, expected, "Compared — message", ...extras);',
+    'check.doesNotThrow(() => {}, "Priority — message", ...extras);',
+    'report(...setup, "Fixture — unstable title");',
+    'check.ok(...values, "Fixture — unstable message");',
+    'check.equal(actual, ...values, "Fixture — unstable message");',
+  ].join("\n");
+  const parts = codeWritingSpans("engine/test/report.test.ts", source);
+  assert.deepEqual(parts.filter((part) => !part.opaque).map((part) => part.text), [
+    "Getting Started", "Authored — message", "Compared — message", "Priority — message",
+  ]);
+  assert.ok(findingsForSpans(parts, writingMatcher({ names: [], filler: [] })).some((finding) => finding.line === 3 && finding.rule === "writing_sentence_case"));
+});
+
+test("Keeps arity-dependent spread specimens opaque", () => {
+  const source = [
+    'import check from "node:assert/strict";',
+    'check.fail("Fixture — possible message", ...rest);',
+    'check.fail(actual, expected, "Fixture — possible message", ...rest);',
+    'check.throws(fn, "Fixture — possible message", ...rest);',
+    'check.rejects(promise, "Fixture — possible message", ...rest);',
+  ].join("\n");
+  assert.deepEqual(codeWritingSpans("engine/test/report.test.ts", source), []);
+});
+
+test("Protects custom imported and shadowed constructor payloads", () => {
+  const source = [
+    'import check from "node:assert/strict";',
+    'class StatusError extends Error { constructor(code) { super("Request failed"); this.code = code; } }',
+    'check.fail(new StatusError("Stored Fixture Bytes"));',
+    'function shadowed(Error) { check.fail(new Error("Fixture — local payload")); }',
+    'check.fail(new AggregateError(["Fixture — error data"], "Fixture — different signature"));',
+  ].join("\n");
+  assert.deepEqual(codeWritingSpans("engine/test/report.test.ts", source), []);
+  const imported = 'import check from "node:assert/strict"; import Error from "./status-error.ts"; check.fail(new Error("Fixture — imported payload"));';
+  assert.deepEqual(codeWritingSpans("engine/test/report.test.ts", imported), []);
+});
+
+test("Retains known native constructor messages through transparent wrappers", () => {
+  const source = [
+    'import check from "node:assert/strict";',
+    'check.fail(new Error("Native — report"));',
+    'check.fail((new TypeError("Wrapped — report")) as Error);',
+    'check.fail((new RangeError("Satisfied — report")) satisfies Error);',
+    'check.fail((new URIError("Present — report"))!);',
+    'check.throws(fn, new Error("Fixture — error filter"), "Outer — report");',
+  ].join("\n");
+  assert.deepEqual(codeWritingSpans("engine/test/report.test.ts", source).filter((part) => !part.opaque).map((part) => part.text), [
+    "Native — report", "Wrapped — report", "Satisfied — report", "Present — report", "Outer — report",
+  ]);
+});
+
+test("Evaluates computed method keys outside parameter scopes", () => {
+  const source = [
+    'import check from "node:assert/strict";',
+    'const object = { [check.ok(true, "Object key — report")](check) { check.ok(true, "Fixture — parameter"); } };',
+    'class Reader { [check.ok(true, "Class key — report")](check) { check.ok(true, "Fixture — parameter"); } }',
+  ].join("\n");
+  assert.deepEqual(codeWritingSpans("engine/test/report.test.ts", source).filter((part) => !part.opaque).map((part) => part.text), [
+    "Object key — report", "Class key — report",
+  ]);
+});
+
+test("Isolates namespace enum and import-equals value bindings", () => {
+  const source = [
+    'import check from "node:assert/strict";',
+    'namespace Inner { const check = { ok(...values: unknown[]) {} }; check.ok(true, "Fixture — namespace"); }',
+    'namespace Local { export function check() {} export namespace check { export function equal(...values: unknown[]) {} } }',
+    'namespace Imported { import check = Local.check; check.equal(actual, expected, "Fixture — alias"); }',
+    'namespace Enumerated { enum check { code = 1 } namespace check { export function equal(...values: unknown[]) {} } check.equal(actual, expected, "Fixture — enum"); }',
+    'check.ok(true, "Outside — report");',
+  ].join("\n");
+  assert.deepEqual(codeWritingSpans("engine/test/report.test.ts", source).filter((part) => !part.opaque).map((part) => part.text), ["Outside — report"]);
+});
+
+test("Shares exported value masks across merged namespaces in either order", () => {
+  for (const declarations of [
+    ['namespace Inner { export const check = { ok(...values: unknown[]) {} }; }', 'namespace Inner { check.ok(true, "Fixture — merged export"); }'],
+    ['namespace Inner { check.ok(true, "Fixture — later export"); }', 'namespace Inner { export const check = { ok(...values: unknown[]) {} }; }'],
+  ]) {
+    const source = ['import check from "node:assert/strict";', ...declarations, 'check.ok(true, "Outside — report");'].join("\n");
+    assert.deepEqual(codeWritingSpans("engine/test/report.test.ts", source).filter((part) => !part.opaque).map((part) => part.text), ["Outside — report"]);
+  }
+});
+
+test("Keeps private namespace members local and distinct owners separate", () => {
+  const source = [
+    'import check from "node:assert/strict";',
+    'namespace Inner { const check = { ok(...values: unknown[]) {} }; check.ok(true, "Fixture — private member"); }',
+    'namespace Inner { check.ok(true, "Sibling — report"); }',
+    'namespace Left { namespace Same { export const check = { ok(...values: unknown[]) {} }; } namespace Same { check.ok(true, "Fixture — left export"); } }',
+    'namespace Right { namespace Same { check.ok(true, "Distinct owner — report"); } }',
+    'namespace Open { check.ok(true, "Unshadowed — report"); }',
+    'check.ok(true, "Outside — report");',
+  ].join("\n");
+  assert.deepEqual(codeWritingSpans("engine/test/report.test.ts", source).filter((part) => !part.opaque).map((part) => part.text), [
+    "Sibling — report", "Distinct owner — report", "Unshadowed — report", "Outside — report",
+  ]);
+});
+
+test("Joins nested exported and dotted namespace members", () => {
+  for (const declarations of [
+    [
+      'namespace Outer { export namespace Inner { export const check = { ok(...values: unknown[]) {} }; } }',
+      'namespace Outer { export namespace Inner { check.ok(true, "Fixture — nested export"); } }',
+      'namespace Outer.Inner { check.ok(true, "Fixture — dotted export"); }',
+    ],
+    [
+      'namespace Outer.Inner { check.ok(true, "Fixture — later nested export"); }',
+      'namespace Outer { export namespace Inner { export const check = { ok(...values: unknown[]) {} }; } }',
+    ],
+  ]) {
+    const source = ['import check from "node:assert/strict";', ...declarations, 'check.ok(true, "Outside — report");'].join("\n");
+    assert.deepEqual(codeWritingSpans("engine/test/report.test.ts", source).filter((part) => !part.opaque).map((part) => part.text), ["Outside — report"]);
+  }
+  const local = [
+    'import check from "node:assert/strict";',
+    'namespace Outer { const check = { ok(...values: unknown[]) {} }; export namespace Inner { check.ok(true, "Fixture — enclosing private member"); } }',
+    'namespace Outer { export namespace Inner { check.ok(true, "Sibling nested — report"); } }',
+  ].join("\n");
+  assert.deepEqual(codeWritingSpans("engine/test/report.test.ts", local).filter((part) => !part.opaque).map((part) => part.text), ["Sibling nested — report"]);
+});
+
+test("Shares only exported runtime value names across declarations", () => {
+  const source = [
+    'import check from "node:assert/strict";',
+    'namespace Destructured { export const { check } = fixture; } namespace Destructured { check.ok(true, "Fixture — destructured export"); }',
+    'namespace Functions { export function check() {} } namespace Functions { check.ok(true, "Fixture — function export"); }',
+    'namespace Classes { export class check {} } namespace Classes { check.ok(true, "Fixture — class export"); }',
+    'namespace Enums { export enum check { code = 1 } } namespace Enums { check.ok(true, "Fixture — enum export"); }',
+    'namespace Local { export const check = fixture; } namespace Aliases { export import check = Local.check; } namespace Aliases { check.ok(true, "Fixture — import alias"); }',
+    'namespace Typed { export type check = unknown; export interface Error { code: string; } }',
+    'namespace Typed { check.ok(true, "Type-only — report"); check.fail(new Error("Native constructor — report")); }',
+  ].join("\n");
+  assert.deepEqual(codeWritingSpans("engine/test/report.test.ts", source).filter((part) => !part.opaque).map((part) => part.text), [
+    "Type-only — report", "Native constructor — report",
+  ]);
+});
+
+test("Preserves empty ambient module identities beside native reports", () => {
+  const source = [
+    'import check from "node:assert/strict";',
+    'declare module "" {}',
+    'check.ok(true, "Outside — report");',
+  ].join("\n");
+  assert.deepEqual(codeWritingSpans("engine/test/report.test.ts", source).filter((part) => !part.opaque).map((part) => part.text), ["Outside — report"]);
+});
+
 test("visible JSX and explicit attributes preserve physical lines and raw entities", () => {
   const source = [
     "const view = <section>",
