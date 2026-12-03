@@ -40,16 +40,16 @@ A claim whose check is red is struck out on the [live claims page](https://bridl
 | I want to | Go to |
 |---|---|
 | Help test, review, or improve the floor | [How to help][site:floor/help/] · [CONTRIBUTING.md](CONTRIBUTING.md) |
-| Build on the harness | [Building on the harness](docs/extending.md) · [Architecture][docs:architecture/] |
+| Build on the harness | [Building on the harness](docs/extending.md) · [Architecture][site:architecture/] |
 | See where the work is going | [Build roadmap][site:floor/roadmap/] |
 | Verify a claim | [Floor evidence][site:floor/evidence/] · [Status][site:floor/status/] |
-| Use the product | [Product repository][product:] · [Product docs][docs:] |
+| Use the product | [Product repository][product:] · [Preview releases][product:releases] |
 
-## The site is a floor, not a product mirror
+## Development documentation
 
-The [testing site][site:] starts with a **contributor hub**, not a copy of the product home. The complete product documentation is still mirrored on the site, with a [product documentation entry point][site:product/]. The product home remains at [the site][site:].
+The [development site][site:] publishes the guides maintained in this repository. The [contributor hub][site:contribute/] explains where to propose a change. The [product repository][product:] links to the preview and its documentation.
 
-The [development floor][site:floor/] is part of that site. It carries a generated test atlas, a public status snapshot, the promotion contract, the build roadmap, the contribution guide, and the evidence commands. The mirror is assembled from the public product docs at build time. It is not a second copy in Git.
+The [development floor][site:floor/] carries a generated test atlas, a public status snapshot, the promotion contract, the build roadmap, and the evidence commands. The product's documentation sync copies shared guides from this repository and preserves product-specific pages.
 
 The floor site is a record, not a hosted test service. It does not run suites, hold a token in your browser, or turn an unknown into a pass.
 
@@ -76,7 +76,7 @@ The product repository is a **curated projection**: it contains what a user need
 - the test and design record can be inspected without pretending it is a stable SDK;
 - private fixtures and evidence are not published just to make a badge green.
 
-The projection is described in `promotion/main-to-product.json`: the `product` branch of this repository is computed from `main` by it.
+The [promotion profile](promotion/main-to-product.json) defines the private projection from `main` to `product`. The public product repository publishes its [tagged previews][product:releases] from its own `main` branch.
 
 ## Roadmap
 
@@ -234,9 +234,9 @@ Model invocation, repository mutation, process execution, and network egress are
 | [docs/decisions/](docs/decisions/) | The decision records, one per rule, with a generated index |
 | [docs/floor/](docs/floor/) | Source pages for the generated development-floor site |
 | [docs/design/](docs/design/) | Selected cockpit, performance, and structure essays |
-| [The product's architecture pages][docs:architecture/] | Architecture and migration design records |
+| [Architecture][site:architecture/] | Architecture and migration design records |
 
-The public product docs live at [the documentation][docs:] once the site is published.
+The [reading map][site:reading-map/] lists the public guides.
 
 ## Status
 
@@ -259,18 +259,19 @@ AGPL-3.0-only. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_N
 **Every run, recorded. Every tool, governed.** But not yet ready for your production code.
 
 <!-- BEGIN GENERATED: repository links, from the repository identity (harness sync; engine/src/workflow/forge/repository-identity.ts) -->
-[docs:]: https://bridlewise.llm4people.dev/docs/
-[docs:architecture/]: https://bridlewise.llm4people.dev/docs/architecture/
 [product:]: https://github.com/LLM-4-People/bridlewise
+[product:releases]: https://github.com/LLM-4-People/bridlewise/releases
 [repo:actions/workflows/ci.yml]: https://github.com/LLM-4-People/bridlewise-testing/actions/workflows/ci.yml
 [repo:actions/workflows/ci.yml/badge.svg?branch=main]: https://github.com/LLM-4-People/bridlewise-testing/actions/workflows/ci.yml/badge.svg?branch=main
 [repo:actions/workflows/secret-scan.yml]: https://github.com/LLM-4-People/bridlewise-testing/actions/workflows/secret-scan.yml
 [repo:actions/workflows/secret-scan.yml/badge.svg?branch=main]: https://github.com/LLM-4-People/bridlewise-testing/actions/workflows/secret-scan.yml/badge.svg?branch=main
 [site:]: https://bridlewise.llm4people.dev/
+[site:architecture/]: https://bridlewise.llm4people.dev/architecture/
+[site:contribute/]: https://bridlewise.llm4people.dev/contribute/
 [site:floor/]: https://bridlewise.llm4people.dev/floor/
 [site:floor/evidence/]: https://bridlewise.llm4people.dev/floor/evidence/
 [site:floor/help/]: https://bridlewise.llm4people.dev/floor/help/
 [site:floor/roadmap/]: https://bridlewise.llm4people.dev/floor/roadmap/
 [site:floor/status/]: https://bridlewise.llm4people.dev/floor/status/
-[site:product/]: https://bridlewise.llm4people.dev/product/
+[site:reading-map/]: https://bridlewise.llm4people.dev/reading-map/
 <!-- END GENERATED: repository links -->
