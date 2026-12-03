@@ -111,7 +111,6 @@ export const WRITING_CONFIG: WritingPolicy = {
     "POSIX",
     "PR",
     "PRs",
-    "Pages",
     "Playwright",
     "PostgreSQL",
     "PowerShell",

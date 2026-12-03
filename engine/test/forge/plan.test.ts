@@ -131,7 +131,13 @@ test("established names reach runtime labels and visible Markdown labels", () =>
   const labels = [
     "Why not a VS Code extension?",
     "I understand this is a developer preview with no support SLA.",
-    "Publish with Pages",
+    "Publish with GitHub Pages",
+    "Count the pages",
+    "Print the pages",
+    "Deploy to GitHub Pages",
+    "Resolve the recorded demo and its GitHub Pages mount",
+    "Configure GitHub Pages",
+    "Upload GitHub Pages artifact",
     "Use IBM Plex Sans",
     "Use IBM Plex Mono",
     "Use Chat Completions",
@@ -151,6 +157,7 @@ test("established names preserve ordinary title case and wrong spelling findings
   for (const text of [
     "Why Not a VS Code Extension?", "Use Vs Code", "Use VS code", "Use SLAS", "Use PAGES",
     "Use IBM Plex sans", "Use OpenAI Chat completions", "Use The Feature", "Use Pages Settings",
+    "Count the Pages", "Print the Pages",
   ]) {
     assert.deepEqual(lintAuthoredLabel(text).map(finding => finding.rule), ["writing_sentence_case"], text);
     assert.deepEqual(lintAuthoredText(text, "label").map(finding => finding.rule), ["writing_sentence_case"], text);
