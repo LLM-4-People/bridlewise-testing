@@ -61,3 +61,12 @@ export const USER_FOLDER_BOOT_VARIABLES: readonly string[] = Object.freeze([...n
   ...[ROOT_POLICY.selfProtection.keyHome, ROOT_POLICY.workflow.evidenceStore].flatMap((home) => [home.environmentVariable, home.baseVariable]),
   ROOT_POLICY.filesystemInfrastructure.userCacheHome.baseVariable,
 ])]);
+
+/** The ordered temporary-directory environment names, shared by selection and child projection. */
+export const TEMPORARY_DIRECTORY_VARIABLES: readonly string[] = Object.freeze(["TMPDIR", "TMP", "TEMP"]);
+
+/** Explicit nonempty temporary roots in platform precedence order; no location is created here. */
+export function configuredTemporaryDirectories(): readonly string[] {
+  return TEMPORARY_DIRECTORY_VARIABLES.map((name) => process.env[name])
+    .filter((value): value is string => value !== undefined && value.length > 0);
+}

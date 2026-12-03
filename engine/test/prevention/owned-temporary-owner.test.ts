@@ -110,7 +110,8 @@ test("a sweep never fails its caller: an abandoned temporary it cannot remove is
   // A dead owner's folder holding a subtree this user cannot empty (chmod 500):
   // the next creation in the same parent must still succeed.
   const parent = createTempDir("owned-temporary-unremovable-");
-  const abandoned = join(parent, "probe-99999999-1-00aa");
+  const nonce = "a".repeat(ROOT_POLICY.filesystemInfrastructure.privateState.temporaryRandomBytes * 2);
+  const abandoned = join(parent, `probe-99999999-1-${nonce}`);
   mkdirSync(join(abandoned, "locked"), { recursive: true });
   writeFileSync(join(abandoned, "locked", "file"), "x");
   chmodSync(join(abandoned, "locked"), 0o500);
@@ -148,6 +149,60 @@ test("an owned temporary directory DIES WITH ITS PROCESS: removed at exit when n
   assert.equal(existsSync(killed!), true, "a killed process cannot remove anything: its directory is left for the sweep");
   createOwnedTemporaryDirectory(parent, "life-");
   assert.equal(existsSync(killed!), false, "the next creation under the parent swept the killed owner's directory");
+});
+
+test("intentional retained directories outlive exit and both sweeps; ordinary names keep their exact owner shape", () => {
+  const parent = createTempDir("owned-temporary-retained-");
+  const owner = new URL("../../src/filesystem/private-state.ts", import.meta.url).href;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import {createOwnedTemporaryDirectory} from ${JSON.stringify(owner)};
+    console.log(createOwnedTemporaryDirectory(${JSON.stringify(parent)}, 'retained-', {retainOnExit:true}));
+  `], { encoding: "utf8", timeout: 60_000 });
+  assert.equal(child.status, 0, child.stderr);
+  const kept = child.stdout.trim();
+  assert.ok(existsSync(kept));
+  const identity = ownedTemporaryOwnerOf(kept.slice(parent.length + 1));
+  assert.equal(identity?.retained, true);
+  assert.equal(identity?.kind, null);
+  assert.deepEqual(sweepAbandonedTemporaries(parent, "retained-"), []);
+  assert.deepEqual(sweepAbandonedTemporaries(parent), []);
+  assert.deepEqual(abandonedSiblingTemporaries(parent), []);
+  assert.ok(existsSync(kept));
+});
+
+test("prefix and global sweeps use one exact nonce and namespace parse, preserving malformed or retained names", () => {
+  const parent = createTempDir("owned-temporary-canonical-parse-");
+  const nonce = "a".repeat(ROOT_POLICY.filesystemInfrastructure.privateState.temporaryRandomBytes * 2);
+  const matching = `probe-99999999-1-${nonce}`;
+  const otherPrefix = `probe-other-99999999-1-${nonce}`;
+  const preserved = [
+    "probe-99999999-1-abc", `probe-99999999-1-${nonce}a`,
+    `probe-99999999-x-${nonce}`, `probe-99999999-1-${nonce.toUpperCase()}`,
+    `${matching}.retained`,
+  ];
+  for (const name of [matching, otherPrefix, ...preserved]) mkdirSync(join(parent, name));
+  assert.deepEqual(sweepAbandonedTemporaries(parent, "probe-"), [matching]);
+  assert.ok(existsSync(join(parent, otherPrefix)), "a neighbouring namespace was reclaimed");
+  assert.deepEqual(sweepAbandonedTemporaries(parent), [otherPrefix]);
+  for (const name of preserved) assert.ok(existsSync(join(parent, name)), `${name} was reclaimed`);
+  for (const prefix of ["bare", "", "../escape-", "null\0name-"]) {
+    assert.throws(() => createOwnedTemporaryDirectory(parent, prefix), { code: "temporary_prefix_invalid" });
+  }
+});
+
+test("owned namespaces and sibling targets preserve native POSIX names instead of imposing identifier grammar", () => {
+  const parent = createTempDir("owned-temporary-native-names-");
+  for (const prefix of ["space data-", "βeta-", "line\nbreak-", "back\\slash-"]) {
+    const path = createOwnedTemporaryDirectory(parent, prefix);
+    const name = path.slice(parent.length + 1);
+    assert.ok(name.startsWith(prefix));
+    assert.ok(isOwnedTemporaryLive(name), `${JSON.stringify(name)} lost its real owner`);
+  }
+  for (const target of ["space data.txt", "βeta.txt", "line\nbreak.txt", "back\\slash.txt"]) {
+    const name = ownedSiblingTemporaryName(target, "write");
+    assert.ok(isOwnedSiblingTemporary(name, "write"), JSON.stringify(name));
+    assert.ok(isOwnedTemporaryLive(name), `${JSON.stringify(name)} lost its real owner`);
+  }
 });
 
 test("the end-of-run sweep (no prefix) removes every DEAD owner's owned temporary, of any prefix, and nothing else", () => {

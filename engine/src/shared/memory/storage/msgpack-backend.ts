@@ -7,6 +7,8 @@
 // deps). The format spec: https://github.com/msgpack/msgpack/blob/master/spec.md
 
 import { writeFileSync, readFileSync, existsSync } from "node:fs";
+import { admitPrivateStorageFile } from "../../../filesystem/temporary-root.ts";
+import { PRIVATE_STATE_FILE_MODE } from "../../../filesystem/private-state.ts";
 import type { MemoryEntry } from "../memory-entry.ts";
 import { debugLog } from "../../debug/debug-system.ts";
 import type { BackendStorageOptions, MemoryStoragePort } from "./backend.ts";
@@ -137,7 +139,7 @@ function decMap(st: { pos: number; buf: Buffer }, len: number): Record<string, u
 // --- Storage backend -----------------------------------------------------
 
 export function createMsgpackStorage(options: BackendStorageOptions): MemoryStoragePort {
-  const { path } = options;
+  const path = admitPrivateStorageFile(options.path);
   let bytes = 0;
   let ops = 0;
   return {
@@ -145,12 +147,13 @@ export function createMsgpackStorage(options: BackendStorageOptions): MemoryStor
     flush(entries) {
       const wire = entries.map(toWire);
       const buf = encodeMsgpack(wire);
-      writeFileSync(path, buf);
+      writeFileSync(admitPrivateStorageFile(path), buf, { mode: PRIVATE_STATE_FILE_MODE });
       bytes += buf.byteLength;
       ops += 1;
     },
     append(_entry) { /* snapshot-only */ },
     load() {
+      admitPrivateStorageFile(path);
       if (!existsSync(path)) return [];
       const buf = readFileSync(path);
       const arr = decodeMsgpack(buf) as WireRecord[];

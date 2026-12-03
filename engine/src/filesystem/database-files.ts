@@ -118,6 +118,12 @@ export function databaseFamily(dbPath: string): Readonly<{ folder: string; prefi
   return Object.freeze({ folder: dirname(absolute), prefixes: Object.freeze([basename(absolute), LEGACY_KEY_BASENAME]) });
 }
 
+/** SQLite's live auxiliary files, named by the same database-family owner. */
+export function sqliteCompanionPaths(dbPath: string): readonly string[] {
+  const absolute = resolve(dbPath);
+  return ["-journal", "-wal", "-shm"].map((suffix) => `${absolute}${suffix}`);
+}
+
 /** The first bytes of every SQLite 3 database file. */
 const SQLITE_HEADER = "SQLite format 3\u0000";
 
