@@ -940,6 +940,13 @@ const BODILESS_STATUSES: ReadonlySet<number> = new Set([204, 205, 304]);
  */
 const NETWORK_FAILURE_CODES = /^(?:E(?:CONN\w+|HOSTUNREACH|NETUNREACH|NETDOWN|AI_\w+|PIPE|TIMEDOUT|NOTFOUND)|UND_ERR_(?:SOCKET|CONNECT_TIMEOUT|CLOSED|DESTROYED))$/u;
 
+const transportFailures = new WeakSet<Error>();
+
+/** Whether the outbound dispatcher classified this error as a network failure. */
+export function isOutboundTransportFailure(error: unknown): boolean {
+  return error instanceof Error && transportFailures.has(error);
+}
+
 /**
  * A failure of the network (a refused connection, a reset, a closed socket):
  * the caller's retry decides. It carries the platform's code and says
@@ -952,6 +959,7 @@ function transportFailure(error: unknown, signal: AbortSignal): unknown {
   const code = (error as { code?: unknown }).code;
   if (typeof code !== "string" || !NETWORK_FAILURE_CODES.test(code)) return error;
   const failure = new Error(`network request failed (${code}): ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  transportFailures.add(failure);
   return Object.assign(failure, { code });
 }
 
