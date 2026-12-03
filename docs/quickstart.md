@@ -5,6 +5,9 @@ description: "Install Bridlewise from source, start the loopback server, create 
 permalink: /quickstart/
 ---
 
+{% assign development_repo = site.testing_url | default: site.repository_url %}
+{% assign product_repo = site.product_repository_url | default: site.repository_url %}
+
 # Quickstart
 
 This gets a **developer preview** running from source on a disposable copy of a repository. It is not an installation guide for a supported product.
@@ -39,10 +42,10 @@ your GitHub plan's included quota; it is not a free hosted deployment.
 
 ## Install
 
-From the repository root:
+Clone the [product repository]({{ product_repo }}) into a directory named `bridlewise`:
 
 ```bash
-git clone {{ site.repository_url }}.git
+git clone {{ product_repo }}.git bridlewise
 cd bridlewise
 
 npm ci
@@ -179,7 +182,7 @@ npm run typecheck
 (cd engine && npm run typecheck)
 ```
 
-The product tree exposes type checks, not the full prevention suite. The complete test inventory, benchmarks, and verification tooling live on [`main`]({{ site.repository_url }}). The engine's `preflight` is an integrity receipt:
+The product tree exposes type checks, not the full prevention suite. The complete test inventory, benchmarks, and verification tooling live in the [development repository]({{ development_repo }}). The engine's `preflight` is an integrity receipt:
 
 ```bash
 (cd engine && node src/cli.ts preflight)
@@ -192,4 +195,4 @@ It reports `harnessReady: false` while the governance gate is open. That is the 
 - [Architecture]({{ '/architecture/' | relative_url }}) — how the pieces fit and where the trust boundary is.
 - [Security and limits]({{ '/security/' | relative_url }}) — what is protected, what is not, and how to report a vulnerability.
 - [Design]({{ '/design/' | relative_url }}) — the cockpit's surfaces, tokens, and accessibility rules.
-- [FAQ]({{ '/faq/' | relative_url }}) — readiness, providers, licensing, and the `main` and `product` branches.
+- [FAQ]({{ '/faq/' | relative_url }}) — readiness, providers, licensing, and the development and product repositories.

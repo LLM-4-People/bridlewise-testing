@@ -110,7 +110,7 @@ This page shows the last generated snapshot of the floor and its promotion pair.
 
 ## Fields
 
-The snapshot is a versioned JSON document. The page accepts `bridlewise-floor-status/v1` and rejects an unknown schema instead of guessing. The public snapshot carries no local paths, host names, tokens, or environment values.
+The snapshot is a versioned JSON document. The page accepts `bridlewise-floor-status/v1` and rejects an unknown schema instead of guessing. The public snapshot carries no local paths, host names, tokens, or environment values. Its `product` fields describe the projection ref the generator queried. To find a public checkout or release, use the [product repository]({{ site.product_repository_url }}) and its [releases]({{ site.product_repository_url }}/releases).
 
 | Field | Type | Meaning | Unknown or empty behavior |
 |---|---|---|---|
@@ -120,9 +120,9 @@ The snapshot is a versioned JSON document. The page accepts `bridlewise-floor-st
 | `source.ref` | string | The source ref, `refs/heads/main`. | Missing means unknown. |
 | `source.commit` | string or null | The source commit in the snapshot. | `null` means unknown, not current. |
 | `source.committedAt` | ISO 8601 string or null | The source commit time. | `null` means unknown. |
-| `product.repository` | string | The repository whose product branch the snapshot read (the same repository). | Missing means unknown. |
-| `product.ref` | string | The product branch, `refs/heads/product`. | Missing means unknown. |
-| `product.commit` | string or null | The product branch's tip in the snapshot. | `null` means unknown or no promotion yet, not current. |
+| `product.repository` | string | The repository queried for the configured projection target. | Missing means unknown. |
+| `product.ref` | string | The configured projection target, `refs/heads/product`. | Missing means unknown. |
+| `product.commit` | string or null | The recorded tip of the projection target. | `null` means unknown or no promotion yet, not current. |
 | `product.committedAt` | ISO 8601 string or null | The product commit time. | `null` means unknown. |
 | `promotion.profile` | string | The profile name that produced the state. | Missing means unknown. |
 | `promotion.state` | enum | `ready`, `blocked`, or `unknown`. | An unrecognized value renders `unknown`. |

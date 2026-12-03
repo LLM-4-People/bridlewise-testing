@@ -14,10 +14,10 @@ permalink: /testing/
 
 | Layer | Where | What it proves | Fresh-clone status |
 |---|---|---|---|
-| Public smoke tests | `main` and the `product` projection | The shipped CLI launcher, the typed refusal surface, the preflight receipt, the secret scanner, the safety warning and docs | Green with `npm run test:public` |
-| Development floor | `main` | Prevention guards, server/cockpit unit tests, engine domain tests, performance and E2E suites | CI runs typechecks and the public smoke suite; the full suite has prerequisites below |
+| Public smoke tests | Both public repositories | The shipped CLI launcher, the typed refusal surface, the preflight receipt, the secret scanner, the safety warning and docs | Green with `npm run test:public` |
+| Development floor | [Development repository]({{ site.repository_url }}) | Prevention guards, server/cockpit unit tests, engine domain tests, performance and E2E suites | CI runs typechecks and the public smoke suite; the full suite has prerequisites below |
 
-The `product` branch intentionally carries no large test tree. Publishing a test inventory without its fixtures and frozen records would create a false impression of coverage. The development floor stays on `main`, public, so the machinery can be inspected.
+The [product repository]({{ site.product_repository_url }}) carries the public smoke tests. The full test tree lives in development. Publishing a test inventory without its fixtures and frozen records would create a false impression of coverage. The development repository publishes its test sources on `main`.
 
 ## Public smoke tests
 
@@ -45,7 +45,7 @@ npm run verify:public   # typecheck + secret scan + public tests
 ## Development-floor setup
 
 ```bash
-git clone {{ site.repository_url }}.git
+git clone {{ site.repository_url }}.git bridlewise
 cd bridlewise
 npm ci
 npm --prefix engine ci

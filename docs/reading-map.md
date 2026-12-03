@@ -5,6 +5,10 @@ description: "Five ways into Bridlewise, from ninety seconds to a security revie
 permalink: /reading-map/
 ---
 
+{% assign development_repo = site.testing_url | default: site.repository_url %}
+{% assign product_repo = site.product_repository_url | default: site.repository_url %}
+{% assign preview_repo = site.preview_repository_url | default: site.repository_url %}
+
 # Choose your own audit
 
 Not every visitor needs the same depth. Pick a path, follow four to six links, and leave with a conclusion you can defend. None of these paths is a substitute for an independent audit; they are ways to read the record honestly.
@@ -22,7 +26,7 @@ Not every visitor needs the same depth. Pick a path, follow four to six links, a
 1. [The landing page]({{ '/' | relative_url }}) — the warning, the cockpit, and the run-record idea in one screen.
 2. [The interactive run]({{ '/run/' | relative_url }}) — a synthetic record of a run, not a live model call.
 3. [Security and limits]({{ '/security/' | relative_url }}) — the short version, including what is not protected.
-4. [The preview release]({{ site.repository_url }}/releases/tag/v0.0.3-preview) — what actually ships: source, cockpit, engine bundle, checksums, no installer.
+4. [The preview release]({{ preview_repo }}/releases/tag/v0.0.3-preview) — what actually ships: source, cockpit, engine bundle, checksums, no installer.
 
 **You should conclude:** this is a local-first coding cockpit that records a run as a causal stream; it is a developer preview, pre-admission, unaudited, and not for sensitive code. The release is an inspection artifact, not a deployment.
 
@@ -61,14 +65,14 @@ Not every visitor needs the same depth. Pick a path, follow four to six links, a
 
 ## A contribution: the change
 
-1. [CONTRIBUTING.md](../CONTRIBUTING.md) — setup, checks, and the evidence bar.
-2. [The development floor]({{ site.repository_url }}) — where the larger suites, benchmarks, and decisions live.
+1. [CONTRIBUTING.md]({{ development_repo }}/blob/main/CONTRIBUTING.md) — setup, checks, and the evidence bar.
+2. [The development floor]({{ development_repo }}) — where the larger suites, benchmarks, and decisions live.
 3. [Testing]({{ '/testing/' | relative_url }}) — how to add a test at the right layer and why a skip is not a pass.
 4. [Building on the harness]({{ '/extending/' | relative_url }}) — blocks, tools, providers, MCP servers, embedding, quality packs.
 5. [Decision records](decisions) — cite the rule, do not restate it in a scratch plan.
-6. [Issues]({{ site.repository_url }}/issues) and [Discussions]({{ site.repository_url }}/discussions) — a reproducible finding or a question.
+6. [Issues]({{ development_repo }}/issues) and [Discussions]({{ development_repo }}/discussions) — a reproducible finding or a question.
 
-**You should conclude:** development lands on `main` through a pull request with its tests and evidence, then travels through promotion to the `product` branch. A direct edit to `product` is not the path. A useful contribution is narrow, reproducible, and honest about what it could not verify.
+**You should conclude:** contributors submit changes, tests, and evidence to the development repository’s `main` branch through a pull request. The [product repository]({{ product_repo }}) publishes the preview from its own `main` branch. A useful contribution is narrow, reproducible, and honest about what it could not verify.
 
 ## If you only read one thing
 

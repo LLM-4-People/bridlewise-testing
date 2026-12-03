@@ -45,9 +45,7 @@ make build
 make guardian
 ```
 
-Tagging `v*` is a release marker, not a workflow trigger: no workflow runs
-this gate for you. Run the gate above at the tagged commit, then publish the
-release with:
+Run these checks in the development checkout. The [product release workflow]({{ site.product_repository_url }}/blob/main/.github/workflows/release.yml) runs when a maintainer pushes a `v*` tag to the product repository. It verifies the tagged commit and publishes the [preview assets]({{ site.product_repository_url }}/releases), including:
 
 - `bridlewise-<tag>-source.tar.gz` — the tracked source tree;
 - `bridlewise-<tag>-cockpit.tar.gz` — the built static cockpit;
@@ -138,7 +136,7 @@ The launcher runs the TypeScript CLI with Node 24's type stripping. There is no 
 
 ## Rollback
 
-A preview release can be removed by deleting the GitHub release and tag. Local state is separate: take a verified backup of the database and its key material before upgrading, and never commit either.
+To roll back locally, check out a previously verified product tag. The published tags are protected against deletion. Maintainers can publish a correction under a new tag. Before upgrading, back up the database and its keys and verify that both can be restored.
 
 ```bash
 # Stop the server first.
