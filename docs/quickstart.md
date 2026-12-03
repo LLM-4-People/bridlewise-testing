@@ -12,7 +12,8 @@ permalink: /quickstart/
 
 This gets a **developer preview** running from source on a disposable copy of a repository. It is not an installation guide for a supported product.
 
-> **Read this first.** Bridlewise is pre-1.0 and pre-admission. Do not use it on proprietary, regulated, client-confidential, or production code. Expect breaking changes and data loss. See [Security and limits]({{ '/security/' | relative_url }}).
+> [!WARNING]
+> Bridlewise is pre-1.0 and pre-admission. Do not use it on proprietary, regulated, client-confidential, or production code. Expect breaking changes and data loss. See [Security and limits]({{ '/security/' | relative_url }}).
 
 ## Prerequisites
 

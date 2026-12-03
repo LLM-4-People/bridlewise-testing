@@ -13,7 +13,8 @@ permalink: /known-issues/
 
 This is a gap register, not a roadmap promise. Every item below is known, stated with its impact and the mitigation that exists today. Statuses describe the snapshot, not a commitment to a date.
 
-> **The short version:** Bridlewise is pre-admission, unaudited, Linux-first for confinement, and not safe for sensitive code. The gaps are real. Read them before you run anything.
+> [!WARNING]
+> Bridlewise is pre-admission and has not had a security audit. Filesystem confinement requires Linux Landlock. Use a disposable repository that contains no sensitive code.
 
 | Gap | Impact | Status |
 |---|---|---|
