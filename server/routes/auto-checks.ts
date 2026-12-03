@@ -36,7 +36,7 @@ import { NotFoundError } from "../kernel/errors.ts";
 // that was duplicated here AND in routes/chats.ts is removed. Routes THROW
 // `NotFoundError` and the router's centralized error mapping produces the
 // 404 `{ error: "not_found", message }` body. One owner for error mapping
-// (server/router.ts), not a copy per route.
+// (server/router/router.ts), not a copy per route.
 
 // Single-Party-Owner: the caller-gated `projectBelongsToUser` +
 // unscoped `getProject`/`getChat` dance is replaced by the scoped DB

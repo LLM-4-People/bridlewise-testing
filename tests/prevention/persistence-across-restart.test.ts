@@ -625,7 +625,7 @@ describe("encrypted fields are bound to their row and owner (CRED-F13)", () => {
     // Its own key: re-sealed under the binding, read back, the unreadable field kept as it was.
     const db = new DbClient({ path });
     try {
-      expect(db.schemaVersion).toBe(20);
+      expect(db.schemaVersion).toBe(SCHEMA_VERSION_LATEST);
       expect(db.getProject(project.id, user)).toMatchObject({ name: "legacy name", path: "/legacy/path" });
       expect(db.getChat(chat.id, user)!.title).toBe("legacy title");
       expect(() => db.getMessage(msg.id, user)).toThrow(expect.objectContaining({ code: "db_decryption_failed" }));
