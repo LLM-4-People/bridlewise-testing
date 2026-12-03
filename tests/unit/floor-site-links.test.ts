@@ -41,9 +41,10 @@ import { buildRedirectSite, buildSiteSource, finishSite, readVersions, redirectT
 // @ts-expect-error -- a .mjs module has no declaration file in the TS program.
 import { checkSiteLinks } from "../../scripts/check-docs-links.mjs";
 // @ts-expect-error -- a .mjs module has no declaration file in the TS program.
-import { legacySiteUrl, siteCoordinates } from "../../scripts/floor/repository.mjs";
+import { legacySiteUrl, siteCoordinates, spelledUrls } from "../../scripts/floor/repository.mjs";
 import { configuredForge } from "../../engine/src/workflow/forge/configured-forge.ts";
-import { repositoryIdentity } from "../../engine/src/workflow/forge/repository-identity.ts";
+import { productRenamedSettings, repositoryIdentity } from "../../engine/src/workflow/forge/repository-identity.ts";
+import { SETTINGS as FORGE_SETTINGS } from "../../engine/test/forge/forge-settings.ts";
 
 function write(root: string, path: string, text: string): void {
   const file = join(root, ...path.split("/"));
@@ -78,6 +79,55 @@ const REAL_ROOT = join(dirname(fileURLToPath(import.meta.url)), "../..");
  * snapshot test here, the floor-data test) write the real atlas and status.
  */
 const source = (options: Record<string, unknown>) => buildSiteSource({ floorData: async () => ({ atlas: { fixture: true }, status: { fixture: true } }), coordinates: FIXTURE, ...options });
+
+describe("repository declarations take precedence over historical aliases", () => {
+  // The shared Forge fixture is independent of the live repository's rename state.
+  const settings = { ...FORGE_SETTINGS, organization: FIXTURE.owner };
+  const renamedSettings = productRenamedSettings(settings);
+  const initial = repositoryIdentity(settings);
+  const renamed = repositoryIdentity(renamedSettings);
+  const initialCoordinates = siteCoordinates(initial);
+  const renamedCoordinates = siteCoordinates(renamed);
+
+  test("coordinates carry a frozen copy of the declared repository namespace", () => {
+    expect(initialCoordinates.organisationRepositories).toEqual(initial.organisationRepositories);
+    expect(initialCoordinates.organisationRepositories).not.toBe(initial.organisationRepositories);
+    expect(Object.isFrozen(initialCoordinates.organisationRepositories)).toBe(true);
+  });
+
+  test("current product and preview repositories are not historical aliases of the trunk", () => {
+    expect(initial.product.name).not.toBe(initial.name);
+    expect(initial.preview?.name).not.toBe(initial.name);
+    expect(spelledUrls(`${initial.product.webUrl}/blob/main/README.md`, initialCoordinates)).toEqual([]);
+    expect(spelledUrls(`${initial.preview!.webUrl}/releases/tag/preview`, initialCoordinates)).toEqual([]);
+  });
+
+  test("the active repository and an unassigned historical name still own their objects", () => {
+    for (const [identity, coordinates] of [[initial, initialCoordinates], [renamed, renamedCoordinates]] as const) {
+      const url = `${identity.webUrl}/issues/5`;
+      expect(spelledUrls(url, coordinates)).toEqual([{ url: url.slice("https://".length), kind: "object" }]);
+    }
+    expect(renamed.organisationRepositories).not.toContain(initial.name);
+    const historical = `${initial.webUrl}/issues/5`;
+    expect(spelledUrls(historical, renamedCoordinates)).toEqual([{ url: historical.slice("https://".length), kind: "object" }]);
+  });
+
+  test("after a rename the declared preview keeps its own namespace", () => {
+    expect(renamed.preview?.name).not.toBe(renamed.name);
+    expect(spelledUrls(`${renamed.preview!.webUrl}/releases/tag/preview`, renamedCoordinates)).toEqual([]);
+  });
+
+  test("a historical name reassigned to another repository is excluded regardless of case", () => {
+    const reassigned = repositoryIdentity({
+      ...renamedSettings,
+      repositories: [...renamedSettings.repositories, { name: initial.name.toUpperCase(), kind: "archive", visibility: "public" }],
+    });
+    const coordinates = siteCoordinates(reassigned);
+    expect(spelledUrls(`${initial.webUrl}/issues/5`, coordinates)).toEqual([]);
+    const folded = `https://github.com/${initial.owner.toUpperCase()}/${initial.name.toUpperCase()}/issues/5`;
+    expect(spelledUrls(folded, coordinates)).toEqual([]);
+  });
+});
 
 describe("A. the crawler resolves built pages, assets and external URLs", () => {
   test("a clean Jekyll-shaped fixture passes — pretty URLs, assets, relatives and externals", () => {
@@ -257,7 +307,15 @@ describe("D. the source step", () => {
   test("plain pages get a header and a raw body; front-matter pages keep theirs; config and robots follow the base", async () => {
     const root = repository();
     const out = join(root, ".site");
-    const result = await source({ root, out, baseurl: "/bridlewise-next" });
+    const coordinates = siteCoordinates(repositoryIdentity({
+      ...configuredForge(),
+      organization: "Example-Org",
+      repositories: [
+        { name: "site-repo", kind: "trunk", visibility: "public", product: true },
+        { name: "earlier-preview", kind: "archive", visibility: "public", preview: true },
+      ],
+    }));
+    const result = await source({ root, out, baseurl: "/bridlewise-next", coordinates });
     expect(result.pages).toBe(4);
     const tasks = readFileSync(join(out, "trackers/TASKS.md"), "utf8");
     expect(tasks).toMatch(/^---\nlayout: "default"\n/u);
@@ -285,6 +343,7 @@ describe("D. the source step", () => {
       baseurl: "/bridlewise-next",
       repository: "Example-Org/site-repo",
       repository_url: "https://github.com/Example-Org/site-repo",
+      preview_pages_url: "https://example-org.github.io/earlier-preview/",
       security_url: "https://github.com/Example-Org/site-repo/blob/main/SECURITY.md",
       versions_url: "/bridlewise-next/v/",
       release_version: "",
@@ -358,6 +417,7 @@ describe("D. the source step", () => {
     const result = await source({ root, out, baseurl: "/bridlewise/v/0.2.0", release: "0.2.0" });
     expect(result.release).toBe("0.2.0");
     const config = readFileSync(join(out, "_config.yml"), "utf8");
+    expect(parse(config).preview_pages_url).toBe("");
     expect(parse(config)).toMatchObject({ versions_url: "/bridlewise/v/", release_version: "0.2.0" });
     expect(existsSync(join(out, "v"))).toBe(false);
     expect(existsSync(join(out, "versions.json"))).toBe(false);
@@ -398,6 +458,35 @@ function snapshots(entries: Readonly<Record<string, Readonly<Record<string, stri
 }
 
 describe("E. the finish step: released snapshots merge whole, then the whole site is judged", () => {
+  test("published contributor, crawler and security text stays plain at the current site root", () => {
+    const pages = ["humans.txt", "robots.txt", "llms.txt", ".well-known/security.txt"];
+    const wrapped = Object.fromEntries(pages.map(name => [name, "<!doctype html>\n<html><body>Metadata</body></html>"]));
+    const wrappedSite = builtSite([], wrapped);
+    expect(() => finishSite({ site: wrappedSite, baseurl: "/bridlewise" })).toThrow(
+      pages.map(name => `text: ${name} was rendered as an HTML document`).join("\n  "),
+    );
+
+    const unresolved = builtSite([], {
+      "humans.txt": "Contact: {{ site.repository_url }}/support",
+      "robots.txt": "Sitemap: {{ site.url }}{{ site.baseurl }}/sitemap.xml",
+      ".well-known/security.txt": "Policy: https://example.invalid/{{ site.repository }}",
+    });
+    expect(() => finishSite({ site: unresolved, baseurl: "/bridlewise" })).toThrow([
+      "text: humans.txt has an unresolved site value in Contact",
+      "text: robots.txt has an unresolved site value in Sitemap",
+      "text: .well-known/security.txt has an unresolved site value in Policy",
+    ].join("\n  "));
+
+    const plain = builtSite([], {
+      "humans.txt": "Contact: https://example.invalid/support\nContact: `{{ site.repository_url }}` is a literal example.",
+      "robots.txt": "Sitemap: https://example.invalid/sitemap.xml",
+      "llms.txt": "<!doctype html>\n\nA literal declaration in a reading guide\n\n```html\n<!doctype html>\n```\n",
+      ".well-known/security.txt": "Contact: mailto:reports@example.invalid",
+      "v/0.1.0/robots.txt": "<html>A preserved release</html>",
+    });
+    expect(() => finishSite({ site: plain, baseurl: "/bridlewise" })).not.toThrow();
+  });
+
   test("every HTML file the built site serves carries the two policies first; any other output is refused", () => {
     const [origin, scoped] = sitePolicies("/bridlewise");
     const meta = (content: string): string => `<meta http-equiv="Content-Security-Policy" content="${content}">`;
