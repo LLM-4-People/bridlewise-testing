@@ -26,7 +26,7 @@ This is a gap register, not a roadmap promise. Every item below is known, stated
 | [Linux-only confinement](#6-linux-only-confinement) | No OS-level filesystem boundary on macOS or Windows | By design |
 | [Provider coverage](#7-provider-coverage) | Only OpenAI-style protocols are verified; native Anthropic and Gemini adapters are not | Partial |
 | [No signed releases](#8-no-signed-releases) | Checksums and provenance help, but no OS-signed installer or independent audit | Partial |
-| [Social preview is manual](#9-social-preview-is-manual) | The repository card can drift from the current UI | Partial |
+| [Social preview is manual](#9-social-preview-is-manual) | A repository preview can show an older claim or screenshot | Partial |
 | [No hosted demo](#10-no-hosted-demo) | Evaluation requires a clone, Node 24, and a provider | By design |
 
 ## 1. Pre-admission
@@ -117,13 +117,13 @@ Read the capability decisions, not just the boolean. Use a disposable copy. Trea
 
 ## 9. Social preview is manual
 
-**What it is.** [`docs/assets/social-preview.png`](assets/social-preview.png) exists, and the docs layout uses it as the default social image. The GitHub repository social preview is set in repository settings, not by a workflow. There is no automated check that it matches the current cockpit.
+**What it is.** A maintainer uploads the image that GitHub shows when someone shares a repository. The development site builds its sharing card from the [claims register](floor/claims.md) at the published commit. The product site uses a checked-in image by default.
 
-**Impact.** The card shown when the repository is shared can drift from the current UI. A stale preview is a small credibility leak, not a security issue.
+**Impact.** A GitHub repository preview can keep showing an older claim or screenshot after the site changes.
 
-**Mitigation.** Recapture the social preview when a cockpit surface changes materially, and upload it in repository settings. The [design page]({{ '/design/' | relative_url }}#captures) documents the capture surfaces. This remains a manual step.
+**Mitigation.** For the development repository, download the light card at `/assets/social.png` or the dark card at `/assets/social-dark.png` from the site that hosts the claims register. For the product repository, choose a current product image. Upload the image in the repository settings.
 
-**Status:** Partial. The asset exists; the update path is manual.
+**Status:** Partial. The development site refreshes its cards when it publishes. Maintainers update each GitHub repository preview separately.
 
 ## 10. No hosted demo
 

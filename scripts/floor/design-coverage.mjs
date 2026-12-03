@@ -14,6 +14,7 @@ import { htmlWithout } from "../../shared/markup.ts";
 export const SHARED_CSS = ["assets/css/style.css", "assets/floor/floor.css"];
 const FLOOR_CSS = "assets/floor/floor.css";
 export const STANDALONE_ALLOWLIST = new Map([
+  ["/social/card/", "The judged link-preview card uses its own responsive shell and social.css."],
   ["/policy-lab/", "Standalone interactive governance demo with its own HTML shell and policy-lab.css."],
   ["/run/", "Standalone interactive run-record demo with its own HTML shell and run-demo.css."],
 ]);

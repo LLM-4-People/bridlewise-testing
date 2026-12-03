@@ -1,0 +1,85 @@
+/* The claims register's link preview and its small-screen document share this layout. */
+body {
+  margin: 0;
+  color: var(--ink-1);
+  background: var(--ground-0);
+  font-family: var(--face-sans);
+}
+
+.social-card {
+  box-sizing: border-box;
+  display: grid;
+  min-height: 100svh;
+  grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr);
+  grid-template-rows: auto 1fr auto;
+  align-items: center;
+  gap: var(--sp-6) var(--sp-7);
+  padding: var(--sp-7) clamp(var(--sp-5), 6vw, 6rem);
+  border-block-start: var(--sp-2) solid var(--accent);
+}
+
+.social-brand,
+.social-status {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
+.social-brand {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  font-size: var(--f-page-h2);
+  font-weight: 600;
+}
+
+.social-card h1 {
+  max-width: 15ch;
+  margin: 0;
+  font-size: var(--f-hero-size);
+  letter-spacing: var(--f-hero-track);
+  line-height: var(--f-hero-lh);
+  text-wrap: balance;
+}
+
+.social-receipt {
+  margin: 0;
+  font-size: var(--f-page-h3);
+}
+
+.social-receipt div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-4);
+  border-block-start: var(--hairline-w) solid var(--line-2);
+  padding-block: var(--sp-3);
+}
+
+.social-receipt div:last-child {
+  border-block-end: var(--hairline-w) solid var(--line-2);
+}
+
+.social-receipt dd {
+  margin: 0;
+  font-family: var(--face-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--f-page-h2);
+}
+
+.social-status {
+  border-block-start: var(--hairline-w) solid var(--line-2);
+  padding-block-start: var(--sp-4);
+  color: var(--ink-2);
+  font-size: 1rem;
+  line-height: var(--lh-readout);
+}
+
+@media (max-width: 48em) {
+  .social-card {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+    align-content: center;
+    gap: var(--sp-6);
+    padding: var(--sp-6) var(--sp-5);
+  }
+}
