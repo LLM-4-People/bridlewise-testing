@@ -2,13 +2,16 @@
 // names and the gate, each refusal planted. What a page must hold is the
 // rendered table's (scripts/rendered/rules.ts).
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { Script } from "node:vm";
 
 import { parse } from "yaml";
 
+import { createRepositoryLocalTemporaryDirectory, removeRepositoryLocalTemporaryDirectory } from "../../engine/test/support/repository-local-temporary.ts";
 import { gate, PAGES, shotName, shots, THEMES, VIEWPORTS } from "../../scripts/visual/plan.ts";
 import { SITE_THEME_STORAGE as THEME_STORAGE } from "../../shared/site-page.ts";
 
@@ -49,7 +52,7 @@ test("the gate: unchanged passes; a change passes only when declared; an unstabl
   assert.match(unstable.reasons[0], /nondeterministic/u);
 });
 
-test("the Pages workflow runs the check on every pull request and merge group, and the label is the declaration", () => {
+test("the Pages workflow compares both site builds and uses the review label as its declaration", () => {
   const workflow = parse(readFileSync(join(ROOT, ".github/workflows/pages.yml"), "utf8"));
   const job = workflow.jobs.visual;
   assert.ok(job, "the visual job exists");
@@ -60,4 +63,77 @@ test("the Pages workflow runs the check on every pull request and merge group, a
   assert.match(runs, /"visual-change"/u);
   assert.match(runs, /visual_base_unbuildable/u, "an unbuildable base is a typed refusal, never a skipped comparison");
   assert.doesNotMatch(runs, /build-floor-data/u, "no live floor snapshot enters a picture: each source step writes its own offline one");
+});
+
+test("a reviewer's label re-judges the check: label events trigger it, and the labels are read live for every event", (t) => {
+  const workflow = parse(readFileSync(join(ROOT, ".github/workflows/pages.yml"), "utf8"));
+  assert.deepEqual([...workflow.on.pull_request.types].sort(), ["labeled", "opened", "ready_for_review", "reopened", "synchronize", "unlabeled"]);
+  const job = workflow.jobs.visual;
+  const visual = new Script(job.if);
+  const build = new Script(workflow.jobs.build.if);
+  // These two guards use Boolean comparisons shared with JavaScript. Use
+  // canonical event and label spellings from the webhook payload.
+  function expectJobs(eventName, event, wantVisual, wantBuild) {
+    const context = { always: () => true, github: { event_name: eventName,
+      event: { repository: { visibility: "public" }, ...event } } };
+    const subject = JSON.stringify({ eventName, ...event });
+    assert.equal(visual.runInNewContext(context), wantVisual, `visual on ${subject}`);
+    assert.equal(build.runInNewContext(context), wantBuild, `build on ${subject}`);
+  }
+  for (const draft of [true, false]) {
+    const pull_request = { draft };
+    for (const action of ["opened", "synchronize", "reopened"]) {
+      expectJobs("pull_request", { action, pull_request }, !draft, true);
+    }
+    for (const action of ["labeled", "unlabeled"]) {
+      expectJobs("pull_request", { action, pull_request, label: { name: "visual-change" } }, true, false);
+      expectJobs("pull_request", { action, pull_request, label: { name: "documentation" } }, false, false);
+    }
+  }
+  expectJobs("pull_request", { action: "ready_for_review", pull_request: { draft: false } }, true, true);
+  expectJobs("merge_group", { action: "checks_requested" }, true, true);
+  expectJobs("push", {}, false, true);
+  expectJobs("workflow_dispatch", {}, false, true);
+  const preview = workflow.jobs.build.steps.find((step) => step.uses?.startsWith("actions/upload-pages-artifact@"));
+  assert.equal(preview?.with?.path, "./_site", "the draft build publishes the complete rendered site");
+
+  const declared = job.steps.find((step) => step.id === "declared");
+  assert.doesNotMatch(JSON.stringify(declared), /pull_request\.labels/u, "never the payload's labels: they are the labels at the event, and a re-run reuses them");
+  // Only the external label lookup is simulated. Run the published shell step
+  // so an event-specific early exit or misplaced condition is observable.
+  const fakeGh = `gh() {
+    printf '%s\\n' "$@" >&2
+    if [ "$READ_FAILED" = yes ]; then return 22; fi
+    printf '%s' "$MATCHES"
+  }`;
+  const dir = createRepositoryLocalTemporaryDirectory("visual-label-step-");
+  t.after(() => removeRepositoryLocalTemporaryDirectory(dir));
+  const output = join(dir, "output");
+  function lookup(event, number, ref, matches, readFailed = false) {
+    writeFileSync(output, "");
+    return spawnSync("bash", ["-eo", "pipefail", "-s"], {
+      input: `${fakeGh}\n${declared.run}`, encoding: "utf8", timeout: 5_000,
+      env: { PATH: process.env.PATH, GITHUB_EVENT_NAME: event, PR_NUMBER: number, GITHUB_REF: ref,
+        GITHUB_REPOSITORY: "example/fixture", GITHUB_OUTPUT: output, MATCHES: matches, READ_FAILED: readFailed ? "yes" : "no" },
+    });
+  }
+  for (const [event, number, ref] of [["pull_request", "18", ""], ["merge_group", "", "refs/heads/gh-readonly-queue/main/pr-18-abc"]]) {
+    for (const matches of ["", "visual-change", "visual-change\nvisual-change"]) {
+      const run = lookup(event, number, ref, matches);
+      assert.equal(run.status, 0, run.stderr);
+      assert.equal(readFileSync(output, "utf8").trim(), `flag=${matches ? "--change-declared" : ""}`);
+      const args = run.stderr.trim().split("\n");
+      assert.equal(args[0], "api");
+      assert.ok(args.includes("--paginate"), "the lookup covers every page");
+      assert.ok(args.includes("repos/example/fixture/issues/18/labels"));
+      assert.equal(args[args.indexOf("--jq") + 1], '.[] | select(.name == "visual-change") | .name');
+    }
+  }
+  const missing = lookup("merge_group", "", "refs/heads/gh-readonly-queue/main/other", "visual-change");
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stdout, /visual_pull_request_unknown/u);
+  assert.equal(missing.stderr, "", "no label request is made for an unidentified pull request");
+  const failed = lookup("pull_request", "18", "", "", true);
+  assert.notEqual(failed.status, 0);
+  assert.equal(readFileSync(output, "utf8"), "", "a failed read cannot emit a declaration");
 });
