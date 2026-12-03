@@ -526,15 +526,11 @@ export function verifyS1Structure(candidateRoot: string): S1Verification {
   verifyStaticConfigurationSources(root, violations);
   verifyNoProductionEffects(root, violations, architectureDecisions);
   const requirementsRegistry = verifyRequirementsRegistry(root, manifest.paths, violations);
-  try {
-    loadTestInventory(root);
-  } catch {
-    violations.push("test-inventory-invalid-or-incomplete");
-  }
   const trace = parseTrace(join(root, "traceability", "s1.json"), violations);
   if (trace) verifyTrace(trace, requirementsRegistry, violations);
   const activeSliceReferences = verifySliceTraces({
     root,
+    requireTestInventory: true,
     paths: manifest.paths,
     registry: requirementsRegistry,
     violations,
