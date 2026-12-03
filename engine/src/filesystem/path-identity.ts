@@ -1,4 +1,4 @@
-import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync, realpathSync, statSync, type BigIntStats } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync, realpathSync, statSync, type BigIntStats } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 
 import { InputError, SecurityError } from "../kernel/errors.ts";
@@ -473,12 +473,13 @@ export type ContainedFolder = Readonly<{ path: string; close: () => void }>;
  * root is not a way out): `path_outside_root`. Linux only, like every
  * descriptor-pinned owner here.
  */
-export function openContainedFolder(root: ResolvedAbsolutePath, segments: readonly string[], create: boolean): ContainedFolder | undefined {
+export function openContainedFolder(root: ResolvedAbsolutePath, segments: readonly string[], create: boolean, options: Readonly<{ privateState?: boolean }> = {}): ContainedFolder | undefined {
   const procRoot = ROOT_POLICY.receipts.immutableExecution.procFileDescriptorRoot;
   const viaDescriptor = (fd: number): string => join(procRoot, String(fd));
   let fd = openSync(root, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   let spelled: string = root;
   try {
+    if (options.privateState === true) assertTrustedDirectory(fd, spelled);
     for (const segment of segments) {
       if (segment.length === 0 || segment === "." || segment === ".." || segment.includes("/")) {
         throw new InputError(`${JSON.stringify(segment)} is not one folder name below ${spelled}`, "path_segment_invalid");
@@ -496,7 +497,7 @@ export function openContainedFolder(root: ResolvedAbsolutePath, segments: readon
             return undefined;
           }
           try {
-            mkdirSync(child);
+            mkdirSync(child, options.privateState === true ? { mode: ROOT_POLICY.filesystemInfrastructure.privateState.directoryMode } : undefined);
           } catch (made) {
             if ((made as NodeJS.ErrnoException).code !== "EEXIST") throw made;
           }
@@ -507,6 +508,7 @@ export function openContainedFolder(root: ResolvedAbsolutePath, segments: readon
       }
       closeSync(fd);
       fd = next;
+      if (options.privateState === true) assertTrustedDirectory(fd, spelled);
     }
     const reached = resolveLocation(readlinkSync(viaDescriptor(fd)), "a contained folder");
     if (!identityOverlapIndex().atOrUnder(reached, root)) {
@@ -518,6 +520,15 @@ export function openContainedFolder(root: ResolvedAbsolutePath, segments: readon
   }
   const held = fd;
   return Object.freeze({ path: viaDescriptor(held), close: () => closeSync(held) });
+}
+
+/** Private storage cannot be renamed through a directory another account can write. Root-owned ancestors are trusted. */
+function assertTrustedDirectory(fd: number, path: string): void {
+  const stat = fstatSync(fd);
+  const uid = process.getuid?.();
+  if ((stat.mode & 0o022) !== 0 || (uid !== undefined && stat.uid !== uid && stat.uid !== 0)) {
+    throw new SecurityError(`${path} has an untrusted owner or writable parent permissions`, "path_parent_unsafe");
+  }
 }
 
 /** Open a folder just created (or raced into existence) under a held parent, refusing a link exactly as the walk does. */

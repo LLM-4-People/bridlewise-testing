@@ -29,10 +29,13 @@
  */
 import { describe, expect, test } from "vitest";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join, sep } from "node:path";
+import { pathToFileURL } from "node:url";
+import { hostUserCacheFolder } from "../../engine/src/filesystem/user-folders.ts";
 import { createTempDir } from "../helpers/temp-dir.ts";
 import { atomicWriteFile } from "../../engine/src/filesystem/atomic-write.ts";
+import { DEV_PID_DIRECTORY } from "../../scripts/dev-processes.ts";
 import { PRODUCT_NAME } from "../../engine/src/kernel/product-identity.ts";
 
 const REPO = join(import.meta.dirname, "..", "..");
@@ -92,6 +95,50 @@ describe("a settings file that goes bad at runtime", () => {
     // Logged through the always-on console sink, ONCE for the transition.
     const refusals = run.stderr.split("\n").filter((line) => line.includes("config_unreadable: the settings file"));
     expect(refusals, refusals.join("\n")).toHaveLength(1);
+  });
+
+  test("booting with unset temporary settings gives children a persistent private cache folder", () => {
+    const home = createTempDir("config-private-temp", { besidePath: join(hostUserCacheFolder(), PRODUCT_NAME) });
+    const cache = join(home, "cache");
+    const preflight = pathToFileURL(join(REPO, "server/kernel/boot-settings-preflight.ts")).href;
+    const owner = pathToFileURL(join(REPO, "engine/test/support/temp-dir.ts")).href;
+    const output = join(home, "boot-folders.json");
+    const probe = [
+      'import { writeFileSync } from "node:fs";',
+      `await import(${JSON.stringify(preflight)});`,
+      `const { systemTempRoot } = await import(${JSON.stringify(owner)});`,
+      "writeFileSync(process.argv[1], JSON.stringify([systemTempRoot(), process.env.TMPDIR, process.env.TMP, process.env.TEMP]), { mode: 0o600 });",
+    ].join("\n");
+    const child = spawnSync(process.execPath, ["--input-type=module", "--eval", probe, output], {
+      cwd: home, encoding: "utf8", timeout: 120_000,
+      env: { ...process.env, HOME: home, XDG_CACHE_HOME: cache, TMPDIR: undefined, TMP: undefined, TEMP: undefined },
+    });
+    expect(child.status, child.stderr).toBe(0);
+    const [root, ...aliases] = JSON.parse(readFileSync(output, "utf8")) as [string, ...string[]];
+    expect(aliases).toEqual([root, root, root]);
+    expect(root.startsWith(cache + sep)).toBe(true);
+    const directory = statSync(root);
+    expect(directory.isDirectory()).toBe(true);
+    expect(directory.mode & 0o077).toBe(0);
+    expect(directory.uid).toBe(process.getuid?.());
+  });
+
+  test("the orchestrator refuses conflicting private folders before it records or starts a child", () => {
+    const home = createTempDir("dev-conflicting-temp", { besidePath: join(hostUserCacheFolder(), PRODUCT_NAME) });
+    const first = join(home, "first");
+    const second = join(home, "second");
+    mkdirSync(first, { mode: 0o700 });
+    mkdirSync(second, { mode: 0o700 });
+    const child = spawnSync(process.execPath, [join(REPO, "scripts/dev-all.ts")], {
+      cwd: home, encoding: "utf8", timeout: 120_000,
+      env: {
+        ...process.env, HOME: home, PATH: home, HARNESS_CONFIG_PATH: join(home, "absent-config.json"),
+        TMPDIR: first, TMP: second, TEMP: undefined,
+      },
+    });
+    expect(child.status, child.stderr).toBe(78);
+    expect(child.stderr).toMatch(/refusing to start: temporary_root_conflicting_aliases/u);
+    expect(existsSync(join(home, DEV_PID_DIRECTORY))).toBe(false);
   });
 
   test("booting against an unreadable settings file is ONE typed refusal line and EX_CONFIG, not a stack", () => {

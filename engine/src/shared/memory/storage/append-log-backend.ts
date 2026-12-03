@@ -5,13 +5,15 @@
 // benchmark measures insert throughput + replay latency.
 
 import { writeFileSync, readFileSync, existsSync, appendFileSync } from "node:fs";
+import { admitPrivateStorageFile } from "../../../filesystem/temporary-root.ts";
+import { PRIVATE_STATE_FILE_MODE } from "../../../filesystem/private-state.ts";
 import type { MemoryEntry } from "../memory-entry.ts";
 import { debugLog, handleError } from "../../debug/debug-system.ts";
 import type { BackendStorageOptions, MemoryStoragePort } from "./backend.ts";
 import { safeFromWire, toWire, type WireRecord } from "./serde.ts";
 
 export function createAppendLogStorage(options: BackendStorageOptions): MemoryStoragePort {
-  const { path } = options;
+  const path = admitPrivateStorageFile(options.path);
   let bytes = 0;
   let ops = 0;
   let buffered: MemoryEntry[] = [];
@@ -21,7 +23,7 @@ export function createAppendLogStorage(options: BackendStorageOptions): MemorySt
       // Snapshot = rewrite the whole log from the provided entries.
       const lines = entries.map((e) => JSON.stringify(toWire(e))).join("\n") + "\n";
       const buf = Buffer.from(lines, "utf8");
-      writeFileSync(path, buf);
+      writeFileSync(admitPrivateStorageFile(path), buf, { mode: PRIVATE_STATE_FILE_MODE });
       bytes += buf.byteLength;
       buffered = [...entries];
       ops += 1;
@@ -29,12 +31,13 @@ export function createAppendLogStorage(options: BackendStorageOptions): MemorySt
     append(entry) {
       const line = JSON.stringify(toWire(entry)) + "\n";
       const buf = Buffer.from(line, "utf8");
-      appendFileSync(path, buf);
+      appendFileSync(admitPrivateStorageFile(path), buf, { mode: PRIVATE_STATE_FILE_MODE });
       bytes += buf.byteLength;
       buffered.push(entry);
       ops += 1;
     },
     load() {
+      admitPrivateStorageFile(path);
       if (!existsSync(path)) return [];
       const buf = readFileSync(path);
       const text = buf.toString("utf8");

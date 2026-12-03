@@ -1,62 +1,11 @@
 import { fileURLToPath } from "node:url";
 import { handleError } from "../shared/debug/debug-system.ts";
 
-export class HarnessError extends Error {
-  readonly code: string;
-  readonly retryable: boolean;
-  readonly safeDetails: Readonly<Record<string, string | number | boolean>>;
-
-  constructor(
-    message: string,
-    code = "harness_error",
-    retryable = false,
-    safeDetails: Readonly<Record<string, string | number | boolean>> = {},
-  ) {
-    super(message);
-    this.name = new.target.name;
-    this.code = code;
-    this.retryable = retryable;
-    this.safeDetails = Object.freeze({ ...safeDetails });
-  }
-}
+import { HarnessError } from "./error-types.ts";
+export { HarnessError, InputError, SecurityError, ConfigWriteLockTimeout } from "./error-types.ts";
 
 /** The code of a refused input record (a report or envelope whose shape, schema or integrity is wrong): the one spelling, `src/workflow/command-result.ts` `parseSignedReport`'s. */
 export const INPUT_ERROR_CODE = "input_error";
-
-export class InputError extends HarnessError {
-  constructor(
-    message: string,
-    code = "input_invalid",
-    safeDetails: Readonly<Record<string, string | number | boolean>> = {},
-  ) {
-    super(message, code, false, safeDetails);
-  }
-}
-
-export class SecurityError extends HarnessError {
-  constructor(
-    message: string,
-    code = "security_denied",
-    safeDetails: Readonly<Record<string, string | number | boolean>> = {},
-  ) {
-    super(message, code, false, safeDetails);
-  }
-}
-
-/**
- * The config file's cross-process write lock could not be acquired inside
- * the policy timeout — another process holds the lock and has not released
- * it (a live holder still writing, or a wedged one). Retryable: the
- * contention itself is normal, only its duration was not.
- */
-export class ConfigWriteLockTimeout extends HarnessError {
-  constructor(
-    message: string,
-    safeDetails: Readonly<Record<string, string | number | boolean>> = {},
-  ) {
-    super(message, "config_write_lock_timeout", true, safeDetails);
-  }
-}
 
 /**
  * One issue from a schema-validation failure.

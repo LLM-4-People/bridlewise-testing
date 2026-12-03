@@ -1,9 +1,11 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { createOwnedTemporaryDirectory } from "../../src/filesystem/private-state.ts";
+import { createOwnedTemporaryDirectory, ownedTemporaryOwnerOf } from "../../src/filesystem/private-state.ts";
 
 /**
  * SINGLE-PARTY OWNER of test temporary directories for this repo.
@@ -72,6 +74,16 @@ function remove(dir: string): void {
 test.after(() => {
   for (const dir of [...LIVE]) remove(dir);
 });
+
+/** A name emitted by its real owner before that process exits. Only the caller plants it. */
+export function temporaryNameFromExitedProcess(prefix: string): string {
+  const producer = new URL("../../src/filesystem/private-state.ts", import.meta.url).href;
+  const script = `import { ownedTemporaryName } from ${JSON.stringify(producer)}; process.stdout.write(ownedTemporaryName(process.argv[1]));`;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", script, "--", prefix], { encoding: "utf8" });
+  assert.equal(child.status, 0, child.error?.message ?? child.stderr);
+  assert.equal(ownedTemporaryOwnerOf(child.stdout)?.pid, child.pid, "the child emitted its own temporary name");
+  return child.stdout;
+}
 
 /** The name every process root starts with (and the sweep matches). */
 const PROCESS_ROOT_PREFIX = "bridlewise-engine-test-";

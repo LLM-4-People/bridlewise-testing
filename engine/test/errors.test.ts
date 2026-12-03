@@ -11,6 +11,8 @@ import {
   InputError,
   SecurityError,
 } from "../src/kernel/errors.ts";
+import * as errorTypes from "../src/kernel/error-types.ts";
+import * as legacyErrors from "../src/kernel/errors.ts";
 import { engineModulePathMatching } from "./support/module-resolver.ts";
 import { walk } from "../scripts/verification/source-walk.ts";
 
@@ -201,4 +203,18 @@ test("extractErrorContext: composes message, location, and stack with null hones
   assert.equal(typed.code, "candidate_format_rejected");
   assert.deepEqual(typed.details, { violations: "[\"x\"]" });
   assert.equal(extractErrorContext(new InputError("bare")).details, null, "no details is null, not {}");
+});
+
+
+test("error hierarchy: cold and compatibility imports are the same constructors and safe-error types", () => {
+  for (const name of ["HarnessError", "InputError", "SecurityError", "ConfigWriteLockTimeout"] as const) {
+    assert.strictEqual(legacyErrors[name], errorTypes[name], `${name} must have one constructor identity`);
+  }
+  const refused = new errorTypes.InputError("refused input", "site_input_invalid", { field: "source" });
+  assert.ok(refused instanceof HarnessError);
+  assert.ok(refused instanceof InputError);
+  assert.ok(Object.isFrozen(refused.safeDetails));
+  assert.deepEqual(legacyErrors.safeError(refused), { error: "site_input_invalid", message: "refused input", retryable: false });
+  const contention = new errorTypes.ConfigWriteLockTimeout("busy");
+  assert.deepEqual(legacyErrors.safeError(contention), { error: "config_write_lock_timeout", message: "busy", retryable: true });
 });

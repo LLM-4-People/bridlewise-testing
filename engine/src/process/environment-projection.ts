@@ -23,6 +23,8 @@
 import { z } from "zod";
 
 import { InputError } from "../kernel/errors.ts";
+import { setTemporaryDirectoryVariables, TEMPORARY_DIRECTORY_VARIABLES } from "../filesystem/user-folders.ts";
+export { TEMPORARY_DIRECTORY_VARIABLES } from "../filesystem/user-folders.ts";
 
 /**
  * What a child needs to find programs and speak the user's locale — no
@@ -74,7 +76,7 @@ const HARNESS_NAMESPACE = "HARNESS_";
  * the system temp folder is never granted, so a child left with `/tmp`
  * would fail every temp file it tries to make.
  */
-const TEMPORARY_DIRECTORY_VARIABLES: readonly string[] = Object.freeze(["TMPDIR", "TMP", "TEMP"]);
+// The folder-settings owner declares the shared names; this public path re-exports them.
 
 /**
  * A CHECKOUT COMMAND's inherited set (`workflow/checkout-setup.ts`'s one
@@ -91,7 +93,7 @@ export const CHECKOUT_COMMAND_ENVIRONMENT: readonly string[] = Object.freeze([..
 export function withPrivateTemporary(environment: Readonly<Record<string, string | undefined>> | undefined, temporaryDirectory: string): Record<string, string> {
   const projected: Record<string, string> = {};
   for (const [name, value] of Object.entries(environment ?? {})) if (value !== undefined) projected[name] = value;
-  for (const name of TEMPORARY_DIRECTORY_VARIABLES) projected[name] = temporaryDirectory;
+  setTemporaryDirectoryVariables(projected, temporaryDirectory);
   return projected;
 }
 

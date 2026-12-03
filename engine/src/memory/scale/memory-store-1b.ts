@@ -17,11 +17,10 @@
 // No static constants — all thresholds in ScaleStoreConfig.
 // Reuses MemoryEntry type from memory-types.ts (single source of truth).
 
-import { existsSync, mkdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, rmSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createOwnedTemporaryDirectory } from "../../filesystem/private-state.ts";
+import { basename, join } from "node:path";
+import { admitPrivateStorageDatabase, admitPrivateStorageDirectory, admitPrivateStorageFile, createPrivateTemporaryDirectory } from "../../filesystem/temporary-root.ts";
 import type { MemoryEntry, MemoryTier } from "../memory-types.ts";
 import { estimateTokens } from "../memory-types.ts";
 import type { ScaleStoreConfig } from "./scale-config.ts";
@@ -130,6 +129,7 @@ type ShardHandle = {
 };
 
 function openShard(path: string, config: ScaleStoreConfig): ShardHandle {
+  path = admitPrivateStorageDatabase(path);
   const sqlite = loadSqlite();
   const db = new sqlite.DatabaseSync(path);
   db.exec(`PRAGMA journal_mode=${config.journalMode};`);
@@ -251,8 +251,10 @@ export function createScaleMemoryStore(config: ScaleStoreConfig) {
   // No configured folder: an owned temporary folder of this process (removed
   // when it exits), never a fixed path in the shared temp root that every
   // user and run would share.
-  const dataDir = config.dataDir ?? createOwnedTemporaryDirectory(tmpdir(), "scale-memory-");
-  if (!existsSync(dataDir)) mkdirSync(dataDir, { recursive: true });
+  if (basename(config.shardPrefix) !== config.shardPrefix || config.shardPrefix.includes("\0")) {
+    throw new InputError("A shard prefix must be a single filename component", "scale_shard_prefix_invalid");
+  }
+  const dataDir = admitPrivateStorageDirectory(config.dataDir ?? createPrivateTemporaryDirectory("scale-memory-"));
   const shards: ShardHandle[] = [];
   for (let i = 0; i < config.shardCount; i += 1) {
     const padded = String(i).padStart(4, "0");
@@ -555,9 +557,9 @@ export function createScaleMemoryStore(config: ScaleStoreConfig) {
     close();
     for (const shard of shards) {
       try {
-        rmSync(shard.path, { force: true });
-        rmSync(`${shard.path}-wal`, { force: true });
-        rmSync(`${shard.path}-shm`, { force: true });
+        rmSync(admitPrivateStorageFile(shard.path), { force: true });
+        rmSync(admitPrivateStorageFile(`${shard.path}-wal`), { force: true });
+        rmSync(admitPrivateStorageFile(`${shard.path}-shm`), { force: true });
       } catch (rmErr) {
         // best-effort cleanup — route through the debug owner.
         handleError(rmErr, { module: "memory-store-1b", operation: "destroy-rmsync" });

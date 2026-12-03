@@ -10,6 +10,7 @@ import { homedir, userInfo } from "node:os";
 import { isAbsolute, join } from "node:path";
 
 import { ROOT_POLICY } from "../kernel/root-policy.ts";
+import type { ResolvedAbsolutePath } from "./path-identity.ts";
 
 /** How a configured path names a place under this user's home (`~/.ssh`). */
 export const HOME_PREFIX = "~/";
@@ -61,3 +62,22 @@ export const USER_FOLDER_BOOT_VARIABLES: readonly string[] = Object.freeze([...n
   ...[ROOT_POLICY.selfProtection.keyHome, ROOT_POLICY.workflow.evidenceStore].flatMap((home) => [home.environmentVariable, home.baseVariable]),
   ROOT_POLICY.filesystemInfrastructure.userCacheHome.baseVariable,
 ])]);
+
+/** The ordered temporary-directory environment names, shared by selection and child projection. */
+export const TEMPORARY_DIRECTORY_VARIABLES: readonly string[] = Object.freeze(["TMPDIR", "TMP", "TEMP"]);
+
+/** Explicit nonempty temporary roots in platform precedence order; no location is created here. */
+export function configuredTemporaryDirectories(): readonly string[] {
+  return TEMPORARY_DIRECTORY_VARIABLES.map((name) => process.env[name])
+    .filter((value): value is string => value !== undefined && value.length > 0);
+}
+
+/** Point every temporary-directory variable in a process environment at the same directory. */
+export function setTemporaryDirectoryVariables(environment: NodeJS.ProcessEnv, directory: string): void {
+  for (const name of TEMPORARY_DIRECTORY_VARIABLES) environment[name] = directory;
+}
+
+/** Install an admitted scratch directory for this process and children that inherit its environment. */
+export function installPrivateTemporaryDirectory(directory: ResolvedAbsolutePath): void {
+  setTemporaryDirectoryVariables(process.env, directory);
+}

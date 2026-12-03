@@ -5,6 +5,7 @@
 // large datasets with indexing/querying).
 
 import { createRequire } from "node:module";
+import { admitPrivateStorageDatabase } from "../../../filesystem/temporary-root.ts";
 import type { MemoryEntry } from "../memory-entry.ts";
 import { debugLog } from "../../debug/debug-system.ts";
 import type { BackendStorageOptions, MemoryStoragePort } from "./backend.ts";
@@ -33,9 +34,10 @@ function loadDb(): { DatabaseSync: new (path: string) => SqliteDb } {
 }
 
 export function createSqliteStorage(options: BackendStorageOptions): MemoryStoragePort {
-  const { path } = options;
   const sqlite = loadDb();
+  const path = admitPrivateStorageDatabase(options.path);
   const db = new sqlite.DatabaseSync(path) as SqliteDb;
+  db.exec("PRAGMA temp_store=MEMORY;");
   db.exec(`
     CREATE TABLE IF NOT EXISTS memory (
       id TEXT PRIMARY KEY,

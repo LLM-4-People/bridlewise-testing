@@ -29,7 +29,11 @@ import { createSessionToken, hashSessionToken } from "../../server/auth/auth.ts"
 import { ALL_MIGRATIONS } from "../../engine/src/timeline/timeline-schema.ts";
 import { sha256 } from "../../engine/src/kernel/integrity.ts";
 import { createTempDir } from "../helpers/temp-dir.ts";
+import { admitDatabaseProvenance, databaseProvenanceOf } from "../../engine/src/filesystem/database-provenance.ts";
 import { atomicWriteFile } from "../../engine/src/filesystem/atomic-write.ts";
+import { engineRoot } from "../../engine/src/kernel/engine-root.ts";
+import { resolvePrivateTemporaryRoot } from "../../engine/src/filesystem/temporary-root.ts";
+import { withPrivateTemporary } from "../../engine/src/process/environment-projection.ts";
 import { modulePathMatching } from "../helpers/module-resolver.ts";
 
 const REPO_ROOT = join(import.meta.dirname, "..", "..");
@@ -49,6 +53,8 @@ afterAll(async () => {
 function previousBuildLedger(path: string): void {
   const raw = new DatabaseSync(path);
   try {
+    admitDatabaseProvenance(raw, path, "write");
+    expect(databaseProvenanceOf(raw)).toBe("test");
     raw.exec("PRAGMA journal_mode = WAL");
     raw.exec("CREATE TABLE schema_migrations (migration_id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, checksum TEXT NOT NULL, applied_at TEXT NOT NULL) STRICT");
     for (const migration of ALL_MIGRATIONS.filter((m) => m.id !== NEWEST.id)) {
@@ -71,7 +77,8 @@ async function waitFor<T>(what: string, read: () => Promise<T | undefined>, logs
 
 /** A server booted on a previous-build ledger whose write lock another connection HOLDS (its migration waits). */
 async function startOnHeldLedger(timeline: Readonly<Record<string, unknown>>) {
-  const dir = createTempDir("ch-listen-first-");
+  const privateRoot = resolvePrivateTemporaryRoot(engineRoot());
+  const dir = createTempDir("ch-listen-first-", { besidePath: join(privateRoot, "timeline.db") });
   const dbPath = join(dir, "web.db");
   const timelinePath = join(dir, "timeline.db");
   previousBuildLedger(timelinePath);
@@ -91,7 +98,8 @@ async function startOnHeldLedger(timeline: Readonly<Record<string, unknown>>) {
   const logs: string[] = [];
   child = spawn("node", ["--experimental-strip-types", modulePathMatching("server/index.ts")], {
     cwd: REPO_ROOT,
-    env: { ...process.env, HARNESS_CONFIG_PATH: configPath, HARNESS_WEB_PORT: "0", HARNESS_WEB_HOST: "127.0.0.1", HARNESS_WEB_DB_PATH: dbPath, HARNESS_WEB_TIMELINE_DB_PATH: timelinePath, HARNESS_WEB_PROJECT_ROOT: dir },
+    // The persistent ledger must be recognizable even outside the service's scratch root.
+    env: { ...withPrivateTemporary(process.env, join(dir, "service-temp")), HARNESS_CONFIG_PATH: configPath, HARNESS_WEB_PORT: "0", HARNESS_WEB_HOST: "127.0.0.1", HARNESS_WEB_DB_PATH: dbPath, HARNESS_WEB_TIMELINE_DB_PATH: timelinePath, HARNESS_WEB_PROJECT_ROOT: dir },
     stdio: ["ignore", "pipe", "pipe"],
   });
   child.stdout?.on("data", (d: Buffer) => logs.push(d.toString()));

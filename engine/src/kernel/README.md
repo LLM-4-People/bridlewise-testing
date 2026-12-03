@@ -8,7 +8,8 @@ The engine's trusted kernel: the typed error hierarchy, canonical integrity and 
 - `config-write-lock.ts` — THE CONFIG FILE'S CROSS-PROCESS WRITE LOCK.
 - `contracts.ts` — the contracts module.
 - `engine-root.ts` — THE engine checkout's root (`engineRoot`, `pinnedRepositoryRoot`: above the root-policy owner's declared location), asked by the config document's location and the key home's admission.
-- `errors.ts` — the errors module.
+- `error-types.ts` — the dependency-free canonical error hierarchy; every compatibility export retains the same constructors.
+- `errors.ts` — error formatting, stack context and safe projections, with the canonical hierarchy reexported for existing consumers.
 - `execution-closure.ts` — the execution-closure module.
 - `integrity.ts` — the canonical owner of hashing and random bytes: `sha256`, the canonical JSON hashes, `gitBlobId` (the id git gives a blob, SHA-1 or SHA-256), the id generators, `deepFreeze`; the only engine module that imports `createHash`, `randomUUID` or `randomBytes` from `node:crypto`.
 - `json-integrity.ts` — JSON integrity primitives: duplicate-key refusal and
