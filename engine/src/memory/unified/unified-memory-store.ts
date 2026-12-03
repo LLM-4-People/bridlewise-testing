@@ -23,10 +23,9 @@
  * Per `separateLossyHistoriesAllowed: false`, the in-memory store is a
  * rebuildable projection, never a parallel history.
  */
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { createOwnedTemporaryDirectory } from "../../filesystem/private-state.ts";
+import { admitPrivateStorageFile, createPrivateTemporaryDirectory } from "../../filesystem/temporary-root.ts";
 import { deepFreeze } from "../../kernel/integrity.ts";
 import {
   applyFadingBoost,
@@ -150,7 +149,7 @@ export function createUnifiedMemoryStore(config: UnifiedConfig, options?: {
   const invertedIndex = new InvertedIndex(cfg.invertedIndexInitialCapacity);
   // No configured path: a file in an owned temporary folder of this process
   // (removed when it exits), never a predictable name in the shared temp root.
-  const contentPath = options?.contentPath ?? cfg.contentStorePath ?? join(createOwnedTemporaryDirectory(tmpdir(), "unified-memory-"), "content.bin");
+  const contentPath = admitPrivateStorageFile(options?.contentPath ?? cfg.contentStorePath ?? join(createPrivateTemporaryDirectory("unified-memory-"), "content.bin"));
   const contentStore = new ContentStore(contentPath, cfg.invertedIndexInitialCapacity);
   const lruCache = cfg.lruCacheCapacity > 0 ? new LruCache<string, RetrievedMemory[]>(cfg.lruCacheCapacity) : null;
   let embeddingsProvider = options?.embeddingsProvider ?? null;

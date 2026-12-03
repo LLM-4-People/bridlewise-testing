@@ -36,8 +36,8 @@ import { pathToFileURL } from "node:url";
 
 import { GUARDED_HOOKS, HOOKS_DIRECTORY, HOOK_NAME, guardHookText } from "../../scripts/verification/staged-move-loss.ts";
 import { markThrowawayRepository } from "../support/throwaway-repository.ts";
-import { createTempDir } from "../support/temp-dir.ts";
-import { ownedTemporaryName } from "../../src/filesystem/private-state.ts";
+import { createTempDir, temporaryNameFromExitedProcess } from "../support/temp-dir.ts";
+import { ownedTemporaryName, ownedTemporaryOwnerOf } from "../../src/filesystem/private-state.ts";
 import { recordIndexBaseline } from "../../src/git/index-baseline.ts";
 
 const INTEGRATION_ROOT = resolve(import.meta.dirname, "..", "..");
@@ -334,22 +334,27 @@ test("DRIVEN: a killed guard's materialized tree is swept by the next guard — 
   execFileSync("git", ["add", "-A"], { cwd: root, stdio: "pipe" });
   assertCommitted(root, "baseline");
   const parent = join(root, ".bridlewise", "state", "commit-guard");
-  // A pid that WAS a process and is not any more.
-  const exited = spawnSync(process.execPath, ["-e", "0"]);
-  assert.equal(exited.status, 0);
-  const abandoned = join(parent, `staged-${String(exited.pid)}-1-abad0ed`);
-  // A LIVE owner: this process, with its real start time (the owned name).
-  const live = join(parent, ownedTemporaryName("staged-"));
-  // A RECYCLED pid: this process's pid with another start time is a dead owner.
-  const recycled = join(parent, `staged-${String(process.pid)}-1-5eed`);
-  for (const directory of [abandoned, live, recycled]) writeFile(directory, "tree/file.ts", "export {};\n");
+  const abandonedName = temporaryNameFromExitedProcess("staged-");
+  const abandoned = join(parent, abandonedName);
+  const malformed = join(parent, abandonedName.slice(0, -1)); // An owned name with a truncated nonce.
+  const liveName = ownedTemporaryName("staged-");
+  const live = join(parent, liveName);
+  const owner = ownedTemporaryOwnerOf(liveName);
+  assert.ok(owner && owner.startTime !== null, "the live guard has a measured process start time");
+  assert.equal(owner.pid, process.pid);
+  // Preserve the real nonce and PID, changing only the start time.
+  const nonce = liveName.slice(liveName.lastIndexOf("-") + 1);
+  const recycled = join(parent, `staged-${String(owner.pid)}-${String(owner.startTime + 1)}-${nonce}`);
+  for (const directory of [abandoned, live, recycled, malformed]) writeFile(directory, "tree/file.ts", "export {};\n");
   writeFile(root, "src/next.ts", "export const next = 1;\n");
   execFileSync("git", ["add", "src/next.ts"], { cwd: root, stdio: "pipe" });
   assertCommitted(root, "a code commit materializes the staged tree");
   assert.equal(existsSync(abandoned), false, "the abandoned tree of a dead guard survived the next guard");
   assert.equal(existsSync(recycled), false, "a tree whose pid was recycled by a later process survived (pid alone is not an owner)");
   assert.equal(existsSync(live), true, "a live guard's tree was removed");
+  assert.equal(existsSync(malformed), true, "a near-name the owner never issues was removed");
   rmSync(live, { recursive: true, force: true });
+  rmSync(malformed, { recursive: true, force: true });
 });
 
 /**
