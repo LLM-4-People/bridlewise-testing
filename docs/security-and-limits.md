@@ -7,6 +7,7 @@ permalink: /security/
 
 # Security and limits
 
+> [!WARNING]
 > **Bridlewise has not been security-audited.** It is an experimental developer preview. The engine is pre-admission (`harnessReady: false`), interactive capabilities remain behind an open governance gate, and there is no signed release, hosted service, or support contract. **Do not use it on proprietary, regulated, client-confidential, or production code.**
 
 This page describes the intended boundary and its limits. It is not a security guarantee, a compliance statement, or a substitute for your own review.
@@ -80,11 +81,11 @@ Be explicit about the gaps:
 
 ## Keys, encryption, and backups
 
-The web database uses application-level field encryption. The key is either a persisted random 32-byte file or, if `HARNESS_WEB_DB_KEY` is set, an scrypt-derived key over a random per-database salt. Key material lives in the key home:
+The web database encrypts individual fields. By default it stores a random 32-byte key. When `HARNESS_WEB_DB_KEY` is set, it derives the key with scrypt and a random salt for that database. The server chooses the key directory in this order.
 
-1. `HARNESS_KEY_HOME`, if set;
-2. otherwise `$XDG_CONFIG_HOME/bridlewise/keys`;
-3. otherwise `~/.config/bridlewise/keys`.
+1. Use `HARNESS_KEY_HOME` when set.
+2. If `XDG_CONFIG_HOME` is set, use `$XDG_CONFIG_HOME/bridlewise/keys`.
+3. Otherwise, use `~/.config/bridlewise/keys`.
 
 The key home is mode `0700`; key files are created with restrictive permissions. It is deliberately outside every checkout, state folder, and project. Do not copy it into the repository, a container image, a support ticket, or a chat.
 
@@ -123,13 +124,13 @@ The session cookie is HttpOnly and SameSite=Lax, and the server checks the `Host
 
 Security contact: use **[GitHub private vulnerability reporting]({{ site.repository_url }}/security/advisories/new)**. Do not include exploit details in a public issue.
 
-Include, when possible:
+When reporting a problem, include the details you can share privately.
 
-- the commit or version you tested;
-- the operating system and kernel (for Landlock issues);
-- a minimal reproduction that does not contain real secrets or private code;
-- the impact you believe it has, and whether it requires a local account, a malicious repository, or a malicious provider;
-- whether you are willing to be credited.
+- Identify the commit or version you tested.
+- Name the operating system and, for a Landlock issue, the kernel version.
+- Provide a minimal reproduction using sample data. Leave out real secrets and private code.
+- Describe the possible impact and any conditions it depends on, such as a local account, a malicious repository, or a malicious provider.
+- State whether you would like credit.
 
 There is **no bug bounty** and **no response-time guarantee**. This is a pre-1.0 preview maintained without a support contract. If you need a coordinated disclosure timeline, say so in the first message; do not publish details before a fix or mitigation is available.
 
@@ -147,7 +148,7 @@ If you cannot check every box, do not run Bridlewise on that repository.
 
 ## Related
 
-- [Architecture]({{ '/architecture/' | relative_url }}) — the trust boundary and data flow.
-- [Quickstart]({{ '/quickstart/' | relative_url }}) — installation, key home, and troubleshooting.
-- [Roadmap]({{ '/floor/roadmap/' | relative_url }}) — the gaps that are known and not yet closed.
-- [SECURITY.md](../SECURITY.md) — the repository policy.
+- See the [architecture guide]({{ '/architecture/' | relative_url }}) for the trust boundary and data flow.
+- Read the [quickstart]({{ '/quickstart/' | relative_url }}) for installation and key directory troubleshooting.
+- Check the [roadmap]({{ '/floor/roadmap/' | relative_url }}) for open work.
+- Read the repository's [security policy]({{ site.security_url }}) for its reporting instructions.
