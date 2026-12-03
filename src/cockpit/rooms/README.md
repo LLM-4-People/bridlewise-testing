@@ -22,6 +22,7 @@ The cockpit rooms: the full-screen surfaces summoned by key — custody, editor,
 - `EditorRoom.svelte` — THE EDITOR ROOM — the project's files, and what you can do.
 - `FolderPicker.svelte` — THE FOLDER PICKER — choose a folder on the server's disk.
 - `InstrumentCell.svelte` — INSTRUMENTS — one instrument cell.
+- `ImprovementSuggestions.svelte` — INSTRUMENTS — an on-demand read of observations and suggestions from the existing server analyzer.
 - `InstrumentsRoom.svelte` — THE INSTRUMENTS ROOM — the honest dashboard.
 - `MicroSweep.svelte` — THE SWITCH — a reel's 24px micro-sweep.
 - `Monitor.svelte` — INSTRUMENTS — the pinned-monitor reference.
