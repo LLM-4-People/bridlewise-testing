@@ -28,7 +28,7 @@ That sequence is not a metaphor pasted onto a README. It is the same shape the h
 | **Check** | The check, its before/after, and the delta | [CI]({{ site.repository_url }}/actions/workflows/ci.yml), [CodeQL]({{ site.repository_url }}/actions/workflows/codeql.yml), [secret scan]({{ site.repository_url }}/actions/workflows/secret-scan.yml), [Scorecard]({{ site.repository_url }}/actions/workflows/scorecard.yml) |
 | **Finding** | What a check or detector found, with its derivation | [Issues]({{ site.repository_url }}/issues), [Security tab: code scanning and Dependabot]({{ site.repository_url }}/security) |
 | **Decision** | Allow, deny, stop, retry, or escalate — with a reason | [Discussions]({{ site.repository_url }}/discussions), pull requests, [decision records](decisions) |
-| **Release** | What leaves the harness, and what the record says about it | [The preview release]({{ site.repository_url }}/releases/tag/v0.0.3-preview), [Citation](../CITATION.cff), [Pages](index.md) |
+| **Release** | What leaves the harness, and what the record says about it | [The preview release]({{ site.preview_repository_url }}/releases/tag/v0.0.3-preview), [Citation](../CITATION.cff), [Pages](index.md) |
 
 ## The surfaces, and what they actually prove
 
@@ -83,7 +83,7 @@ Custody means the surfaces exist and someone can inspect them. It does not mean 
 
 ## Releases: an effect with a receipt
 
-The [v0.0.3-preview release]({{ site.repository_url }}/releases/tag/v0.0.3-preview) is the public effect of the release workflow. It carries:
+The [v0.0.3-preview release]({{ site.preview_repository_url }}/releases/tag/v0.0.3-preview) is the public effect of the release workflow. It carries:
 
 - `bridlewise-v0.0.3-preview-source.tar.gz` — the tracked source tree;
 - `bridlewise-v0.0.3-preview-cockpit.tar.gz` — the built static cockpit;
@@ -92,7 +92,7 @@ The [v0.0.3-preview release]({{ site.repository_url }}/releases/tag/v0.0.3-previ
 - `bridlewise-v0.0.3-preview-promotion-receipt.json` — the gate receipt;
 - `SHA256SUMS` — checksums for all assets.
 
-The release is a **prerelease**, and its assets are not OS-signed. All five checksummed assets passed `sha256sum -c` on 2026-10-19 (the release has six assets, including `SHA256SUMS`); all five attested assets passed `gh attestation verify`. The provenance attestation is signed by GitHub's OIDC identity, not by a maintainer key, and it is not a reproducible-build proof. `SHA256SUMS` proves that the bytes you downloaded match the published list. See [Evidence]({{ '/evidence/' | relative_url }}) for the verification commands.
+The release is a **prerelease**. Its published assets include GitHub build provenance. For the exact checksum and attestation coverage of each historical release, follow [Verify a preview release]({{ '/evidence/' | relative_url }}#5-the-release). OS signing and a reproducible build require separate evidence.
 
 ## Rulesets: the gate that exists, and the review that does not
 
@@ -148,7 +148,7 @@ Those are not hidden in a footnote. They are on the [known issues]({{ '/known-is
 
 1. Open the latest [CI run]({{ site.repository_url }}/actions/workflows/ci.yml). Read the job name and the conclusion. Then read the steps.
 2. Open [code scanning]({{ site.repository_url }}/security). Sort by severity. Note what is open, not just what is closed.
-3. Open the [release]({{ site.repository_url }}/releases/tag/v0.0.3-preview). Download `SHA256SUMS` and one asset. Verify the checksum.
+3. Open the [release]({{ site.preview_repository_url }}/releases/tag/v0.0.3-preview). Download `SHA256SUMS` and one asset. Verify the checksum.
 4. Open [branch protection]({{ site.repository_url }}/branches). See which checks are required and which are advisory.
 5. Read [known issues]({{ '/known-issues/' | relative_url }}). Compare it with what the badges imply.
 

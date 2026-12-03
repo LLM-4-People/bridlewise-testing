@@ -25,7 +25,7 @@ All observations below are from the **2026-10-19** public snapshot unless a row 
 | The secret scanner passes | `npm run check:secrets` | Verified: `secret scan: clean` |
 | The audited dependency trees are clean | `npm audit` in the root and engine | Verified: 0 vulnerabilities at the lockfile snapshot |
 | Scorecard runs | [Scorecard]({{ site.repository_url }}/actions/workflows/scorecard.yml) | Verified: score 5.8; heuristic, not an audit |
-| Release assets match their checksums | [v0.0.3-preview]({{ site.repository_url }}/releases/tag/v0.0.3-preview) | Verified with `sha256sum -c` for six listed assets (seven published); prerelease; attestation verified; promotion receipt included |
+| Release assets match their checksums | [v0.0.3-preview]({{ site.preview_repository_url }}/releases/tag/v0.0.3-preview) | Verified with `sha256sum -c` for six listed assets (seven published); prerelease; attestation verified; promotion receipt included |
 | Releases are signed | — | **Not present** |
 | The docs site deploys | [Pages](index.md) | Verified: HTTP 200 |
 | Relative docs links resolve | `npm run docs:links` | Verified: `docs links: clean` |
@@ -84,11 +84,10 @@ CI runs the tracked hooks, both typechecks, the secret scan, the public smoke su
 ## 2. The public smoke suite
 
 ```bash
-git clone {{ site.repository_url }}.git
+git clone {{ site.repository_url }}.git bridlewise
 cd bridlewise
 npm ci
-npm --prefix engine ci
-chmod 600 engine/bridlewise.config.json
+npm run setup:engine
 npm run test:public
 ```
 
@@ -181,31 +180,39 @@ The [Scorecard viewer](https://scorecard.dev/viewer/?uri=github.com/{{ site.repo
 
 ## 5. The release
 
-```bash
-curl -LO {{ site.repository_url }}/releases/download/v0.0.3-preview/SHA256SUMS
-curl -LO {{ site.repository_url }}/releases/download/v0.0.3-preview/bridlewise-v0.0.3-preview-source.tar.gz
-sha256sum -c SHA256SUMS --ignore-missing
-```
+The [preview archive]({{ site.preview_repository_url }}/releases) holds three historical releases. On 2026-11-30 UTC, all 17 downloads matched their published GitHub asset digests. Each release's `SHA256SUMS` file also verified every payload it lists.
 
-Expected (the actual verification on 2026-10-20):
+| Release | Payloads matching `SHA256SUMS` | Published files with a verified GitHub build attestation |
+| --- | ---: | ---: |
+| `v0.0.1-preview` | 3 of 3 | 0 of 4. GitHub returned no attestation for any file. |
+| `v0.0.2-preview` | 5 of 5 | 6 of 6 |
+| `v0.0.3-preview` | 6 of 6 | 7 of 7 |
 
-```text
-./bridlewise-v0.0.3-preview-cockpit.tar.gz: OK
-./bridlewise-v0.0.3-preview-engine-bundle.js: OK
-./bridlewise-v0.0.3-preview-sbom-engine.spdx.json: OK
-./bridlewise-v0.0.3-preview-sbom-web.spdx.json: OK
-./bridlewise-v0.0.3-preview-source.tar.gz: OK
-./bridlewise-v0.0.3-preview-promotion-receipt.json: OK
-```
-
-Download the cockpit archive, engine bundle, both SPDX SBOMs, and the promotion receipt too; the same check covers every asset in `SHA256SUMS`. The `v0.0.3-preview` release is marked **prerelease** and publishes a GitHub build-provenance attestation. It does **not** publish an OS-signed installer, a maintainer signature, a reproducible-build proof, or a hosted deployment.
+The published file count includes `SHA256SUMS` itself. To check the third preview, open a shell in a new empty directory. The numeric repository ID locates the archive even if its name changes.
 
 ```bash
-gh attestation verify bridlewise-v0.0.3-preview-source.tar.gz \
-  --repo {{ site.product_repository }}
+archive_id=1426215854
+repo=$(gh api "repositories/$archive_id" --jq .full_name) || exit 1
+tag=v0.0.3-preview
+gh release download "$tag" --repo "$repo" &&
+  sha256sum --check --strict SHA256SUMS
 ```
 
-The attestation binds the asset digest to the release workflow run and commit under GitHub's OIDC identity. It does not prove the source is correct or the build is reproducible. On 2026-10-20 the command exited `0` for all seven published assets.
+The six listed payloads are the source archive, cockpit archive, engine bundle, two SPDX SBOMs and promotion receipt. A matching checksum establishes that the downloaded bytes agree with the published list.
+
+In the same shell, verify the source archive's build provenance. The certificate retains the repository name used when GitHub Actions signed it. Looking up the attestation by organization and checking the signed repository ID preserves that identity across a rename.
+
+```bash
+commit=$(gh api "repos/$repo/commits/$tag" --jq .sha) || exit 1
+gh attestation verify "bridlewise-$tag-source.tar.gz" \
+  --owner "${repo%/*}" --source-digest "$commit" --source-ref "refs/tags/$tag" \
+  --format json > verified-release.json &&
+  jq -e --arg id "$archive_id" \
+    'any(.[]; .verificationResult.signature.certificate.sourceRepositoryIdentifier == $id)' \
+    verified-release.json
+```
+
+An exit status of zero and `true` bind this asset to the tagged source commit and the original repository through GitHub Actions' signing identity. OS signing, maintainer signatures and reproducible builds require separate evidence.
 
 ## 6. The docs
 
