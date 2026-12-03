@@ -73,6 +73,12 @@ export type TreeReader = Readonly<{
   prefetch(paths: Iterable<string>): void;
 }>;
 
+/** A committed tree's raw blob view, sharing the text reader's bounded batch cache. */
+export type CommitTreeReader = TreeReader & Readonly<{
+  /** Exact blob bytes (a symlink's target), or null for an absent path or gitlink. Each result is a copy: callers cannot mutate the cache. */
+  bytes(path: string): Buffer | null;
+}>;
+
 /**
  * `git <argv>` in `repository` (the directory's own git: no inherited
  * `GIT_DIR` or index; `gc.auto=0`, so no read starts a background collection),
@@ -170,8 +176,8 @@ export function rawDiffEntries(records: readonly string[]): readonly RawDiffEntr
 }
 
 /** The raw tree diff (recursive, no renames) from `from` to `to` in `repository`, each path checked UTF-8 (`tree_reader_path_not_utf8`). */
-export function treeDiff(repository: GitRepository, from: string, to: string): readonly RawDiffEntry[] {
-  const records = nulRecords(gitBytes(repository, ["diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-renames", from, to]));
+export function treeDiff(repository: GitRepository, from: string, to: string, options: Readonly<{ includeTrees?: boolean }> = {}): readonly RawDiffEntry[] {
+  const records = nulRecords(gitBytes(repository, ["diff-tree", "-r", ...(options.includeTrees === true ? ["-t"] : []), "-z", "--raw", "--no-abbrev", "--no-renames", from, to]));
   return rawDiffEntries(records.map((record, index) => (index % 2 === 1 ? utf8Path(record, to) : record.toString("utf8"))));
 }
 
@@ -183,7 +189,7 @@ type CommitEntry = Readonly<{ mode: string; type: string; oid: string; size: num
  * `git cat-file --batch`, in batches whose declared sizes fit half the git
  * output bound.
  */
-export function commitTreeReader(repository: GitRepository, commit: string): TreeReader {
+export function commitTreeReader(repository: GitRepository, commit: string): CommitTreeReader {
   const listing = new Map<string, CommitEntry>();
   for (const record of nulRecords(gitBytes(repository, ["ls-tree", "-r", "-l", "-z", "--full-tree", commit]))) {
     const tab = record.indexOf(0x09);
@@ -191,29 +197,38 @@ export function commitTreeReader(repository: GitRepository, commit: string): Tre
     listing.set(utf8Path(record.subarray(tab + 1), commit), deepFreeze({ mode: mode!, type: type!, oid: oid!, size: size === "-" ? 0 : Number(size) }));
   }
   const sorted = deepFreeze([...listing.keys()].sort());
-  const texts = new Map<string, string | null>();
+  const contents = new Map<string, Buffer | null>();
+  const texts = new Map<string, string>();
   const batchBytes = Math.floor(ROOT_POLICY.runtime.limits.maximumGitOutputBytes / 2);
   const readBatch = (paths: readonly string[]): void => {
     const blobs = paths.filter((path) => listing.get(path)!.type === "blob");
-    for (const path of paths) if (listing.get(path)!.type !== "blob") texts.set(path, null);
+    for (const path of paths) if (listing.get(path)!.type !== "blob") contents.set(path, null);
     if (blobs.length === 0) return;
     const output = gitBytes(repository, ["cat-file", "--batch"], Buffer.from(`${blobs.map((path) => listing.get(path)!.oid).join("\n")}\n`));
+    const decoded = new Map<string, Buffer>();
     let offset = 0;
     for (const path of blobs) {
       const newline = output.indexOf(0x0a, offset);
       const header = output.subarray(offset, newline).toString("utf8").split(" ");
       const size = Number(header[2]);
-      if (header[1] !== "blob" || !Number.isInteger(size)) throw new HarnessError(`git cat-file --batch answered "${header.join(" ")}" for ${path} in ${commit}`, "tree_reader_git_failed");
-      texts.set(path, output.subarray(newline + 1, newline + 1 + size).toString("utf8"));
+      const entry = listing.get(path)!;
+      if (newline < offset || header.length !== 3 || header[0] !== entry.oid || header[1] !== "blob" ||
+        !Number.isSafeInteger(size) || size < 0 || String(size) !== header[2] || size !== entry.size ||
+        newline + 1 + size >= output.length || output[newline + 1 + size] !== 0x0a) {
+        throw new HarnessError(`git cat-file --batch answered an invalid blob frame for ${path} in ${commit}`, "tree_reader_git_failed");
+      }
+      decoded.set(path, Buffer.from(output.subarray(newline + 1, newline + 1 + size)));
       offset = newline + 1 + size + 1;
     }
+    if (offset !== output.length) throw new HarnessError(`git cat-file --batch answered trailing bytes for ${commit}`, "tree_reader_git_failed");
+    for (const [path, bytes] of decoded) contents.set(path, bytes);
   };
   const prefetch = (wanted: Iterable<string>): void => {
     let batch: string[] = [];
     let bytes = 0;
     for (const path of new Set(wanted)) {
       const entry = listing.get(path);
-      if (entry === undefined || texts.has(path)) continue;
+      if (entry === undefined || contents.has(path)) continue;
       if (batch.length > 0 && bytes + entry.size > batchBytes) {
         readBatch(batch);
         batch = [];
@@ -224,6 +239,11 @@ export function commitTreeReader(repository: GitRepository, commit: string): Tre
     }
     if (batch.length > 0) readBatch(batch);
   };
+  const content = (path: string): Buffer | null => {
+    if (!listing.has(path)) return null;
+    if (!contents.has(path)) prefetch([path]);
+    return contents.get(path) ?? null;
+  };
   return deepFreeze({
     label: commit,
     paths: () => sorted,
@@ -232,9 +252,17 @@ export function commitTreeReader(repository: GitRepository, commit: string): Tre
       return entry === undefined ? null : deepFreeze({ mode: entry.mode, oid: entry.oid });
     },
     text(path: string): string | null {
-      if (!listing.has(path)) return null;
-      if (!texts.has(path)) prefetch([path]);
-      return texts.get(path) ?? null;
+      const cached = texts.get(path);
+      if (cached !== undefined) return cached;
+      const bytes = content(path);
+      if (bytes === null) return null;
+      const text = bytes.toString("utf8");
+      texts.set(path, text);
+      return text;
+    },
+    bytes(path: string): Buffer | null {
+      const bytes = content(path);
+      return bytes === null ? null : Buffer.from(bytes);
     },
     prefetch,
   });
