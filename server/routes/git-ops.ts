@@ -9,7 +9,7 @@
  * GET /api/git/status?path=<project> — full git status
  *
  * (filesystem access owner): project-ownership is enforced at the
- * BRIDGE (git-ops-bridge.ts via server/fs-gate.ts), NOT in the route. The
+ * BRIDGE (git-ops-bridge.ts via server/filesystem/fs-gate.ts), NOT in the route. The
  * route resolves the authenticated user + passes the `FsGate` to the
  * bridge; the bridge calls `assertProjectPathOwnership` at the choke
  * point. The per-route `requireProjectByPath` is removed.
