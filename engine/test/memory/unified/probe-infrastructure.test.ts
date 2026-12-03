@@ -66,23 +66,27 @@ test("probe-infrastructure: continuity probes cycle to exactly 300 at small nTur
   const s = new ConversationSummary({ tokenBudget: 200 });
   for (let t = 1; t <= 100; t += 1) s.recordTurn(t, t % 2 === 0 ? "edit" : "review");
   const inSummary = s.pickContinuityProbeTurns(300, 100);
+  assert.ok(inSummary.length > 0, "cycling requires an actual included turn");
   // Fewer than 300 distinct turns available — cycle to reach 300.
   const probeTurns: number[] = [];
   for (let i = 0; i < 300; i += 1) probeTurns.push(inSummary[i % inSummary.length]!);
   assert.equal(probeTurns.length, 300);
   let hits = 0;
-  for (const t of probeTurns) if (s.isTurnInSummary(t)) hits += 1;
+  for (const t of probeTurns) {
+    if (s.isTurnInSummary(t) && new RegExp(`(?:\\n| )T${t}:(?:edit|review)(?=\\s|$)`).test(s.buildBlock())) hits += 1;
+  }
   assert.equal(hits, 300, "cycled continuity probes must all hit");
 });
 
-test("probe-infrastructure: continuity probes reach 300 distinct at large nTurns", () => {
+test("probe-infrastructure: distinct continuity turns are limited to the budgeted summary", () => {
   const s = new ConversationSummary({ tokenBudget: 200 });
-  for (let t = 1; t <= 10000; t += 1) s.recordTurn(t, "review");
+  for (let t = 1; t <= 10000; t += 1) s.recordTurn(t, `review_${t}`);
   const inSummary = s.pickContinuityProbeTurns(300, 10000);
-  assert.ok(inSummary.length >= 100, `expected >=100 in-summary turns, got ${inSummary.length}`);
-  let hits = 0;
-  for (const t of inSummary) if (s.isTurnInSummary(t)) hits += 1;
-  assert.equal(hits, inSummary.length, "every picked turn must be in summary");
+  const rendered = [...s.buildBlock().matchAll(/(?:\n| )T(\d+):review_\d+(?=\s|$)/g)].map((match) => Number(match[1]));
+  assert.ok(rendered.length > 0);
+  assert.deepEqual(inSummary, rendered, "distinct probes name only topics the model receives");
+  assert.equal(new Set(inSummary).size, inSummary.length);
+  assert.equal(s.isTurnInSummary(1), false, "old recorded turns outside the summary do not count as hits");
 });
 
 // --- Flow probes: 100 distinct checks all pass at every nTurns ---
