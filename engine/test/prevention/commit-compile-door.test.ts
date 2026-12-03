@@ -218,6 +218,11 @@ test("DRIVEN: a commit staging no code runs NEITHER compile leg — the machiner
 
   writeFile(root, "docs/notes.md", "# documentation only\n");
   execFileSync("git", ["add", "-A"], { cwd: root, stdio: "pipe" });
+  const refused = commit(root, "docs only");
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /"docs\/notes\.md":1: writing_sentence_case/u);
+  writeFile(root, "docs/notes.md", "# Documentation only\n");
+  execFileSync("git", ["add", "--", "docs/notes.md"], { cwd: root, stdio: "pipe" });
   const accepted = commit(root, "docs only");
   assert.equal(accepted.status, 0, `a docs-only commit was refused: ${accepted.stderr}`);
   assert.equal(
@@ -525,7 +530,7 @@ test("DRIVEN: a commit that DELETES a guarded hook, or stages one that no longer
     assert.equal(commitCount(root), "1");
   }
   // A hook edited but still handing over is an ordinary change.
-  writeFile(root, join(HOOKS_DIRECTORY, HOOK_NAME), `${readFileSync(join(root, HOOKS_DIRECTORY, HOOK_NAME), "utf8")}# a comment\n`);
+  writeFile(root, join(HOOKS_DIRECTORY, HOOK_NAME), `${readFileSync(join(root, HOOKS_DIRECTORY, HOOK_NAME), "utf8")}# A comment\n`);
   execFileSync("git", ["add", "-A"], { cwd: root, stdio: "pipe" });
   const accepted = commit(root, "comment in the hook");
   assert.equal(accepted.status, 0, accepted.stderr);
@@ -578,7 +583,7 @@ test("DRIVEN: a commit that turns a workflow lesson to acted must name it in a L
   assert.equal(named.status, 0, named.stderr);
   assert.match(execFileSync("git", ["log", "-1", "--format=%B"], { cwd: root, encoding: "utf8" }), /^Lesson: L-2026-01-01-x$/mu);
   // A later edit of an already-acted lesson needs no trailer.
-  writeFile(root, path, `${lesson("acted\nacted_in: [run-tc.sh]")}more\n`);
+  writeFile(root, path, `${lesson("acted\nacted_in: [run-tc.sh]")}More detail.\n`);
   execFileSync("git", ["add", "--", path], { cwd: root, stdio: "pipe" });
   assertCommitted(root, "edit the acted lesson");
 });
@@ -633,7 +638,7 @@ test("DRIVEN: a --no-ff MERGE of a branch whose own commit acted on a lesson (wi
   execFileSync("git", ["add", "--", path], { cwd: root, stdio: "pipe" });
   assertCommitted(root, "act on the lesson\n\nLesson: L-2026-01-01-merged");
   git(root, "checkout", "-q", main);
-  writeFile(root, "note.md", "unrelated\n");
+  writeFile(root, "note.md", "Unrelated change.\n");
   execFileSync("git", ["add", "--", "note.md"], { cwd: root, stdio: "pipe" });
   assertCommitted(root, "an unrelated change on the main line");
   const merged = git(root, "merge", "--signoff", "--no-ff", "-q", "-m", "merge: workspace side", "side");
@@ -647,7 +652,7 @@ test("DRIVEN: a --no-ff MERGE of a branch whose own commit acted on a lesson (wi
   execFileSync("git", ["add", "--", other.path], { cwd: other.root, stdio: "pipe" });
   assert.equal(git(other.root, "commit", "-s", "-q", "--no-verify", "-m", "act without the trailer").status, 0);
   git(other.root, "checkout", "-q", other.main);
-  writeFile(other.root, "note.md", "unrelated\n");
+  writeFile(other.root, "note.md", "Unrelated change.\n");
   execFileSync("git", ["add", "--", "note.md"], { cwd: other.root, stdio: "pipe" });
   assertCommitted(other.root, "an unrelated change on the main line");
   const before = commitCount(other.root);
@@ -760,7 +765,7 @@ test("DRIVEN: a commit adding a host's home path is refused by the shipped hook,
   const refused = commit(root, "a note");
   assert.notEqual(refused.status, 0, "a home path reached a commit");
   assert.ok(refused.stderr.includes("docs/notes.md:1: an added line names an absolute home path [home-path] (added_content_private)"), refused.stderr);
-  assert.doesNotMatch(refused.stderr, /mkeller7/u, "the refusal echoed the account");
+  assert.doesNotMatch(refused.stderr, /mkeller7|ran from|writing_sentence_case/u);
 });
 
 test("DRIVEN: the required commit-records check refuses, over a branch's commits, what a skipped hook let through — and a merge that brings in a named deletion needs no new trailer", () => {
@@ -820,7 +825,7 @@ test("DRIVEN: a commit that removes the execute bit from a tracked hook is REFUS
   assert.equal(commitCount(root), "1");
   // A non-executable document beside the hooks is not a hook: adding one passes.
   execFileSync("git", ["update-index", "--chmod=+x", "--", join(HOOKS_DIRECTORY, HOOK_NAME)], { cwd: root, stdio: "pipe" });
-  writeFile(root, join(HOOKS_DIRECTORY, "README.md"), "# hooks\n");
+  writeFile(root, join(HOOKS_DIRECTORY, "README.md"), "# Hooks\n");
   execFileSync("git", ["add", join(HOOKS_DIRECTORY, "README.md")], { cwd: root, stdio: "pipe" });
   const accepted = commit(root, "a plain document beside the hooks");
   assert.equal(accepted.status, 0, accepted.stderr);
@@ -848,10 +853,10 @@ test("DRIVEN: a commit that itself drops a protected staged blob (a committed `g
   // wf1b-correctness §2 N4: the natural slip was committed with no word —
   // the change was "part of the commit", and after it nothing says so again.
   const root = compileFixtureRepository("pass");
-  writeFile(root, "docs/tracked.md", "# committed\n");
+  writeFile(root, "docs/tracked.md", "# Committed\n");
   execFileSync("git", ["add", "-A"], { cwd: root, stdio: "pipe" });
   assertCommitted(root, "baseline");
-  writeFile(root, "docs/tracked.md", "# committed\nan inherited staged edit\n");
+  writeFile(root, "docs/tracked.md", "# Committed\nAn inherited staged edit.\n");
   execFileSync("git", ["add", "docs/tracked.md"], { cwd: root, stdio: "pipe" });
   recordIndexBaseline(root);
   execFileSync("git", ["rm", "-q", "--cached", "docs/tracked.md"], { cwd: root, stdio: "pipe" });
