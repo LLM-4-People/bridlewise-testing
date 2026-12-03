@@ -1,4 +1,5 @@
 /** Locates authored display text in structured metadata without treating identifiers or example payloads as prose. */
+import { parseFragment } from "parse5";
 import { CST, isAlias, isMap, isScalar, isSeq, LineCounter, parseAllDocuments, type Scalar } from "yaml";
 import { extractMarkdownWriting } from "../../../shared/markdown.ts";
 import type { WritingSpan } from "../../../shared/writing/policy.ts";
@@ -160,7 +161,8 @@ function scalarSpans(source: string, node: Scalar<string>, lines: LineCounter, k
     }
   }
   const authored = githubStaticText(physicalText);
-  if (authored === undefined || !/[A-Za-z]{2}/u.test(authored) || FORMAT.test(authored) || /<\/?[A-Za-z][^>]*>/u.test(authored)) return [];
+  if (authored === undefined || !/[A-Za-z]{2}/u.test(authored) || FORMAT.test(authored)) return [];
+  if (authored.includes("<") && parseFragment(authored).childNodes.some(node => "tagName" in node)) return [];
   const previousUnitLine = new Map<string, number>();
   return extractMarkdownWriting(authored).flatMap(span => {
     const previous = span.unit === undefined ? undefined : previousUnitLine.get(span.unit);

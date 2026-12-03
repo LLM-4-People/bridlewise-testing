@@ -54,7 +54,7 @@ export function writingMatcher(policy: WritingPolicy = DEFAULT_WRITING_POLICY) {
     }
     // Inventory metadata includes code literals. The parser supplies visible prose separately.
     if (span.kind === "file-description") {
-      const stem = span.subject?.replace(/^.*[\\/]/u, "").replace(/\.[^.]+$/u, "");
+      const stem = span.subject?.split(/[\\/]/u).at(-1)?.replace(/\.[^.]+$/u, "");
       const description = source.trim().replace(/^[\s:,.\-–—]+/u, "").replaceAll("`", "").toLowerCase();
       if (stem && description === "the " + stem.toLowerCase() + " module.") {
         hits.push({rule: "writing_file_description", start: 0, end: source.length});
