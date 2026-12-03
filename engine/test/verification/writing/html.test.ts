@@ -1,3 +1,4 @@
+import samples from "./markup-samples.json" with { type: "json" };
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -6,9 +7,9 @@ import { htmlWritingSpans, isWritingTemplateSource, maskWritingTemplates, writin
 test("HTML authorship includes visible labels, accessible attributes, titles and localized literal text", () => {
   const source = [
     "<!doctype html>",
-    '<html lang="fr"><head><title>Build &amp; review</title></head>',
+    samples.html.documentTitle,
     "<body>",
-    '<button aria-label="Open&#32;project" title="Next action"><span>Open</span> project</button>',
+    samples.html.button,
     '<img src="https://example.invalid/MACHINE_DATA" alt="Project preview">',
     '<input type="submit" value="Save changes" name="MACHINE_NAME">',
     '<input type="text" value="MACHINE_DATA" class="MACHINE_CLASS" data-label="MACHINE_DATA">',
@@ -55,12 +56,12 @@ test("HTML literal and quoted-data regions do not become authored prose", () => 
 });
 
 test("entities decode once and entity newlines do not create physical source lines", () => {
-  const spans = htmlWritingSpans("entities.html", "<p>First&#10;second &amp;mdash; &mdash;\nActual second line &amp;amp;.</p>");
+  const spans = htmlWritingSpans("entities.html", samples.html.paragraph);
   assert.deepEqual(spans.map(({ line, text, decoded, sentenceStart }) => ({ line, text, decoded, sentenceStart })), [
-    { line: 1, text: "First\nsecond &mdash; —", decoded: true, sentenceStart: true },
-    { line: 2, text: "\nActual second line &amp;.", decoded: true, sentenceStart: undefined },
+    { line: 1, text: samples.html.cookedParagraphFirstLine, decoded: true, sentenceStart: true },
+    { line: 2, text: samples.html.cookedParagraphSecondLine, decoded: true, sentenceStart: undefined },
   ]);
-  const labels = htmlWritingSpans("attributes.html", '<button aria-label="First&#10;Second\nPhysical&#32;third">Open</button>');
+  const labels = htmlWritingSpans("attributes.html", samples.html.attribute);
   assert.deepEqual(labels.map(({ line, text }) => ({ line, text })), [
     { line: 1, text: "First\nSecond" },
     { line: 2, text: "\nPhysical third" },
@@ -161,7 +162,7 @@ test("HTML soft wraps and empty continuation parts concatenate verbatim in one p
 test("HTML optional end tags and implied table containers retain authored text", () => {
   assert.deepEqual(htmlWritingSpans("list.html", "<ul><li>First item<li>Second item</ul>").map((span) => span.text), ["First item", "Second item"]);
   assert.deepEqual(htmlWritingSpans("table.html", "<table><tr><td>Cell text</td></tr></table>").map((span) => span.text), ["Cell text"]);
-  assert.deepEqual(htmlWritingSpans("title.html", "<title>Fish &lt;em&gt; only</title>").map((span) => span.text), ["Fish <em> only"]);
+  assert.deepEqual(htmlWritingSpans("title.html", samples.html.escapedTitle).map((span) => span.text), ["Fish <em> only"]);
 });
 
 test("malformed HTML is an explicit bounded refusal rather than an empty result", () => {
@@ -260,7 +261,7 @@ test("inline CSS uses the shared helper with physical HTML locations", () => {
   assert.deepEqual(styles.map((span) => span.line), [3, 5]);
   const thirdLine = htmlWritingSpans("wrapped-style.html", ['<p style="color: red;', 'opacity: 1;', 'text-transform: uppercase">Read.</p>'].join("\n"));
   assert.deepEqual(thirdLine.filter((span) => span.kind === "case-style").map((span) => span.line), [3]);
-  const entityNewline = htmlWritingSpans("style-entity.html", '<p style="color: red;&#10;text-transform: uppercase">Visible text.</p>');
+  const entityNewline = htmlWritingSpans("style-entity.html", samples.html.inlineStyle);
   assert.deepEqual(entityNewline.filter((span) => span.kind === "case-style").map((span) => span.line), [1]);
 });
 

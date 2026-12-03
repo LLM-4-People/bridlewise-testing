@@ -1,3 +1,4 @@
+import samples from "./markup-samples.json" with { type: "json" };
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parse } from "svelte/compiler";
@@ -31,15 +32,15 @@ test("Svelte authored labels and prose share markup flow without reading script 
 });
 
 test("Svelte entities decode once while physical source lines remain authoritative", () => {
-  const spans = svelteWritingSpans("Entities.svelte", "<p>First&#10;second &amp;mdash;\nSecond &amp;amp;.</p>");
+  const spans = svelteWritingSpans("Entities.svelte", samples.svelte.paragraph);
   assert.deepEqual(spans.map(({ line, text }) => ({ line, text })), [
-    { line: 1, text: "First second &mdash;" },
-    { line: 2, text: "\nSecond &amp;." },
+    { line: 1, text: samples.svelte.cookedFirstLine },
+    { line: 2, text: samples.svelte.cookedSecondLine },
   ]);
   assert.equal(spans[0]?.unit, spans[1]?.unit);
   assert.equal(spans[0]?.sentenceStart, true);
   assert.equal(spans[1]?.sentenceStart, undefined);
-  const attributes = svelteWritingSpans("Labels.svelte", '<button aria-label="First&#10;second\nPhysical third">Open</button>');
+  const attributes = svelteWritingSpans("Labels.svelte", samples.svelte.attribute);
   assert.deepEqual(attributes.map(({ line, text }) => ({ line, text })), [
     { line: 1, text: "First second" },
     { line: 2, text: "\nPhysical third" },
@@ -54,10 +55,10 @@ test("Svelte output expressions admit literal branches and quasis, never dynamic
     '<p>{label || "Fallback label"}</p>',
     '<p>{t("TRANSLATION_KEY")}</p><p>{user.message}</p>',
     '<p>{`Hello ${user.name} there`}</p>',
-    '<p>{"&mdash;"}</p>',
+    samples.svelte.expression,
   ].join("\n");
   const spans = svelteWritingSpans("Expressions.svelte", source);
-  assert.deepEqual(spans.filter((span) => !span.opaque).map((span) => span.text), ["Open task", "Close task", "Shown now", "Fallback label", "Hello ", " there", "&mdash;"]);
+  assert.deepEqual(spans.filter((span) => !span.opaque).map((span) => span.text), ["Open task", "Close task", "Shown now", "Fallback label", "Hello ", " there", samples.svelte.literalDash]);
   const branches = spans.filter((span) => span.line === 1 && !span.opaque);
   assert.ok(branches.every((span) => span.sentenceStart === true));
   assert.notEqual(branches[0]?.unit, branches[1]?.unit);
@@ -138,7 +139,7 @@ test("Svelte HTML comments reuse Markdown authorship while script comments stay 
 
 test("Svelte root CSS, static style attributes and style directives reuse the CSS owner", () => {
   const source = [
-    '<p style="color: red;&#10;text-transform: uppercase">Visible text.</p>',
+    samples.svelte.inlineStyle,
     '<button style:text-transform="uppercase">Open</button>',
     "<style>",
     "p { text-transform: uppercase; }",

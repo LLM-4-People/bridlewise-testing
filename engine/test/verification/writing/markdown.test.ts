@@ -1,3 +1,4 @@
+import samples from "./markup-samples.json" with { type: "json" };
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -47,7 +48,7 @@ test("Inline HTML in a heading preserves grammatical position and each changed l
 test("The homepage format keeps Markdown prose, HTML sections and generated expressions separate", () => {
   const source = ["---", "layout: default", "---", "# View the guide", "",
     '<section class="hero">', '  <h2>Getting Started</h2>', "",
-    '  <p>{{ site.title }} Review &mdash; then submit.</p>', "</section>",
+    samples.markdown.templateParagraph, "</section>",
     "", "## Use the examples", "", "The argument `<path>` accepts a filename."].join("\n");
   assert.deepEqual(findings(source), [
     {line: 7, rule: "writing_sentence_case"}, {line: 9, rule: "writing_em_dash"},

@@ -1,6 +1,7 @@
 import { canonicalJson } from "../../src/kernel/integrity.ts";
 import { parse } from "@babel/parser";
 
+import { escapeHtml } from "../../../shared/markup.ts";
 import { WRITING_MARKUP, writingMarkupFlow, isExternalWritingQuote, type WritingSpan } from "../../../shared/writing/policy.ts";
 import { InputError } from "../../src/kernel/errors.ts";
 import {
@@ -13,6 +14,7 @@ import {
 } from "../../src/quality-packs/prevention/ast-helpers.ts";
 
 export type ParseResult = ReturnType<typeof parse>;
+const escapedAmpersand = escapeHtml("&");
 
 /** Keep the syntax judge and extraction on the same strict Babel parse. */
 export function parseWritingCode(path: string, source: string): ParseResult {
@@ -253,7 +255,7 @@ export function codeWritingSpans(path: string, source: string, parsed: ParseResu
         continue;
       }
       const entity = entities.get(rawIndex);
-      if (entity && (entity.startsWith("&#") || entity === "&amp;" || cooked[cookedIndex] !== "&")) {
+      if (entity && (entity.startsWith("&#") || entity === escapedAmpersand || cooked[cookedIndex] !== "&")) {
         cookedIndex += cooked.codePointAt(cookedIndex)! > 0xffff ? 2 : 1;
         rawIndex += entity.length;
         continue;
