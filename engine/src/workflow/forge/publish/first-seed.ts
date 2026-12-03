@@ -122,7 +122,7 @@ function installOfferGuard(root: string, refs: ReadonlyMap<string, string>): voi
  * Exercise the native create-only offer. The sender is always newly owned. The caller supplies
  * a trusted local bare receiver. The workflow creates its own receiver and accepts no target URL.
  */
-export function rehearseFirstSeedToFile(receiver: GitRepository, temporaryRoot: string, source: string, sourceBranch: string, expected: ProductSeed, fetchTimeoutMs: number, pushTimeoutMs: number) {
+function transferFirstSeedToFile(receiver: GitRepository, temporaryRoot: string, source: string, sourceBranch: string, expected: ProductSeed, fetchTimeoutMs: number, pushTimeoutMs: number, selection: "full" | "product-branch") {
   const destination = resolveLocation(receiver.root, "local bare receiver");
   const local = nativeObjectRepository({ ...receiver, root: destination });
   const git = (args: string[]) => gitOutput(local, args, { environment: gitEnvironment }).stdout.toString("utf8").trim();
@@ -132,7 +132,7 @@ export function rehearseFirstSeedToFile(receiver: GitRepository, temporaryRoot: 
   try {
     const sender = { ...receiver, root };
     const result = prepareFirstSeed(sender, source, sourceBranch, expected, fetchTimeoutMs);
-    const refs = seedDestinations(expected);
+    const refs = selection === "full" ? seedDestinations(expected) : new Map([["refs/heads/product", expected.tip]]);
     for (const ref of refs.keys()) requireDirectRef(local, ref);
     installOfferGuard(root, refs);
     // Keep the remote configuration and hook on the private sender. The underlying Git
@@ -153,12 +153,30 @@ export function rehearseFirstSeedToFile(receiver: GitRepository, temporaryRoot: 
       requireDirectRef(local, ref);
       requireSeed(readRef(local, ref) === oid, "The transferred seed ref differs from the reviewed object.");
     }
-    for (const tag of expected.tags) requireSeed(resolveRevision(local, `refs/tags/${tag.name}`) === tag.commit, "The transferred release tag peels to a different commit.");
+    if (selection === "full") {
+      for (const tag of expected.tags) requireSeed(resolveRevision(local, `refs/tags/${tag.name}`) === tag.commit, "The transferred release tag peels to a different commit.");
+    }
     git(["fsck", "--strict", "--no-reflogs"]);
     return result;
   } finally {
     removeOwnedTemporaryDirectory(root);
   }
+}
+
+/** Transfer the product branch and all reviewed annotated historical tags. */
+export function rehearseFirstSeedToFile(receiver: GitRepository, temporaryRoot: string, source: string, sourceBranch: string, expected: ProductSeed, fetchTimeoutMs: number, pushTimeoutMs: number) {
+  return transferFirstSeedToFile(receiver, temporaryRoot, source, sourceBranch, expected, fetchTimeoutMs, pushTimeoutMs, "full");
+}
+
+/** Verify the full historical source, then offer only the product branch to a private file receiver. */
+export function rehearseProductBranchToFile(receiver: GitRepository, temporaryRoot: string, source: string, sourceBranch: string, expected: ProductSeed, fetchTimeoutMs: number, pushTimeoutMs: number) {
+  const verified = transferFirstSeedToFile(receiver, temporaryRoot, source, sourceBranch, expected, fetchTimeoutMs, pushTimeoutMs, "product-branch");
+  return {
+    createdRef: "refs/heads/product",
+    product: verified.product,
+    tree: verified.tree,
+    verifiedSourceTags: verified.tags,
+  };
 }
 
 /** Rehearse both ends of the file transfer in fresh job-owned bare repositories. */

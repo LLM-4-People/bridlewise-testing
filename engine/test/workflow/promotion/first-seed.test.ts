@@ -3,7 +3,7 @@ import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { gitOutput } from "../../../src/git/tree-reader.ts";
-import { createFirstSeedRefs, rehearseFirstSeed, rehearseFirstSeedToFile } from "../../../src/workflow/forge/publish/first-seed.ts";
+import { createFirstSeedRefs, rehearseFirstSeed, rehearseFirstSeedToFile, rehearseProductBranchToFile } from "../../../src/workflow/forge/publish/first-seed.ts";
 import { inspectFirstSeed } from "../../../scripts/tooling/seed-product.ts";
 import { githubClient } from "../../../src/workflow/forge/github.ts";
 import { memoryCredential } from "../../../src/workflow/forge/credentials.ts";
@@ -92,6 +92,34 @@ test("The file receiver creates the whole seed together and refuses preexisting 
     assert.deepEqual(actual.split("\n").sort(), [...before].map(([ref, oid]) => `${ref} ${oid}`).sort(), variant);
     assert.deepEqual(readdirSync(temporary), []);
   }
+});
+
+test("The branch-only rehearsal verifies the historical tags and transfers only the product branch", () => {
+  const fixture = promotionFixture("product-branch-seed");
+  const first = fixture.tip(TARGET);
+  fixture.git(["tag", "-a", "v1", first, "-m", "original release"]);
+  const tip = fixture.commit(TARGET, { "later.txt": "published product" });
+  const tag = { name: "v1", object: fixture.git(["rev-parse", "refs/tags/v1"]), commit: first };
+  const receiver = { ...fixture.repository, root: createTempDir("product-branch-receiver-") };
+  const git = (argv: string[]) => gitOutput(receiver, argv).stdout.toString("utf8").trim();
+  git(["init", "--bare", "--template=", "."]);
+  git(["fetch", "--no-tags", fixture.root, `refs/heads/${SOURCE}:refs/heads/main`]);
+  const refs = () => git(["for-each-ref", "--format=%(refname) %(objectname)"]).split("\n");
+  const before = refs();
+  const senders = createTempDir("product-branch-senders-");
+  const transfer = (tags: typeof tag[]) => rehearseProductBranchToFile(receiver, senders, fixture.root, TARGET,
+    { tip, tags }, receiver.timeoutMs, receiver.timeoutMs);
+  assert.throws(() => transfer([]), /tag inventory changed/u);
+  assert.throws(() => transfer([{ ...tag, object: tip }]), /source tag moved/u);
+  assert.deepEqual(refs(), before);
+  assert.deepEqual(transfer([tag]), {
+    createdRef: "refs/heads/product", product: tip, tree: fixture.git(["rev-parse", `${tip}^{tree}`]), verifiedSourceTags: [tag],
+  });
+  const after = [...before, `refs/heads/product ${tip}`].sort();
+  assert.deepEqual(refs(), after);
+  assert.throws(() => transfer([tag]), /atomic first-seed offer was refused/u);
+  assert.deepEqual(refs(), after);
+  assert.deepEqual(readdirSync(senders), []);
 });
 
 test("seed installation is create-only, refuses partial or conflicting refs, and recognizes a complete exact recovery", () => {
