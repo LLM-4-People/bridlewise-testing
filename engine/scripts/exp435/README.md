@@ -1,12 +1,15 @@
 # EXP435 — context-trim comparison
 
-The EXP435 comparison: C16 (evict-to-zero) against C09 plus summary, for context-trim token efficiency versus continuity.
+EXP435 compared evicting earlier context (C16) with keeping a hierarchical
+summary of earlier turns (C09). The model-backed worker has been retired.
+The remaining `compare.mjs` script depends on that worker and cannot run in
+this checkout.
 
-## What each file does
+Bridlewise uses the [conversation summary implementation](../../src/memory/unified/conversation-summary.ts)
+to retain turn topics within a token budget. To check which turns the summary
+retains, run this [unified memory test](../../test/memory/unified/unified.test.ts)
+from the `engine/` directory. It uses two turns and needs no model.
 
-- `compare.mjs` — the comparison runner.
-- `run-5000.sh` — the 5000-run wrapper for the long-task runner.
-
-## Where it lives and what consumes it
-
-The folder lives at `engine/scripts/exp435/`. These are experiment runners and artifacts, driven by hand during the experiment; the validated techniques are promoted into the engine source.
+```sh
+node scripts/tooling/test-guards.ts '--test-name-pattern=^unified/conversation-summary: isTurnInSummary$' test/memory/unified/unified.test.ts
+```
