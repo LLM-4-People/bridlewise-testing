@@ -4,6 +4,8 @@ import { strict as assert } from "node:assert";
 import { lstatSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ROOT_POLICY } from "../../src/kernel/root-policy.ts";
+import { indexEntries } from "../../src/git/index-entries.ts";
+import { repositoryRootCapabilityExpectedNativeFileMode } from "../../src/filesystem/repository-root-capability-contracts.ts";
 import { createTempDir } from "../support/temp-dir.ts";
 
 const REPO_ROOT = new URL("../../", import.meta.url).pathname;
@@ -138,108 +140,89 @@ describe("Git freshness (commit after each round so git stays a reliable restore
 });
 
 /**
- * THE HALF OF "THE WORKING TREE MATCHES THE COMMITTED STATE" THAT
- * `git status` CANNOT SEE.
- *
- * Git records exactly one permission bit — the executable one — so a tracked
- * file's mode can change on disk and every check above stays green. It did:
- * 53 tracked files sat at 0600 against 100644 in the index, including
- * `bridlewise.config.json`, the single source of truth for configuration.
- * The cause was the atomic writer, whose rename replaces the inode and
- * therefore installs the temp file's private mode over the target's; the fix
- * lives at that writer, and this is the check that would have named it.
- *
- * POPULATION, re-derived on every run and never listed: every regular file in
- * `git ls-files -s`, compared against `lstat`. The expected mode is not a
- * constant either — it is the MAJORITY disk mode among tracked non-executable
- * files, so a machine with a different umask judges itself by its own tree
- * instead of failing against a number written on another one. What is
- * asserted is agreement, and the floor below makes a universe that collapsed
- * to nothing fail rather than certify a clean tree.
+ * Git records the executable class, while the checkout creator and file
+ * writers determine its remaining permission bits. The shared index reader
+ * supplies the tracked population, and the same raw-file policy as checkout
+ * settlement determines whether a file must stay private. Non-executable
+ * public source keeps the group-read floor; every classified private file
+ * has its exact mode, regardless of the executable class recorded by Git.
  */
-describe("tracked files keep the permissions the rest of the tree has", () => {
-  test("no tracked file has drifted away from the tree's own file mode", () => {
-    const listing = execSync("git ls-files -s", {
-      cwd: REPO_ROOT,
-      encoding: "utf8",
-      maxBuffer: 1 << 28,
-      timeout: 30000,
-    });
+const NON_OWNER_PERMISSIONS = 0o077;
+const GROUP_READ = 0o040;
+type TrackedMode = Readonly<{ path: string; indexMode: string; diskMode: number }>;
 
-    const tracked: { path: string; indexMode: string; diskMode: number }[] = [];
-    for (const line of listing.split("\n")) {
-      const m = /^(\d{6}) [0-9a-f]+ \d+\t(.*)$/.exec(line);
-      if (m === null) continue;
-      let stat;
-      try {
-        stat = lstatSync(`${REPO_ROOT}${m[2]}`);
-      } catch {
-        continue; // deleted in the working tree — the check above owns that
-      }
-      if (!stat.isFile()) continue;
-      tracked.push({ path: m[2]!, indexMode: m[1]!, diskMode: stat.mode & 0o7777 });
-    }
+/** One policy judgement shared by the live census and its planted inputs. */
+function sourceModeFailure(file: TrackedMode): string | null {
+  const expected = repositoryRootCapabilityExpectedNativeFileMode(file.path);
+  if ((expected & NON_OWNER_PERMISSIONS) === 0) {
+    return file.diskMode === expected ? null :
+      `${JSON.stringify(file.path)} classified private: ${file.diskMode.toString(8)} instead of ${expected.toString(8)}`;
+  }
+  if (file.indexMode !== "100644") return null;
+  return (file.diskMode & GROUP_READ) !== 0 ? null :
+    `${JSON.stringify(file.path)} is no longer group-readable (${file.diskMode.toString(8)})`;
+}
 
-    // LIVENESS: a listing that came back empty must fail rather than pass.
-    assert.ok(
-      tracked.length > 500,
-      `only ${tracked.length} tracked files were read — the scan lost its universe and cannot certify anything`,
-    );
+describe("tracked file modes retain the shared checkout policy", () => {
+  test("tracked non-executable public source stays group-readable and every classified private file keeps its exact mode", () => {
+    const tracked: TrackedMode[] = indexEntries(REPO_ROOT, "directory")
+      .filter((entry) => entry.stage === 0)
+      .flatMap((entry) => {
+        const stats = lstatSync(join(REPO_ROOT, entry.path), { throwIfNoEntry: false });
+        // A deleted tracked file stays the freshness arm's subject. Any
+        // other I/O refusal propagates instead of hiding a lost census.
+        return stats?.isFile() === true
+          ? [{ path: entry.path, indexMode: entry.mode, diskMode: stats.mode & 0o7777 }]
+          : [];
+      });
+    assert.ok(tracked.length > 500,
+      `only ${tracked.length} tracked files were read — the mode census lost its universe`);
+    const nonExec = tracked.filter((file) => file.indexMode === "100644");
+    assert.ok(nonExec.length > 500, `only ${nonExec.length} tracked non-executable files were found`);
 
-    const nonExec = tracked.filter((f) => f.indexMode === "100644");
-    assert.ok(nonExec.length > 500, `only ${nonExec.length} non-executable tracked files found`);
-
-    // THE RULE IS THE FLOOR THE DEFECT BROKE, NOT THE MAJORITY.
-    //
-    // A majority vote was tried and rejected: this tree carries two umasks'
-    // worth of history (0644 and 0664 among tracked files), so "agree with the
-    // most common mode" would fail on 341 files that no writer touched and
-    // that are committed exactly as they are. Judging by a popularity contest
-    // would make this guard red on arrival and then be silenced, which is how
-    // a guard becomes a comment.
-    //
-    // What the writer actually destroyed is GROUP READABILITY: it took files
-    // to 0600, owner-only, so anything running as another member of the group
-    // — a second checkout, a service account, a container user — stopped being
-    // able to read tracked source, and nothing said so. That is an absolute
-    // property with a real consequence, so it is asserted absolutely.
-    // THE ONE FILE WHOSE MODE IS REQUIRED TO BE OWNER-ONLY, and it is not an
-    // exemption written as prose — it is a positive assertion below. The
-    // configuration document is refused by the config reader itself unless it
-    // is exactly the private mode, so a check demanding the opposite here
-    // would be two owners disagreeing about one fact. Its NAME comes from the
-    // root policy, the same declaration the reader uses, so a rename moves
-    // both together. (An earlier audit counted this file among the drifted
-    // ones; it was never drift. Chmodding it "back" to 0664 stopped the
-    // suite from running at all, which is the enforcement working.)
     const configBasename = ROOT_POLICY.configuration.basename;
-    const configFile = nonExec.find((f) => f.path === configBasename);
-    assert.ok(configFile !== undefined, `${configBasename} is not tracked — the exemption below has no subject`);
-    assert.equal(
-      configFile.diskMode & 0o077,
-      0,
-      `${configBasename} must stay owner-only: the config reader refuses any other mode, and the suite cannot run without it`,
-    );
+    const configFile = nonExec.find((file) => file.path === configBasename);
+    assert.ok(configFile !== undefined, `${configBasename} is not tracked — the private policy has no loader subject`);
+    const requiredConfigMode = Number.parseInt(ROOT_POLICY.configuration.requiredConfigFileMode, 8);
+    assert.equal(repositoryRootCapabilityExpectedNativeFileMode(configBasename), requiredConfigMode,
+      "the canonical classifier and loader must agree about the configuration document");
+    assert.equal(configFile.diskMode, requiredConfigMode,
+      `${configBasename} must retain its loader's exact private mode`);
 
-    const unreadable = nonExec
-      .filter((f) => f.path !== configBasename)
-      .filter((f) => (f.diskMode & 0o040) === 0)
-      .map((f) => `${f.path} ${f.diskMode.toString(8)}`);
+    const failures = tracked.flatMap((file) => {
+      const failure = sourceModeFailure(file);
+      return failure === null ? [] : [failure];
+    });
+    assert.deepEqual(failures, [],
+      `${failures.length} tracked file mode(s) violate the shared checkout policy. ` +
+        "Git records only the executable class. Repair the common creator or writer, " +
+        "using the same policy as checkout settlement.\n  " + failures.slice(0, 20).join("\n  "));
+  });
 
-    assert.deepEqual(
-      unreadable,
-      [],
-      `${unreadable.length} tracked file(s) are no longer group-readable. ` +
-        "git records only the executable bit, so `git status` reports a clean tree while this is true. " +
-        "The usual cause is a writer that renames a private temp file over its target — fix it at the writer, " +
-        "because re-chmodding a list of files leaves the next write to do it again.\n  " +
-        unreadable.slice(0, 20).join("\n  "),
-    );
+  test("the mode judgement distinguishes public readability from every classified private file", () => {
+    const publicPath = "src/mode-fixture.ts";
+    const publicMode = ROOT_POLICY.filesystem.rawFileModes.source;
+    assert.equal(sourceModeFailure({ path: publicPath, indexMode: "100644", diskMode: publicMode }), null);
+    assert.equal(sourceModeFailure({ path: publicPath, indexMode: "100644", diskMode: publicMode | 0o020 }), null,
+      "existing group-write permission does not remove group readability");
+    assert.match(sourceModeFailure({ path: publicPath, indexMode: "100644", diskMode: publicMode & ~NON_OWNER_PERMISSIONS }) ?? "",
+      /no longer group-readable/u);
 
-    // The detector is awake: it can see the mode it is looking for when that
-    // mode is present. Supplied as a value rather than as a file, so nothing
-    // in this tree has to be broken for the check to be proven live.
-    assert.equal((0o600 & 0o040) === 0, true, "the group-readable test does not recognise an owner-only mode");
-    assert.equal((0o644 & 0o040) === 0, false, "the group-readable test rejects a mode it should accept");
+    assert.equal(sourceModeFailure({ path: "run.sh", indexMode: "100755", diskMode: 0o700 }), null,
+      "public executable installation is judged by its existing execute-bit owner");
+
+    const [suffix] = ROOT_POLICY.filesystem.fileModeClassification.configSuffixes;
+    assert.ok(suffix !== undefined, "the private classification fixtures need a declared config suffix");
+    for (const path of [ROOT_POLICY.configuration.basename, `nested/other${suffix}`, `src/line\nbreak${suffix}`]) {
+      const required = repositoryRootCapabilityExpectedNativeFileMode(path);
+      assert.equal(required, ROOT_POLICY.filesystem.rawFileModes.config, path);
+      for (const indexMode of ["100644", "100755"]) {
+        assert.equal(sourceModeFailure({ path, indexMode, diskMode: required }), null, path);
+        for (const addedPermission of [GROUP_READ, 0o004, 0o100]) {
+          assert.match(sourceModeFailure({ path, indexMode, diskMode: required | addedPermission }) ?? "",
+            /classified private/u, `${JSON.stringify(path)} must retain its exact private mode`);
+        }
+      }
+    }
   });
 });
