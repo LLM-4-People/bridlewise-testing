@@ -22,6 +22,9 @@ page_class: home
   </div>
   <p class="hero-note">Developer preview. Not production-ready, not audited, not for sensitive code.</p>
 <!-- END GENERATED: the site's front door -->
+  {% if site.preview_pages_url and site.preview_pages_url != empty %}
+  <p><a class="button" href="{{ site.preview_pages_url | append: 'run-preview/' | escape }}">Try the guided coding demo</a> Follow a recorded fix from the failing test through the patch to the passing check.</p>
+  {% endif %}
 
   <figure class="hero-figure">
     <img src="{{ '/assets/hero.png' | relative_url }}" alt="The Bridlewise cockpit: a run rendered as a causal stream of turns, tool calls, file effects, checks, and findings">
