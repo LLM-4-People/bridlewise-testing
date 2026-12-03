@@ -19,6 +19,7 @@
  */
 
 
+import { TIDEWATER_INPUT_CHECK } from "../../shared/tidewater-fixture.ts";
 import {
   MODEL_EVENT_SCHEMA,
   USAGE_SCHEMA,
@@ -36,6 +37,7 @@ export function buildStreamModelEvents(): readonly ModelEvent[] {
   // Previously each event had its own random callId, which broke callId-based
   // row tracking and didn't reflect real stream semantics.
   const toolCallId = `call-${randomUuid()}`;
+  const toolArguments = { path: TIDEWATER_INPUT_CHECK.path };
   const events: unknown[] = [
     { sequence: 0, protocol: "openai-responses", type: "start", responseId: `resp-${randomUuid()}` },
     {
@@ -43,14 +45,14 @@ export function buildStreamModelEvents(): readonly ModelEvent[] {
       protocol: "openai-responses",
       type: "text_delta",
       outputIndex: 0,
-      delta: "The server architecture follows a ",
+      delta: `The tide calculator checks the request body in \`${TIDEWATER_INPUT_CHECK.path}\`:\n\n`,
     },
     {
       sequence: 2,
       protocol: "openai-responses",
       type: "text_delta",
       outputIndex: 0,
-      delta: "trust-boundary pattern with Zod validation.",
+      delta: ["```ts", TIDEWATER_INPUT_CHECK.line, "```"].join("\n"),
     },
     {
       sequence: 3,
@@ -66,7 +68,7 @@ export function buildStreamModelEvents(): readonly ModelEvent[] {
       type: "tool_call_delta",
       outputIndex: 1,
       callId: toolCallId,
-      argumentsDelta: '{"path":"server/index.ts"}',
+      argumentsDelta: JSON.stringify(toolArguments),
     },
     {
       sequence: 5,
@@ -74,7 +76,7 @@ export function buildStreamModelEvents(): readonly ModelEvent[] {
       type: "tool_call_done",
       outputIndex: 1,
       callId: toolCallId,
-      arguments: { path: "server/index.ts" },
+      arguments: toolArguments,
     },
     {
       sequence: 6,

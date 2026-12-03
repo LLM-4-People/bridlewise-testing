@@ -23,6 +23,8 @@ two cannot drift.
   projection of a unit of backend capability.
 - `event-types.ts` — the inline event-kind vocabulary shown in the chat
   transcript (hallucination, steering, and friends).
+- `tidewater-fixture.ts` — the request check shared by the scripted Tidewater
+  repository and the offline model that reads it during a cockpit capture.
 - `errors.ts` — the error taxonomy: one code set shared by the server and
   the client.
 - `constants.ts` — the shared protocol and schema constants consumed by more
