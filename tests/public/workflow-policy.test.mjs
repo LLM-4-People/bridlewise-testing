@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -6,6 +7,8 @@ import { fileURLToPath } from "node:url";
 
 import { isAlias, isMap, isPair, isScalar, isSeq, LineCounter, parseDocument, visit } from "yaml";
 
+import { requiredChecks } from "../../engine/src/workflow/forge/plan.ts";
+import { walk } from "../../engine/scripts/verification/source-walk.ts";
 import { commandSubstitutions, networkInstalls, shellCommands, shellWords } from "../helpers/network-install.ts";
 
 /**
@@ -27,8 +30,9 @@ import { commandSubstitutions, networkInstalls, shellCommands, shellWords } from
  * every land). The one exemption is named below with its reason.
  *
  * A gating workflow (one the merge queue runs) triggers unconditionally on
- * `pull_request` and `merge_group` (no branch, type or path filter), and its
- * `push` trigger skips no main commit: a required check it produces would
+ * `pull_request` and `merge_group` (no branch or path filter), and its
+ * explicit PR activity set covers opened, synchronize, reopened and ready_for_review.
+ * Its `push` trigger skips no main commit: a required check it produces would
  * otherwise stay pending on every PR a filter skips.
  *
  * Contributions from forks are safe by design (github-only §10.1), judged
@@ -62,6 +66,10 @@ const WORKFLOW_DIRECTORY = ".github/workflows";
 
 const PER_RUN_GROUP = "github.event_name == 'pull_request' && github.ref || github.run_id";
 const PULL_REQUEST_ONLY_CANCEL = "${{ github.event_name == 'pull_request' }}";
+const QUALIFYING_SYNC = "github.event_name == 'pull_request' && github.event.action == 'synchronize' && !github.event.pull_request.draft";
+const SYNC_OR_RUN_GROUP = QUALIFYING_SYNC + " && github.ref || github.run_id";
+const SYNC_ONLY_CANCEL = "${{ " + QUALIFYING_SYNC + " }}";
+const RUN_GROUP_KEYS = [PER_RUN_GROUP, SYNC_OR_RUN_GROUP].map((key) => "${{ " + key + " }}");
 
 /**
  * Workflows that run on pull requests only, each with its reason. Nothing
@@ -77,27 +85,37 @@ const PULL_REQUEST_ONLY = new Map([
 /**
  * The trigger filters a GATING workflow (one the merge queue runs) may not
  * carry. Its required checks must report on every pull request and every
- * merge group: a `branches`/`branches-ignore` filter (`[develop]`), a
- * `types` filter (`[labeled]`) or a `paths`/`paths-ignore` filter leaves the
+ * merge group: a `branches`/`branches-ignore` filter (`[develop]`), an
+ * incomplete PR activity set (`[labeled]`) or a `paths`/`paths-ignore` filter leaves the
  * check PENDING on the pull requests it skips, so they can never land. On
  * `push` (main's post-land run) only the path and excluded-branch filters
  * would skip a main commit; `branches: [main]` names the branch it guards.
+ *
+ * An explicit PR list must cover GitHub's three default activities and the
+ * transition to ready for review. Returning to draft may also run the
+ * qualification workflow so it can report the deferred check. Any other
+ * activity rejudges the same head outside this lifecycle and must not host
+ * a required check (see requiredHostViolations).
  */
+const REQUIRED_PULL_REQUEST_ACTIVITIES = Object.freeze(["opened", "synchronize", "reopened", "ready_for_review"]);
+
 const GATE_FILTERS = new Map([
   ["pull_request", ["branches", "branches-ignore", "types", "paths", "paths-ignore"]],
   ["merge_group", ["branches", "branches-ignore", "types", "paths", "paths-ignore"]],
   ["push", ["paths", "paths-ignore", "branches-ignore"]],
 ]);
 
+/** The YAML payload is read whole for the workflow parser. */
+function workflowFile(root, path) {
+  return { path, text: readFileSync(join(root, path), "utf8") };
+}
+
 /** Every workflow file of the tree, as `{ path, text }`. */
 function liveWorkflows(root = ROOT) {
   return readdirSync(join(root, WORKFLOW_DIRECTORY))
     .filter((name) => /\.ya?ml$/u.test(name))
     .sort()
-    .map((name) => {
-      const path = `${WORKFLOW_DIRECTORY}/${name}`;
-      return { path, text: readFileSync(join(root, path), "utf8") };
-    });
+    .map((name) => workflowFile(root, `${WORKFLOW_DIRECTORY}/${name}`));
 }
 
 /**
@@ -118,7 +136,7 @@ function readWorkflow({ path, text }) {
   const at = (node) => `${path}:${String(node?.range === undefined ? 1 : lines.linePos(node.range[0]).line)}`;
   const resolved = (node) => (isAlias(node) ? node.resolve(document) : node);
   for (const error of [...document.errors, ...document.warnings]) unreadable.push(`${path}: unreadable YAML: ${error.message.split("\n")[0]}`);
-  if (unreadable.length > 0) return { events: new Set(), filters: [], blocks: [], unreadable };
+  if (unreadable.length > 0) return { events: new Set(), filters: [], blocks: [], unreadable, auxiliaryTypes: [], jobs: [] };
   visit(document, {
     Pair(_key, pair) {
       if (isPair(pair) && isScalar(pair.key) && pair.key.value === "<<") {
@@ -127,10 +145,12 @@ function readWorkflow({ path, text }) {
     },
   });
   const root = resolved(document.contents);
-  if (!isMap(root)) return { events: new Set(), filters: [], blocks: [], unreadable: [...unreadable, `${path}: unreadable: the document is not a mapping`] };
+  if (!isMap(root)) return { events: new Set(), filters: [], blocks: [], unreadable: [...unreadable, `${path}: unreadable: the document is not a mapping`], auxiliaryTypes: [], jobs: [] };
 
   const events = new Set();
   const filters = [];
+  /** Explicit PR activities outside the qualification lifecycle, even in an incomplete list. */
+  const auxiliaryTypes = [];
   const on = resolved(root.get("on", true));
   if (isScalar(on) && typeof on.value === "string") events.add(on.value);
   else if (isSeq(on) && on.items.map(resolved).every((item) => isScalar(item) && typeof item.value === "string")) for (const item of on.items) events.add(resolved(item).value);
@@ -139,10 +159,25 @@ function readWorkflow({ path, text }) {
       const event = String(pair.key.value);
       events.add(event);
       const settings = resolved(pair.value);
+      if (event === "pull_request" && pair.value != null && !isMap(settings) && !(isScalar(settings) && settings.value === null)) {
+        unreadable.push(`${at(pair.value)} unreadable: pull_request settings must be a map or null`);
+      }
       if (isMap(settings) && GATE_FILTERS.has(event)) {
         for (const filter of GATE_FILTERS.get(event)) {
           const node = settings.get(filter, true);
-          if (node !== undefined) filters.push({ event, filter, at: at(node) });
+          if (node === undefined) continue;
+          if (event === "pull_request" && filter === "types") {
+            const list = resolved(node);
+            const items = isSeq(list) ? list.items.map(resolved) : [];
+            if (items.length === 0 || !items.every((item) => isScalar(item) && typeof item.value === "string" && item.value.trim() !== "")) {
+              unreadable.push(`${at(node)} unreadable: pull_request types must be a nonempty list of activity names`);
+              continue;
+            }
+            const activities = items.map((item) => item.value);
+            auxiliaryTypes.push(...activities.filter((type) => !REQUIRED_PULL_REQUEST_ACTIVITIES.includes(type) && type !== "converted_to_draft"));
+            if (REQUIRED_PULL_REQUEST_ACTIVITIES.every((type) => activities.includes(type))) continue;
+          }
+          filters.push({ event, filter, at: at(node) });
         }
       }
     }
@@ -170,7 +205,19 @@ function readWorkflow({ path, text }) {
     const job = resolved(pair.value);
     if (isMap(job)) readBlock(job.get("concurrency", true), `job ${String(pair.key?.value)}`);
   }
-  return { events, filters, blocks, unreadable };
+  // Each job's key, display name (and whether it is computed), the reusable workflow it calls, and its line:
+  // what a required check is named by.
+  const jobsNode = resolved(root.get("jobs", true));
+  const jobList = isMap(jobsNode)
+    ? jobsNode.items.filter((pair) => isScalar(pair.key) && isMap(resolved(pair.value))).map((pair) => {
+      const job = resolved(pair.value);
+      const name = resolved(job.get("name", true));
+      const uses = resolved(job.get("uses", true));
+      const display = isScalar(name) ? String(name.value) : String(pair.key.value);
+      return { key: String(pair.key.value), name: display, computed: name !== undefined && (!isScalar(name) || display.includes("${{")), uses: isScalar(uses) ? String(uses.value) : null, at: at(pair.key) };
+    })
+    : [];
+  return { events, filters, blocks, unreadable, auxiliaryTypes, jobs: jobList };
 }
 
 /** The concurrency violations of one workflow, each naming its file and line. */
@@ -189,9 +236,9 @@ function concurrencyViolations(workflow) {
       if (cancel !== false) violations.push(`${block.at}: a queue: max group must never cancel (cancel-in-progress: ${String(cancel)})`);
     } else if (queue !== "single") {
       violations.push(`${block.at}: unreadable: queue ${String(queue)} is neither single nor max`);
-    } else if (!group.includes(PER_RUN_GROUP)) {
+    } else if (!RUN_GROUP_KEYS.some((key) => group.includes(key))) {
       violations.push(`${block.at}: group ${group} is shared by main runs; give non-pull-request runs github.run_id or use queue: max`);
-    } else if (cancel !== false && cancel !== PULL_REQUEST_ONLY_CANCEL) {
+    } else if (cancel !== false && cancel !== PULL_REQUEST_ONLY_CANCEL && cancel !== SYNC_ONLY_CANCEL) {
       violations.push(`${block.at}: cancel-in-progress ${String(cancel)} may cancel a main run; cancel only on pull requests`);
     }
   }
@@ -220,6 +267,66 @@ function mergeQueueViolations(workflow) {
   return violations;
 }
 
+/**
+ * The checks the forge requires: the required-status-check contexts of every
+ * ruleset it applies, read from the one declaration it applies them from (the
+ * generated `.github/forge` objects of kind `org-ruleset` or `ruleset`).
+ */
+function declaredRequiredChecks(root = ROOT) {
+  const contexts = new Set();
+  for (const path of walk(join(root, ".github/forge"), { exts: [".json"] })) {
+    const object = JSON.parse(readFileSync(path, "utf8"));
+    if (object.kind === "org-ruleset" || object.kind === "ruleset") {
+      for (const { context } of requiredChecks(object.desired)) contexts.add(context);
+    }
+  }
+  return contexts;
+}
+
+/**
+ * A workflow that also runs on auxiliary PR activities hosts no required job.
+ * An auxiliary event such as a label change re-runs it at the same head, and
+ * whatever a run does there, a required job's newest check run is what GitHub
+ * judges: a job skipped by its own `if:`, by a skipped `needs:`, by every
+ * step's `if:`, or that exits early in its script, reports a skipped or
+ * passing run, and a skipped run counts as passing for a required check, so a
+ * label event could turn its earlier failure into a pass. No reading of
+ * conditions or scripts can rule that out, so the rule is structural: such a
+ * workflow names no job the forge requires (read from the forge's own ruleset
+ * declaration): not by its exact name, not as the caller of a reusable
+ * workflow (`<name> / <job>`), and not through a local reusable workflow it
+ * calls that hosts one. A computed job name cannot be judged, and is refused
+ * in such a workflow outright.
+ */
+function requiredHostViolations(workflow, required = declaredRequiredChecks(), root = ROOT) {
+  const { auxiliaryTypes, jobs, unreadable } = readWorkflow(workflow);
+  if (unreadable.length > 0) return unreadable;
+  if (auxiliaryTypes.length === 0) return [];
+  const added = auxiliaryTypes.join(", ");
+  const names = (job) => [job.name, job.key];
+  const hostsRequired = (name) => required.has(name) || [...required].some((context) => context.startsWith(`${name} / `));
+  const violations = [];
+  for (const job of jobs) {
+    if (job.computed) {
+      violations.push(`${job.at}: the job "${job.key}" has a computed name in a workflow with auxiliary pull_request activities (${added}); whether it is required cannot be judged`);
+      continue;
+    }
+    if (names(job).some(hostsRequired)) {
+      violations.push(`${job.at}: the required job "${job.name}" lives in a workflow with auxiliary pull_request activities (${added}); a run on an added event reports its newest check, and a skipped run counts as passing`);
+      continue;
+    }
+    if (job.uses !== null && job.uses.startsWith("./")) {
+      const called = readWorkflow(workflowFile(root, job.uses.slice(2)));
+      for (const inner of called.jobs) {
+        if (names(inner).some((name) => required.has(name) || names(job).some((caller) => required.has(`${caller} / ${name}`)))) {
+          violations.push(`${job.at}: "${job.name}" calls ${job.uses}, which hosts the required job "${inner.name}", from a workflow with auxiliary pull_request activities (${added})`);
+        }
+      }
+    }
+  }
+  return violations;
+}
+
 /** The CodeQL steps that upload results to code scanning: `analyze` (unless told otherwise) and `upload-sarif` (always). */
 const CODEQL_ANALYZE = /^github\/codeql-action\/analyze@/u;
 const CODEQL_UPLOAD_SARIF = /^github\/codeql-action\/upload-sarif@/u;
@@ -237,17 +344,21 @@ const NOT_IN_MERGE_GROUP = /github\.event_name\s*!=\s*'merge_group'/u;
  * CodeQL `analyze` step sets `upload` to {@link UPLOAD_EXCEPT_MERGE_GROUP}, and
  * an `upload-sarif` step carries a condition that excludes merge groups.
  */
-function codeScanningUploadViolations(workflow) {
+function codeScanningUploadPolicy(workflow) {
   const { events, unreadable } = readWorkflow(workflow);
-  if (unreadable.length > 0) return unreadable;
-  if (!events.has("merge_group")) return [];
+  if (unreadable.length > 0) return { hasAnalysis: false, violations: unreadable };
+  const runsInMergeGroup = events.has("merge_group");
+  let hasAnalysis = false;
   const root = parseDocument(workflow.text).toJS({ maxAliasCount: 100 }) ?? {};
   const violations = [];
   for (const [jobName, job] of Object.entries(root.jobs ?? {})) {
     for (const [index, step] of (Array.isArray(job?.steps) ? job.steps : []).entries()) {
       const uses = typeof step?.uses === "string" ? step.uses : "";
+      const isAnalysis = CODEQL_ANALYZE.test(uses);
+      if (isAnalysis) hasAnalysis = true;
+      if (!runsInMergeGroup) continue;
       const at = `${workflow.path}: jobs.${jobName}.steps[${String(index)}]`;
-      if (CODEQL_ANALYZE.test(uses) && step.with?.upload !== UPLOAD_EXCEPT_MERGE_GROUP) {
+      if (isAnalysis && step.with?.upload !== UPLOAD_EXCEPT_MERGE_GROUP) {
         violations.push(`${at}: a CodeQL analysis in a merge-queue workflow uploads from merge groups (upload is ${JSON.stringify(step.with?.upload ?? "always")}; set it to ${UPLOAD_EXCEPT_MERGE_GROUP})`);
       }
       if (CODEQL_UPLOAD_SARIF.test(uses) && !NOT_IN_MERGE_GROUP.test(String(step.if ?? ""))) {
@@ -255,7 +366,7 @@ function codeScanningUploadViolations(workflow) {
       }
     }
   }
-  return violations;
+  return { hasAnalysis, violations };
 }
 
 /**
@@ -619,6 +730,9 @@ test("every live workflow that gates a pull request also runs in the merge queue
   const workflows = liveWorkflows();
   assert.ok(workflows.some((entry) => readWorkflow(entry).events.has("merge_group")), "no workflow runs on merge_group");
   assert.deepEqual(workflows.flatMap(mergeQueueViolations), []);
+  const required = declaredRequiredChecks();
+  assert.ok(required.size > 0, "the forge's declaration names no required check; the reader no longer reads it");
+  assert.deepEqual(workflows.flatMap((entry) => requiredHostViolations(entry, required)), []);
   const paths = new Set(workflows.map((entry) => entry.path));
   for (const [path] of PULL_REQUEST_ONLY) {
     assert.ok(paths.has(path), `the exemption ${path} names no workflow`);
@@ -628,8 +742,14 @@ test("every live workflow that gates a pull request also runs in the merge queue
 });
 
 test("no merge-queue workflow uploads code scanning results from a merge group: the live CodeQL workflow, and planted shapes", () => {
-  for (const workflow of liveWorkflows()) assert.deepEqual(codeScanningUploadViolations(workflow), [], workflow.path);
-  assert.ok(liveWorkflows().some((workflow) => /github\/codeql-action\/analyze@/u.test(workflow.text)), "the CodeQL analysis is still a live workflow");
+  const workflows = liveWorkflows().map(codeScanningUploadPolicy);
+  for (const { violations } of workflows) assert.deepEqual(violations, []);
+  assert.ok(workflows.some(({ hasAnalysis }) => hasAnalysis), "a live workflow uses the CodeQL analyze action");
+  const mentionOnly = {
+    path: "planted/mention.yml",
+    text: "on: [push, merge_group]\njobs:\n  scan:\n    runs-on: x\n    steps:\n      # uses: github/codeql-action/analyze@v4\n      - run: echo github/codeql-action/analyze@v4\n",
+  };
+  assert.deepEqual(codeScanningUploadPolicy(mentionOnly), { hasAnalysis: false, violations: [] });
   const analyze = (withBlock) => `on:\n  pull_request:\n  merge_group:\njobs:\n  analyze:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: github/codeql-action/analyze@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee\n${withBlock}`;
   const refused = {
     "upload left at its default": analyze(""),
@@ -638,7 +758,7 @@ test("no merge-queue workflow uploads code scanning results from a merge group: 
     "a SARIF upload in merge groups": "on: [pull_request, merge_group]\njobs:\n  scan:\n    runs-on: x\n    steps:\n      - uses: github/codeql-action/upload-sarif@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee\n",
   };
   for (const [shape, text] of Object.entries(refused)) {
-    assert.equal(codeScanningUploadViolations({ path: `planted/${shape}.yml`, text }).length, 1, shape);
+    assert.equal(codeScanningUploadPolicy({ path: `planted/${shape}.yml`, text }).violations.length, 1, shape);
   }
   const passing = {
     "upload except in merge groups": analyze(`        with:\n          upload: ${UPLOAD_EXCEPT_MERGE_GROUP}\n`),
@@ -646,7 +766,7 @@ test("no merge-queue workflow uploads code scanning results from a merge group: 
     "no merge queue at all": "on: [push]\njobs:\n  analyze:\n    runs-on: x\n    steps:\n      - uses: github/codeql-action/analyze@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee\n",
   };
   for (const [shape, text] of Object.entries(passing)) {
-    assert.deepEqual(codeScanningUploadViolations({ path: `planted/${shape}.yml`, text }), [], shape);
+    assert.deepEqual(codeScanningUploadPolicy({ path: `planted/${shape}.yml`, text }).violations, [], shape);
   }
 });
 
@@ -719,13 +839,15 @@ test("anchors and aliases are judged as the nodes they name; a merge key is unre
   }
 });
 
-test("a gating workflow never filters its pull_request or merge_group trigger, nor main's push by path", () => {
+test("a gating workflow covers the pull-request lifecycle and never filters merge groups or main paths", () => {
   const planted = {
     "paths on pull_request": "on:\n  pull_request:\n    paths: ['src/**']\n  merge_group:\njobs: {}\n",
     "paths-ignore on push": "on:\n  push:\n    paths-ignore: ['docs/**']\n  pull_request:\n  merge_group:\njobs: {}\n",
     "branches-ignore, flow map": "on: {pull_request: {branches-ignore: [wip]}, merge_group: {}}\njobs: {}\n",
     "branches on pull_request": "on:\n  pull_request:\n    branches: [develop]\n  merge_group:\njobs: {}\n",
     "types on pull_request": "on:\n  pull_request:\n    types: [labeled]\n  merge_group:\njobs: {}\n",
+    "missing ready_for_review": "on:\n  pull_request:\n    types: [opened, synchronize, reopened]\n  merge_group:\njobs: {}\n",
+    "missing synchronize": "on:\n  pull_request:\n    types: [opened, reopened, ready_for_review]\n  merge_group:\njobs: {}\n",
     "types on merge_group": "on:\n  pull_request:\n  merge_group:\n    types: [checks_requested]\njobs: {}\n",
     "branches on merge_group, flow": "on: {pull_request: {}, merge_group: {branches: [main]}}\njobs: {}\n",
   };
@@ -734,14 +856,100 @@ test("a gating workflow never filters its pull_request or merge_group trigger, n
     assert.equal(found.length, 1, `${shape}: ${JSON.stringify(found)}`);
     assert.match(found[0], /gate\.yml:\d+: a gating workflow filters/u, shape);
   }
+  const narrower = {
+    "types missing synchronize": "on:\n  pull_request:\n    types: [opened, reopened, ready_for_review, labeled]\n  merge_group:\njobs: {}\n",
+    "types missing reopened": "on:\n  pull_request:\n    types: [opened, synchronize, ready_for_review, labeled, unlabeled]\n  merge_group:\njobs: {}\n",
+  };
+  for (const [shape, text] of Object.entries(narrower)) {
+    const found = mergeQueueViolations({ path: ".github/workflows/gate.yml", text });
+    assert.equal(found.length, 1, `${shape}: ${JSON.stringify(found)}`);
+    assert.match(found[0], /filters `pull_request` by `types`/u, shape);
+  }
   const nearMisses = {
+    "complete qualification lifecycle plus labeled and unlabeled": "on:\n  pull_request:\n    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]\n  merge_group:\njobs: {}\n",
     "unfiltered gate, main push named": "on:\n  push:\n    branches: [main]\n  pull_request:\n  merge_group:\njobs: {}\n",
+    "complete pull-request lifecycle": "on:\n  pull_request:\n    types: [opened, synchronize, reopened, ready_for_review]\n  merge_group:\njobs: {}\n",
+    "complete lifecycle and return to draft": "on:\n  pull_request:\n    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]\n  merge_group:\njobs: {}\n",
     "an empty settings map": "on: {pull_request: {}, merge_group: {}}\njobs: {}\n",
     "a path-filtered workflow outside the queue": "on:\n  push:\n    paths: ['docs/**']\njobs: {}\n",
   };
   for (const [shape, text] of Object.entries(nearMisses)) {
     assert.deepEqual(mergeQueueViolations({ path: ".github/workflows/near.yml", text }), [], shape);
   }
+});
+
+test("a workflow with auxiliary pull_request activities hosts no required job, however a run could skip it; a job the forge does not require may live there", () => {
+  const required = new Set(["Required job", "Caller / Inner"]);
+  const trigger = "on:\n  pull_request:\n    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]\n  merge_group:\n";
+  const job = (body) => `${trigger}jobs:\n${body}`;
+  // The reviewer's eight indirect skips: each is refused because the job is required, never by reading how it skips.
+  const shapes = {
+    "a needs: job that skips": job("  pre:\n    if: github.event.action != 'labeled'\n    runs-on: ubuntu-24.04\n    steps: [{run: 'true'}]\n  gate:\n    name: Required job\n    needs: pre\n    runs-on: ubuntu-24.04\n    steps: [{run: 'true'}]\n"),
+    "an if: over a needs output": job("  pre:\n    runs-on: ubuntu-24.04\n    outputs: {go: '${{ steps.s.outputs.go }}'}\n    steps: [{id: s, run: 'echo go=1 >> $GITHUB_OUTPUT'}]\n  gate:\n    name: Required job\n    needs: pre\n    if: needs.pre.outputs.go == '1'\n    runs-on: ubuntu-24.04\n    steps: [{run: 'true'}]\n"),
+    "contains() over labels": job("  gate:\n    name: Required job\n    if: \"!contains(github.event.pull_request.labels.*.name, 'x')\"\n    runs-on: ubuntu-24.04\n    steps: [{run: 'true'}]\n"),
+    "bracket syntax with format()": job("  gate:\n    name: Required job\n    if: github['event'][format('{0}', 'action')] != 'labeled'\n    runs-on: ubuntu-24.04\n    steps: [{run: 'true'}]\n"),
+    "a step-level if:": job("  gate:\n    name: Required job\n    runs-on: ubuntu-24.04\n    steps: [{if: \"github.event.action != 'labeled'\", run: 'npm test'}]\n"),
+    "a script exiting early on the event payload": job("  gate:\n    name: Required job\n    runs-on: ubuntu-24.04\n    steps: [{run: 'grep -q labeled \"$GITHUB_EVENT_PATH\" && exit 0; npm test'}]\n"),
+    "a reusable caller (X / Y)": job("  caller:\n    name: Caller\n    uses: ./.github/workflows/reusable-workflow-failure.yml\n"),
+    "a computed job name": job("  gate:\n    name: ${{ format('Required {0}', 'job') }}\n    runs-on: ubuntu-24.04\n    steps: [{run: 'true'}]\n"),
+  };
+  for (const [shape, text] of Object.entries(shapes)) {
+    const found = requiredHostViolations({ path: ".github/workflows/host.yml", text }, required);
+    assert.ok(found.length >= 1, `${shape}: ${JSON.stringify(found)}`);
+    assert.match(found.join("\n"), /host\.yml:\d+: (?:the required job|the job "gate" has a computed name|"Caller")/u, shape);
+  }
+  const notRequired = job("  build:\n    name: Build the site\n    if: github.event.action != 'labeled' && github.event.action != 'unlabeled'\n    runs-on: ubuntu-24.04\n    steps: [{run: 'true'}]\n");
+  assert.deepEqual(requiredHostViolations({ path: ".github/workflows/near.yml", text: notRequired }, required), [], "a job the forge does not require may live there, and may skip");
+  const unfiltered = "on:\n  pull_request:\n  merge_group:\njobs:\n  gate:\n    name: Required job\n    if: github.event.action != 'labeled'\n    runs-on: ubuntu-24.04\n    steps: [{run: 'true'}]\n";
+  assert.deepEqual(requiredHostViolations({ path: ".github/workflows/near.yml", text: unfiltered }, required), [], "with no added types, no added event reaches a required job");
+});
+
+test("CI qualification transitions can host required checks and auxiliary events cannot", () => {
+  const required = declaredRequiredChecks();
+  const gate = "Typecheck, public tests, build";
+  assert.ok(required.has(gate), "exercise a required check from the forge declaration");
+  const ci = workflowFile(ROOT, `${WORKFLOW_DIRECTORY}/ci.yml`);
+  assert.deepEqual(requiredHostViolations(ci, required), []);
+  for (const activity of ["labeled", "edited"]) {
+    const document = parseDocument(ci.text);
+    document.addIn(["on", "pull_request", "types"], activity);
+    const extended = { path: ci.path, text: document.toString() };
+    assert.deepEqual(mergeQueueViolations(extended), [], activity);
+    const violations = requiredHostViolations(extended, required);
+    assert.ok(violations.some((line) => line.includes('the job "gate" has a computed name') && line.includes(`(${activity})`)), activity);
+  }
+
+  const pages = workflowFile(ROOT, `${WORKFLOW_DIRECTORY}/pages.yml`);
+  const { auxiliaryTypes } = readWorkflow(pages);
+  assert.ok(auxiliaryTypes.includes("labeled") && auxiliaryTypes.includes("unlabeled"), "Pages rejudges both label actions");
+  assert.deepEqual(mergeQueueViolations(pages), []);
+  assert.deepEqual(requiredHostViolations(pages, required), []);
+});
+
+test("malformed explicit PR activities cannot qualify a gate or hide its required host", () => {
+  const required = new Set(["Required job"]);
+  const job = "jobs:\n  gate:\n    name: Required job\n    runs-on: ubuntu-24.04\n    steps: [{run: 'true'}]\n";
+  const path = ".github/workflows/activities.yml";
+  for (const settings of [
+    "[opened, synchronize]", "{types: []}", "{types: null}", "{types: ready_for_review}",
+    "{types: [opened, synchronize, reopened, ready_for_review, 123]}",
+    "{types: [opened, synchronize, reopened, ready_for_review, {}]}",
+    "{types: [opened, synchronize, reopened, ready_for_review, '']}",
+    "{types: [opened, synchronize, reopened, ready_for_review, *absent]}",
+  ]) {
+    const entry = { path, text: `on:\n  pull_request: ${settings}\n  merge_group:\n${job}` };
+    for (const violations of [mergeQueueViolations(entry), requiredHostViolations(entry, required)]) {
+      assert.ok(violations.some((line) => line.includes("unreadable")), settings);
+    }
+  }
+
+  const aliased = { path, text: `name: &ready ready_for_review\non:\n  pull_request: {types: [opened, synchronize, reopened, *ready, labeled]}\n  merge_group:\n${job}` };
+  assert.deepEqual(mergeQueueViolations(aliased), []);
+  assert.ok(requiredHostViolations(aliased, required).some((line) => line.includes('the required job "Required job"') && line.includes("(labeled)")));
+
+  const incomplete = { path, text: `on:\n  pull_request:\n    types: [opened, synchronize, reopened, labeled]\n  merge_group:\n${job}` };
+  assert.ok(mergeQueueViolations(incomplete).some((line) => line.includes("filters `pull_request` by `types`")));
+  assert.ok(requiredHostViolations(incomplete, required).some((line) => line.includes('the required job "Required job"')));
 });
 
 test("planted cancelling groups are refused at workflow and job level, in any YAML spelling", () => {
@@ -763,6 +971,8 @@ test("planted cancelling groups are refused at workflow and job level, in any YA
     assert.match(violations[0], new RegExp(`^${entry.path.replaceAll(".", "\\.")}:\\d+: `, "u"));
   }
   assert.match(concurrencyViolations(planted[6])[0], /g\.yml:6:/u, "the job-level block is reported at its own line");
+  const masked = workflow(".github/workflows/masked.yml", `concurrency:\n  group: masked-\${{ github.ref || ${SYNC_OR_RUN_GROUP} }}\n  cancel-in-progress: false\n`);
+  assert.equal(concurrencyViolations(masked).length, 1, "a safe expression inside a wider shared key must not pass");
 });
 
 test("near misses pass: per-run groups, pull-request-only cancel, queue: max", () => {
@@ -775,6 +985,7 @@ test("near misses pass: per-run groups, pull-request-only cancel, queue: max", (
     workflow(".github/workflows/c.yml", "concurrency:\n  group: pages\n  queue: max\n  cancel-in-progress: false\n"),
     workflow(".github/workflows/d.yml", "concurrency: {group: deploy, queue: max}\n"),
     workflow(".github/workflows/e.yml", "# concurrency: not a block\n"),
+    workflow(".github/workflows/suffixed.yml", `concurrency:\n  group: suffixed-\${{ ${PER_RUN_GROUP} }}-reports\n  cancel-in-progress: false\n`),
   ];
   assert.deepEqual(nearMisses.flatMap(concurrencyViolations), []);
   assert.deepEqual(sharedGroupPrefixes(nearMisses), []);
@@ -1015,4 +1226,92 @@ test("only the declared jobs hold issues: write, through the workflow token or a
   // A declared job is declared by its workflow AND its name: the same job name elsewhere is refused.
   assert.deepEqual(issuesWriteViolations({ path: ".github/workflows/community.yml", text: "on: issue_comment\njobs:\n  comment:\n    runs-on: x\n    permissions:\n      issues: write\n    steps:\n      - run: true\n" }), []);
   assert.equal(issuesWriteViolations({ path: ".github/workflows/other.yml", text: "on: issue_comment\njobs:\n  comment:\n    runs-on: x\n    permissions:\n      issues: write\n    steps:\n      - run: true\n" }).length, 1);
+});
+
+// Only a qualifying event names the required CI checks and invokes the shard workflow.
+test("draft CI defers before checkout and keeps complete final qualification", () => {
+  const load = (name) => parseDocument(workflowFile(ROOT, `${WORKFLOW_DIRECTORY}/${name}`).text).toJS();
+  const ci = load("ci.yml"), shards = load("test-shards.yml");
+  const activity = ci.on.pull_request?.types;
+  assert.ok(Array.isArray(activity), "CI must explicitly declare the complete pull-request lifecycle");
+  for (const required of ["opened", "synchronize", "reopened", "ready_for_review", "converted_to_draft"]) assert.ok(activity.includes(required), "CI: missing " + required);
+  assert.equal(ci.on.merge_group, null, "merge groups must remain unfiltered");
+  assert.deepEqual(ci.on.push.branches, ["main"]);
+  assert.equal(ci.concurrency.group, "ci-${{ " + SYNC_OR_RUN_GROUP + " }}");
+  assert.equal(ci.concurrency["cancel-in-progress"], SYNC_ONLY_CANCEL);
+  assert.equal(shards.concurrency.group, "test-shards-${{ " + PER_RUN_GROUP + " }}");
+  assert.equal(shards.concurrency["cancel-in-progress"], false);
+  const condition = "github.event_name != 'pull_request' || !github.event.pull_request.draft";
+  for (const [name, job] of Object.entries(ci.jobs)) {
+    assert.equal(job.if, condition, name + ": defer a draft before allocating a runner");
+  }
+  for (const [job, required, deferred] of [
+    ["gate", "Typecheck, public tests, build", "Draft qualification deferred"],
+    ["generated", "Generated values and harness check", "Draft generated values check deferred"],
+    ["rendered", "Rendered pages", "Draft rendered pages check deferred"],
+  ]) {
+    assert.equal(ci.jobs[job].name, "${{ (" + condition + ") && '" + required + "' || '" + deferred + "' }}");
+  }
+  assert.equal(ci.jobs.gate.needs, undefined, "keep the actual gate and shard receipt concurrent");
+  assert.ok(ci.jobs.gate["continue-on-error"] === undefined || ci.jobs.gate["continue-on-error"] === false, "a failed qualification must fail the required gate");
+  assert.equal(ci.jobs.shards.uses, "./.github/workflows/test-shards.yml");
+  assert.deepEqual(ci.jobs.shards.with, { shards: "10", runner: "ubuntu-24.04" });
+  assert.ok(ci.jobs.gate.steps[0].uses.startsWith("actions/checkout@"));
+  const scripts = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).scripts;
+  assert.ok(Object.hasOwn(ci.on, "workflow_dispatch"), "manual CI must be available");
+  const manualScans = new Set();
+  for (const [file, jobId, script] of [
+    ["docs-links.yml", "links", "docs:links"],
+    ["secret-scan.yml", "scan", "check:secrets"],
+  ]) {
+    const dedicated = load(file);
+    assert.deepEqual(dedicated.on.push, ci.on.push, file + ": cover main pushes");
+    for (const event of ["pull_request", "merge_group"]) assert.ok(Object.hasOwn(dedicated.on, event), file + ": missing " + event);
+    const job = dedicated.jobs[jobId];
+    assert.equal(job.if, undefined, file + ": run the dedicated check on every trigger");
+    assert.ok(!job["continue-on-error"], file + ": surface scan failures");
+    assert.equal(typeof scripts[script], "string", "missing package script " + script);
+    const runsScan = (step) => step.run === scripts[script] || step.run === `npm run ${script}`;
+    assert.ok(job.steps.some((step) => runsScan(step) && step.if === undefined && !step["continue-on-error"]), file + ": run the scan unconditionally");
+    const gated = ci.jobs.gate.steps.filter(runsScan);
+    assert.equal(gated.length, 1, "retain the manual scan: " + script);
+    assert.equal(gated[0].if, "github.event_name == 'workflow_dispatch'", script);
+    assert.ok(!gated[0]["continue-on-error"], "manual CI must surface scan failures: " + script);
+    manualScans.add(gated[0]);
+  }
+  for (const step of ci.jobs.gate.steps) {
+    if (manualScans.has(step)) continue;
+    assert.ok(step.if === undefined || step.if === "success()", "qualification work must require successful preceding steps");
+  }
+  for (const command of ["npm run typecheck", "npm --prefix engine run typecheck", "npm run test:public", "npm run build", "npm --prefix engine run build:bundle", "make -C engine/guardian all"]) {
+    assert.ok(ci.jobs.gate.steps.some((step) => step.run === command), "retain actual required gate work: " + command);
+  }
+  const invokes = (job, script) => job.steps.some((step) => typeof step.run === "string" &&
+    shellCommands(step.run).some((command) => {
+      const words = shellWords(command);
+      return programName(words[0] ?? "") === "npm" && words[1] === "run" && words[2] === script;
+    }));
+  for (const script of ["test:list", "test:verify-shards"]) {
+    assert.equal(invokes({ steps: [{ run: "echo npm run " + script }] }, script), false, "diagnostic words do not execute discovery");
+    assert.equal(invokes({ steps: [{ run: "npm run " + script }] }, script), true);
+    assert.equal(invokes(ci.jobs.gate, script), false, "the gate must not repeat required prepare discovery");
+    assert.equal(invokes(shards.jobs.prepare, script), true, "required prepare retains independent discovery");
+  }
+  assert.equal(shards.jobs.prepare.if, undefined, "the called final qualification must not defer its plan");
+  assert.equal(shards.jobs.shard.if, undefined, "the called final qualification must not defer its shards");
+  assert.equal(shards.jobs.merge.name, "Merge one qualification receipt");
+  assert.equal(shards.jobs.merge.if, "always()");
+  assert.deepEqual(shards.jobs.merge.needs, ["prepare", "shard"]);
+  const requirePlan = shards.jobs.merge.steps[0];
+  assert.equal(requirePlan.env.PREPARE_RESULT, "${{ needs.prepare.result }}");
+  for (const [prepared, status] of [["success", 0], ["skipped", 1], ["failure", 1], ["cancelled", 1]]) {
+    const run = spawnSync("bash", ["-e", "-o", "pipefail", "-c", requirePlan.run], { encoding: "utf8", env: { ...process.env, PREPARE_RESULT: prepared } });
+    assert.equal(run.error, undefined);
+    assert.equal(run.status, status, String(run.stderr));
+  }
+  const receipt = shards.jobs.merge.steps.find((step) => step.name === "Merge and refuse missing, duplicate, failed, or wrong-commit shards");
+  assert.ok(receipt.run.includes("node scripts/test-shard-merge.mjs"));
+  assert.ok(receipt.run.includes('--head "$GITHUB_SHA"'));
+  assert.ok(receipt.run.includes('--expected-shards "$SHARDS"'));
+  assert.ok(receipt.run.includes("--require-timing"));
 });

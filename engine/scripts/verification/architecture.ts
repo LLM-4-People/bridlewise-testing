@@ -27,6 +27,7 @@ import { isPlainObject } from "../../src/shared/type-guards.ts";
 import { sameOrderedValues } from "../../src/kernel/ordered.ts";
 import { repositoryScanExclusionFor } from "../../src/shared/source-scan.ts";
 import { DEFAULT_ARCHITECTURE_SOURCE_CACHE_MAX_ENTRIES } from "../../src/workflow/workflow-config.ts";
+import { architectureModuleDecisionSources, readArchitectureModuleDecisionFamily } from "../../src/workflow/architecture-module-entries.ts";
 import {
   canonicalFilesystemModuleSpecifier,
   classifyProcessInvocation,
@@ -478,7 +479,6 @@ function astTransitivelyContainsStaticMember(
   root: AstNode,
   expected: string,
   constantInitializers: ReadonlyMap<string, AstNode>,
-  active = new Set<string>(),
 ): boolean {
   const pending = [root];
   const visited = new Set<AstNode>();
@@ -488,13 +488,8 @@ function astTransitivelyContainsStaticMember(
     visited.add(node);
     if (staticMemberPath(node) === expected) return true;
     if (node.type === "Identifier") {
-      const name = String(node.name);
-      const initializer = constantInitializers.get(name);
-      if (initializer && !active.has(name)) {
-        active.add(name);
-        if (astTransitivelyContainsStaticMember(initializer, expected, constantInitializers, active)) return true;
-        active.delete(name);
-      }
+      const initializer = constantInitializers.get(String(node.name));
+      if (initializer) pending.push(initializer);
     }
     pending.push(...astChildren(node));
   }
@@ -1228,7 +1223,10 @@ export function architectureSourcePaths(root: string): readonly string[] {
 
 /** The manifest of the tree at `root`: its census, classified by the committed decisions. */
 export function repositoryArchitectureManifest(root: string): ArchitectureManifest {
-  return architectureManifestOf(architectureSourcePaths(root));
+  const census = architectureSourcePaths(root);
+  const family = readArchitectureModuleDecisionFamily(architectureModuleDecisionSources(census, (path) =>
+    readSafeRepositoryFile(root, path, ARCHITECTURE_MANIFEST.analysisLimits.maximumSourceBytes).bytes.toString("utf8")));
+  return architectureManifestOf(census, family.decisions.entries, family.decisions.defaults);
 }
 
 export function verifyArchitectureSources(
