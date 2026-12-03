@@ -132,7 +132,7 @@ function mainRedIssue(run: ProjectionInput["mainRuns"][number], input: Projectio
     class: "issue",
     key,
     fields: {
-      title: red ? `main is red: ${run.workflow}` : `main is green again: ${run.workflow}`,
+      title: red ? `The main branch is red: ${run.workflow}` : `The main branch is green again: ${run.workflow}`,
       block: [itemMarker(key, DIGEST_PLACEHOLDER), ...body, ...footer].join("\n"),
       type: "Bug",
       labels: [],
