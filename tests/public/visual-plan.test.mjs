@@ -11,11 +11,23 @@ import { Script } from "node:vm";
 
 import { parse } from "yaml";
 
-import { createRepositoryLocalTemporaryDirectory, removeRepositoryLocalTemporaryDirectory } from "../../engine/test/support/repository-local-temporary.ts";
+import { createPathLocator, resolveLocation } from "../../engine/src/filesystem/path-identity.ts";
+import { createTempDir } from "../../engine/test/support/temp-dir.ts";
 import { gate, PAGES, shotName, shots, THEMES, VIEWPORTS } from "../../scripts/visual/plan.ts";
 import { SITE_THEME_STORAGE as THEME_STORAGE } from "../../shared/site-page.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+
+function createVisualFixture(prefix) {
+  const dir = createTempDir(prefix);
+  const locations = createPathLocator();
+  assert.equal(
+    locations.atOrUnder(locations.locate(resolveLocation(dir)), locations.locate(resolveLocation(join(ROOT, "engine")))),
+    false,
+    "Visual fixtures stay outside the runtime configuration root",
+  );
+  return dir;
+}
 
 test("the matrix covers every key page in both themes at desktop, tablet and phone widths, one name per shot", () => {
   assert.deepEqual([...THEMES], ["logbook", "carbon"]);
@@ -40,8 +52,7 @@ test("the theme the shots choose is the one the site's own script reads", () => 
 test("a screenshot failure identifies the observation and preserves the browser error", async (t) => {
   const { chromium } = await import("playwright");
   const { run } = await import("../../scripts/visual/screens.ts");
-  const dir = createRepositoryLocalTemporaryDirectory("visual-capture-");
-  t.after(() => removeRepositoryLocalTemporaryDirectory(dir));
+  const dir = createVisualFixture("visual-capture-");
   writeFileSync(join(dir, "index.html"), "<title>Capture fixture</title>");
   const captures = shots(["/"]);
   const options = { base: dir, head: dir, baseurl: "", out: join(dir, "report"), changeDeclared: false, pages: ["/"] };
@@ -119,7 +130,7 @@ test("the Pages workflow compares both site builds and uses the review label as 
   assert.doesNotMatch(runs, /build-floor-data/u, "no live floor snapshot enters a picture: each source step writes its own offline one");
 });
 
-test("a reviewer's label re-judges the check: label events trigger it, and the labels are read live for every event", (t) => {
+test("a reviewer's label re-judges the check: label events trigger it, and the labels are read live for every event", () => {
   const workflow = parse(readFileSync(join(ROOT, ".github/workflows/pages.yml"), "utf8"));
   assert.deepEqual([...workflow.on.pull_request.types].sort(), ["labeled", "opened", "ready_for_review", "reopened", "synchronize", "unlabeled"]);
   const job = workflow.jobs.visual;
@@ -160,8 +171,7 @@ test("a reviewer's label re-judges the check: label events trigger it, and the l
     if [ "$READ_FAILED" = yes ]; then return 22; fi
     printf '%s' "$MATCHES"
   }`;
-  const dir = createRepositoryLocalTemporaryDirectory("visual-label-step-");
-  t.after(() => removeRepositoryLocalTemporaryDirectory(dir));
+  const dir = createVisualFixture("visual-label-step-");
   const output = join(dir, "output");
   function lookup(event, number, ref, matches, readFailed = false) {
     writeFileSync(output, "");
