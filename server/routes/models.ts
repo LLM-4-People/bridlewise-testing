@@ -2,11 +2,10 @@
  * Model providers — the HTTP surface over the user's saved providers.
  *
  * THE DATABASE IS THE ONLY SOURCE. This route used to project two config
- * files — the harness config for the provider list and `/tmp/bridlewise/llm-api-
- * config.json` for the base URL — and merge the user's saved providers on top
- * of them. Both reads are gone. What a user has is what they saved; what they
- * have not saved does not exist. `server/providers.ts` owns the shape, the
- * parsing and the refusal, and this file is a door onto it.
+ * files for the provider list and base URL, and merge the user's saved
+ * providers on top of them. Both reads are gone. What a user has is what they
+ * saved; what they have not saved does not exist. `server/llm/providers.ts`
+ * owns the shape, the parsing and the refusal, and this file is a door onto it.
  *
  * WHY ZERO PROVIDERS IS A 200 AND NOT A 503. It used to be a 503 `unavailable`
  * whose message named a file path the user had never heard of. That is three
@@ -23,6 +22,7 @@
  * Routes:
  *   GET    /api/models                             — saved providers + defaults
  *   GET    /api/models/prefs                       — the same, for settings
+ *   POST   /api/models/discover                    — discover models from a draft provider
  *   PUT    /api/models/prefs                       — add or edit a provider
  *   DELETE /api/models/providers/:providerId       — remove a provider
  *   POST   /api/models/providers/:providerId/test  — try the saved credential

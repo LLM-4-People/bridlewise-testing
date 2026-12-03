@@ -234,7 +234,7 @@ async function planObjects(context: LiveContext, objects: readonly ForgeObject[]
 type RequiredCheck = Readonly<{ context: string; integrationId: number | undefined }>;
 
 /** The required status checks a ruleset body holds (none for another kind). */
-function requiredChecks(body: unknown): readonly RequiredCheck[] {
+export function requiredChecks(body: unknown): readonly RequiredCheck[] {
   const rules = (body as { rules?: unknown } | undefined)?.rules;
   if (!Array.isArray(rules)) return [];
   return rules.flatMap((rule: { type?: unknown; parameters?: { required_status_checks?: unknown } }) => {
