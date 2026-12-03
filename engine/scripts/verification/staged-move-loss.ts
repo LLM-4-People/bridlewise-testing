@@ -369,6 +369,10 @@ export function guardHookBody(hook: (typeof GUARDED_HOOKS)[number], program: str
   return Object.freeze([
     "set -e",
     "root=$(git rev-parse --show-toplevel)",
+    ...(hook === "commit-msg" ? [
+      `guard=${program}`,
+      'node "${guard%/*}/verification/writing-sources.ts" --staged --root "$root"',
+    ] : []),
     "exec node --experimental-strip-types \\",
     `  ${[program, '"$root"', ...HOOK_GUARD_ARGUMENTS[hook]].join(" ")}`,
   ]);
