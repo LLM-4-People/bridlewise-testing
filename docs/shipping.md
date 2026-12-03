@@ -45,7 +45,7 @@ make build
 make guardian
 ```
 
-Run these checks in the development checkout. The [product release workflow]({{site.product_repository_url}}/blob/main/.github/workflows/release.yml) runs when a maintainer pushes a `v*` tag to the product repository. It verifies the tagged commit and publishes the [preview assets]({{site.product_repository_url}}/releases), including:
+Run these checks in the development checkout. The [product release workflow]({{ site.product_repository_url }}/blob/main/.github/workflows/release.yml) runs when a maintainer pushes a `v*` tag to the product repository. It verifies the tagged commit and publishes the [preview assets]({{ site.product_repository_url }}/releases), including:
 
 - `bridlewise-<tag>-source.tar.gz` — the tracked source tree;
 - `bridlewise-<tag>-cockpit.tar.gz` — the built static cockpit;

@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { checkDocsLinks } from "../../scripts/check-docs-links.mjs";
+import { COORDINATES } from "../../scripts/floor/repository.mjs";
 import { extractMarkdown } from "../../shared/markdown.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -146,10 +147,12 @@ test("the fail-first evidence rule has one owner and the pages point to it", () 
 });
 
 test("the shipping guide links to the product release workflow and its published assets", () => {
-  const { links } = extractMarkdown(read("docs/shipping.md"));
-  const targets = links.map(({ target }) => target);
-  const product = "{{site.product_repository_url}}";
+  const shipping = read("docs/shipping.md")
+    .replaceAll("{{ site.repository_url }}", COORDINATES.repositoryUrl)
+    .replaceAll("{{ site.product_repository_url }}", COORDINATES.productRepositoryUrl);
+  const targets = extractMarkdown(shipping).links.map(({ target }) => target);
   const workflow = ".github/workflows/release.yml";
+  const product = COORDINATES.productRepositoryUrl;
   assert.deepEqual(targets.filter((target) => target.endsWith(workflow)), [`${product}/blob/main/${workflow}`]);
   assert.ok(targets.includes(`${product}/releases`), "the published assets link belongs to the product");
 });
