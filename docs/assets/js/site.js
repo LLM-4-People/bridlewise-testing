@@ -261,3 +261,55 @@
     })(blocks[i]);
   }
 })();
+
+/* Article tables keep their columns as long as their actual contents fit. */
+(function () {
+  "use strict";
+  function isSimpleCell(cell, tag) {
+    return cell.tagName === tag && cell.colSpan === 1 && cell.rowSpan === 1;
+  }
+
+  function prepare(table) {
+    if (!table.tHead || table.tHead.rows.length !== 1 || table.tFoot) return false;
+    const headerElements = Array.from(table.tHead.querySelectorAll("*"));
+    if (headerElements.some((element) => element.tabIndex >= 0 || element.hasAttribute("tabindex") || element.isContentEditable)) return false;
+    const headings = Array.from(table.tHead.rows[0].cells);
+    const rows = Array.from(table.tBodies).flatMap((body) => Array.from(body.rows));
+    if (!headings.length || !rows.length) return false;
+    if (!headings.every((cell) => isSimpleCell(cell, "TH"))) return false;
+    if (!rows.every((row) => row.cells.length === headings.length && Array.from(row.cells).every((cell) => isSimpleCell(cell, "TD")))) return false;
+
+    const labels = headings.map((cell) => cell.textContent.trim());
+    if (!labels.some(Boolean)) return false;
+    for (const row of rows) {
+      Array.from(row.cells).forEach((cell, column) => { cell.dataset.readingLabel = labels[column]; });
+    }
+    return true;
+  }
+
+  const tables = Array.from(document.querySelectorAll(".doc table")).filter(prepare);
+  if (!tables.length) return;
+  const widths = new WeakMap();
+
+  function layout(changed) {
+    // Measure all native columns before applying any narrow layout.
+    for (const table of changed) table.classList.remove("reading-rows");
+    const narrow = changed.filter((table) => {
+      widths.set(table, table.clientWidth);
+      return table.clientWidth > 0 && table.scrollWidth > table.clientWidth;
+    });
+    for (const table of narrow) table.classList.add("reading-rows");
+  }
+
+  layout(tables);
+  if (window.ResizeObserver) {
+    const observer = new ResizeObserver((entries) => {
+      const changed = entries.map((entry) => entry.target).filter((table) => table.clientWidth !== widths.get(table));
+      layout(changed);
+    });
+    for (const table of tables) observer.observe(table);
+  } else {
+    window.addEventListener("resize", () => layout(tables));
+  }
+  if (document.fonts) document.fonts.ready.then(() => layout(tables));
+})();

@@ -390,9 +390,20 @@ type TokenInput = Readonly<{
   ownPalette: readonly string[];
 }>;
 
+type ResolvedTokenInput = Pick<TokenInput, "themes" | "durations">;
+let previousTokenInput: { css: string; surface: Surface; values: ResolvedTokenInput } | undefined;
+
 function ownerTokenInput(scope: Scope): TokenInput {
-  const owner = readTokenOwner(readFileSync(TOKENS_PATH, "utf8"));
-  const selectors = scope.surface === "site" ? SITE_THEME_SELECTORS : TOKEN_THEMES;
+  const css = readFileSync(TOKENS_PATH, "utf8");
+  if (previousTokenInput?.css !== css || previousTokenInput.surface !== scope.surface) {
+    previousTokenInput = { css, surface: scope.surface, values: resolveOwnerTokenInput(css, scope.surface) };
+  }
+  return { ...structuredClone(previousTokenInput.values), ownPalette: [...PALETTE_BURN_DOWN.keys()] };
+}
+
+function resolveOwnerTokenInput(css: string, surface: Surface): ResolvedTokenInput {
+  const owner = readTokenOwner(css);
+  const selectors = surface === "site" ? SITE_THEME_SELECTORS : TOKEN_THEMES;
   const themes = [...THEMES]
     .map((theme) => {
       const colours: string[] = [];
@@ -425,7 +436,7 @@ function ownerTokenInput(scope: Scope): TokenInput {
       }
     }
   }
-  return { themes, durations: [...durations], ownPalette: [...PALETTE_BURN_DOWN.keys()] };
+  return { themes, durations: [...durations] };
 }
 
 /**
@@ -455,6 +466,16 @@ function judgeTokenColours(args: { input: TokenInput; surface: Surface; top: boo
   };
   const allowed = [...theme.colours, "rgba(0, 0, 0, 0)"].map(paint);
   const near = (a: readonly number[], b: readonly number[]): boolean => (a[3]! === 0 && b[3]! === 0) || a.every((channel, index) => Math.abs(channel - b[index]!) <= 2);
+  // At this frame and moment the same computed colour paints the same pixel.
+  const allowedValues = new Map<string, boolean>();
+  const isAllowed = (value: string): boolean => {
+    const known = allowedValues.get(value);
+    if (known !== undefined) return known;
+    const painted = paint(value);
+    const matches = allowed.some((colour) => near(colour, painted));
+    allowedValues.set(value, matches);
+    return matches;
+  };
   const shapes = new Set(["rect", "circle", "ellipse", "path", "polygon", "polyline", "text", "tspan"]);
   const off = new Map<string, string[]>();
   // Every colour an animation names in its keyframes is judged, whatever its
@@ -493,7 +514,7 @@ function judgeTokenColours(args: { input: TokenInput; surface: Surface; top: boo
               probe.style.setProperty("color", value);
               const resolved = getComputedStyle(probe).color;
               probe.remove();
-              if (!allowed.some((colour) => near(colour, paint(resolved)))) offInKeyframes.push(`${property} ${value} in a keyframe of an animation on ${kit.describe(element)}`);
+              if (!isAllowed(resolved)) offInKeyframes.push(`${property} ${value} in a keyframe of an animation on ${kit.describe(element)}`);
             }
           }
         }
@@ -506,8 +527,7 @@ function judgeTokenColours(args: { input: TokenInput; surface: Surface; top: boo
   const note = (what: string, value: string, element: Element): void => {
     if (value === "" || value === "none" || value.startsWith("url(")) return;
     if (inFlight(element).has(what) || inFlight(element).has("all")) return;
-    const painted = paint(value);
-    if (allowed.some((colour) => near(colour, painted))) return;
+    if (isAllowed(value)) return;
     const key = `${what} ${value}`;
     const seen = off.get(key) ?? [];
     if (seen.length < 3) seen.push(kit.describe(element));
@@ -574,10 +594,26 @@ function judgeJudgeable(args: { input: Record<string, never>; surface: Surface; 
 }
 
 /** The page fits its viewport: nothing scrolls sideways (judged on the page's own document). */
-function judgeNoSidewaysScroll(args: { input: Record<string, never>; surface: Surface; top: boolean; record: Recorded | null }): string[] {
+function judgeNoSidewaysScroll(args: { input: Record<string, never>; surface: Surface; top: boolean; record: Recorded | null }, kit: Kit): string[] {
   if (!args.top) return [];
   const wide = document.documentElement.scrollWidth;
-  return wide > window.innerWidth ? [`the page scrolls sideways (${wide}px wide in a ${window.innerWidth}px viewport)`] : [];
+  const findings = wide > window.innerWidth ? [`the page scrolls sideways (${wide}px wide in a ${window.innerWidth}px viewport)`] : [];
+  for (const block of document.querySelectorAll(".doc table, .doc .language-bash pre")) {
+    if (block.clientWidth > 0 && block.scrollWidth > block.clientWidth) {
+      findings.push(`${kit.describe(block)} needs horizontal scrolling to read (${block.scrollWidth}px in ${block.clientWidth}px)`);
+    }
+    if (block.tagName !== "PRE") continue;
+    const code = block.querySelector("code");
+    const copy = block.querySelector(".copy-code");
+    if (!code || !copy) continue;
+    const button = copy.getBoundingClientRect();
+    const text = document.createRange();
+    text.selectNodeContents(code);
+    if ([...text.getClientRects()].some((line) => line.left < button.right && line.right > button.left && line.top < button.bottom && line.bottom > button.top)) {
+      findings.push(`${kit.describe(block)} has shell text under its Copy button`);
+    }
+  }
+  return findings;
 }
 
 /** The page's own layout shifts stay within the budget (judge.ts counts them, never its own viewport and media changes). */
@@ -800,7 +836,7 @@ export const RENDERED_RULES: readonly RenderedRule[] = [
   {
     kind: "page",
     id: "no-sideways-scroll",
-    holds: "The page fits every viewport it is judged at: nothing scrolls sideways.",
+    holds: "The page, prose tables and shell commands fit each judged viewport, and the Copy control leaves command text visible.",
     surfaces: ["site"],
     pending: { cockpit: "the cockpit's views are not yet judged for sideways scroll; its owner adds \"cockpit\" here when they are" },
     input: () => ({}),
