@@ -37,6 +37,8 @@ test("every address is derived from the organisation, the web origin and the tru
     pagesUrl: "https://llm-4-people.github.io/bridlewise-testing/",
     docsUrl: "https://llm-4-people.github.io/bridlewise-testing/",
     organisationRepositories: SETTINGS.repositories.map((repository) => repository.name),
+    // No protected notes branch is declared in this fixture; unrelated identity consumers still work.
+    notesEntryUrl: undefined,
     // The product's repository and the preview: identities of their own, from the section's flags.
     product: { name: "bridlewise", fullName: "LLM-4-People/bridlewise", webUrl: "https://github.com/LLM-4-People/bridlewise", pagesUrl: "https://llm-4-people.github.io/bridlewise/", pagesBasePath: "/bridlewise", docsUrl: "https://llm-4-people.github.io/bridlewise/" },
     preview: { name: "bridlewise", fullName: "LLM-4-People/bridlewise", webUrl: "https://github.com/LLM-4-People/bridlewise", pagesUrl: "https://llm-4-people.github.io/bridlewise/", pagesBasePath: "/bridlewise", docsUrl: "https://llm-4-people.github.io/bridlewise/" },
@@ -82,7 +84,7 @@ test("THE P1.10 RENAME is one edit of the forge section: the preview is renamed 
 
 test("each identity reference names its own repository before the rename: product the product's, preview the preview's, repo, site and docs the trunk's", () => {
   const identity = repositoryIdentity(SETTINGS);
-  const text = "[a][product:] [b][product:releases] [c][docs:quickstart/] [d][preview:releases/tag/v1] [e][repo:issues] [f][site:floor/]\n";
+  const text = "[a][product:] [b][product:releases] [c][docs:quickstart/] [d][preview:releases/tag/v1] [e][repo:issues] [f][site:floor/] [g][preview-site:run-preview/]\n";
   const definitions = new Map(withIdentityLinks(text, identity).split("\n").flatMap((line) => {
     const match = /^\[([^\]]+)\]: (\S+)$/u.exec(line);
     return match === null ? [] : [[match[1]!, match[2]!] as const];
@@ -91,12 +93,16 @@ test("each identity reference names its own repository before the rename: produc
     "product:": "https://github.com/LLM-4-People/bridlewise",
     "product:releases": "https://github.com/LLM-4-People/bridlewise/releases",
     "docs:quickstart/": "https://llm-4-people.github.io/bridlewise-testing/quickstart/",
+    "preview-site:run-preview/": "https://llm-4-people.github.io/bridlewise/run-preview/",
     "preview:releases/tag/v1": "https://github.com/LLM-4-People/bridlewise/releases/tag/v1",
     "repo:issues": "https://github.com/LLM-4-People/bridlewise-testing/issues",
     "site:floor/": "https://llm-4-people.github.io/bridlewise-testing/floor/",
   });
   // After the rename the product is the trunk, and the preview keeps its own repository under its new name.
   const after = repositoryIdentity(productRenamedSettings(SETTINGS));
+  const guided = "[guided task][preview-site:run-preview/]\n";
+  assert.ok(withIdentityLinks(guided, after).includes("[preview-site:run-preview/]: https://llm-4-people.github.io/bridlewise-preview/run-preview/\n"));
+  assert.throws(() => withIdentityLinks(guided, { ...identity, preview: undefined }), (error: unknown) => isForgeError(error, "forge_identity_copy_invalid"));
   assert.match(withIdentityLinks("[a][product:] [d][preview:]\n", after), /\[preview:\]: https:\/\/github\.com\/LLM-4-People\/bridlewise-preview\n\[product:\]: https:\/\/github\.com\/LLM-4-People\/bridlewise\n/u);
 });
 
@@ -163,4 +169,102 @@ test("identity links in a hand-written document: each label used gets its genera
   assert.ok(withIdentityLinks(heading, identity).includes("-->\n# bridlewise-testing\n<!-- END GENERATED: repository name heading -->"));
   assert.ok(withIdentityLinks(withIdentityLinks(heading, identity), repositoryIdentity({ ...SETTINGS, repositories: SETTINGS.repositories.map((repository) => repository.kind === "trunk" ? { ...repository, name: "bridlewise" } : repository) })).includes("\n# bridlewise\n"));
   assert.throws(() => withIdentityLinks("x\n<!-- BEGIN GENERATED: repository links, from the repository identity (harness sync; engine/src/workflow/forge/repository-identity.ts) -->\n", identity), (error: unknown) => isForgeError(error, "forge_identity_copy_invalid"));
+});
+
+test("the coordination entry follows the sole private notes repository and its protected branch", () => {
+  const settings = FORGE_CONFIG_SCHEMA.parse({
+    ...SETTINGS,
+    organization: "Notes-Team",
+    webUrl: "https://forge.example.com",
+    repositories: SETTINGS.repositories.map((repository) => repository.kind === "notes"
+      ? { ...repository, name: "current-notes", protectedBranch: "plans/current" }
+      : repository),
+  });
+  const doc = "Use the [current coordination home][notes:].\n";
+  const linked = withIdentityLinks(doc, repositoryIdentity(settings));
+  assert.match(linked, /\[notes:\]: https:\/\/forge\.example\.com\/Notes-Team\/current-notes\/tree\/plans%2Fcurrent\n/u);
+  assert.equal(withIdentityLinks(linked, repositoryIdentity(settings)), linked, "the generated entry is stable");
+
+  const moved = FORGE_CONFIG_SCHEMA.parse({ ...settings, organization: "Moved-Team", repositories: settings.repositories.map((repository) => repository.kind === "notes" ? { ...repository, name: "moved-notes", protectedBranch: "next" } : repository) });
+  const regenerated = withIdentityLinks(linked, repositoryIdentity(moved));
+  assert.match(regenerated, /\[notes:\]: https:\/\/forge\.example\.com\/Moved-Team\/moved-notes\/tree\/next\n/u);
+  assert.doesNotMatch(regenerated, /Notes-Team|current-notes|plans%2Fcurrent/u, "no stale repository, organisation or branch remains");
+});
+
+test("a coordination entry refuses missing, ambiguous, public or branchless notes authority, including a proving-ground substitute", () => {
+  const repositories = SETTINGS.repositories.map((repository) => repository.kind === "notes" ? { ...repository, protectedBranch: "coordination" } : repository);
+  const withoutNotes = repositories.filter((repository) => repository.kind !== "notes");
+  const cases = [
+    withoutNotes,
+    [...repositories, { name: "other-notes", kind: "notes", visibility: "private", protectedBranch: "coordination" }],
+    repositories.map((repository) => repository.kind === "notes" ? { ...repository, visibility: "public" } : repository),
+    SETTINGS.repositories,
+    [...withoutNotes, { name: "test-notes", kind: "none", visibility: "private", provingGround: true, protectedBranch: "coordination" }],
+  ];
+  for (const declared of cases) {
+    const identity = repositoryIdentity(FORGE_CONFIG_SCHEMA.parse({ ...SETTINGS, repositories: declared }));
+    assert.throws(() => withIdentityLinks("[current home][notes:]\n", identity), (error: unknown) => isForgeError(error, "forge_identity_copy_invalid"));
+    assert.equal(withIdentityLinks("A record without a coordination link.\n", identity), "A record without a coordination link.\n", "unrelated identity consumers need no notes authority");
+  }
+  const identity = repositoryIdentity(FORGE_CONFIG_SCHEMA.parse({ ...SETTINGS, repositories }));
+  assert.throws(() => withIdentityLinks("[guessed private file][notes:internal-plan.md]\n", identity), (error: unknown) => isForgeError(error, "forge_identity_copy_invalid"), "only the declared branch root is an entry; no private path is guessed");
+  const quoted = "Write `[current home][notes:]` as an example.\n\n```md\n[example][notes:]\n```\n";
+  assert.equal(withIdentityLinks(quoted, repositoryIdentity(SETTINGS)), quoted, "code examples are not entry consumers");
+});
+
+test("the ordinary forge-files check detects a stale coordination entry and sync regenerates it from topology", () => {
+  const top = gitTop("identity-notes-entry-");
+  const doc = "# Current coordination\n\nUse the [declared home][notes:].\n";
+  writeFileSync(join(top, "coordination.md"), doc);
+  const settings = FORGE_CONFIG_SCHEMA.parse({ ...SETTINGS, repositories: SETTINGS.repositories.map((repository) => repository.kind === "notes" ? { ...repository, protectedBranch: "coordination" } : repository) });
+  const sources = { ...SOURCES, settings };
+  assert.ok(syncForgeFiles(top, sources, false).changed.includes("coordination.md"), "the real check sees the missing generated entry");
+  syncForgeFiles(top, sources, true);
+  const generated = readFileSync(join(top, "coordination.md"), "utf8");
+  assert.match(generated, /\[notes:\]: https:\/\/github\.com\/LLM-4-People\/bridlewise-coordination\/tree\/coordination\n/u);
+  assert.equal(syncForgeFiles(top, sources, false).status, "current");
+
+  writeFileSync(join(top, "coordination.md"), generated.replace("/bridlewise-coordination/tree/coordination", "/bridlewise-testing/tree/coordination"));
+  assert.deepEqual(syncForgeFiles(top, sources, false).changed, ["coordination.md"], "the old product-local branch cannot pass as a current generated link");
+  syncForgeFiles(top, sources, true);
+  assert.equal(readFileSync(join(top, "coordination.md"), "utf8"), generated);
+  assert.equal(syncForgeFiles(top, sources, false).status, "current");
+});
+
+test("Markdown identity references after literal unmatched backticks still get their generated entry", () => {
+  const settings = FORGE_CONFIG_SCHEMA.parse({ ...SETTINGS, repositories: SETTINGS.repositories.map((repository) => repository.kind === "notes" ? { ...repository, protectedBranch: "coordination" } : repository) });
+  const identity = repositoryIdentity(settings);
+  for (const prefix of ["literal ` ", "literal `` ", "literal \\` "]) {
+    const source = prefix + "[home][notes:]\n";
+    const linked = withIdentityLinks(source, identity);
+    assert.ok(linked.startsWith(source), "the literal source remains untouched");
+    assert.match(linked, /\[notes:\]: https:\/\/github\.com\/LLM-4-People\/bridlewise-coordination\/tree\/coordination\n/u);
+    assert.doesNotMatch(linked, /identity-label-marker:/u, "parser markers never enter the generated document");
+    assert.equal(withIdentityLinks(linked, identity), linked);
+  }
+});
+
+test("Markdown identity references after literal unmatched backticks still refuse a private file suffix", () => {
+  const settings = FORGE_CONFIG_SCHEMA.parse({ ...SETTINGS, repositories: SETTINGS.repositories.map((repository) => repository.kind === "notes" ? { ...repository, protectedBranch: "coordination" } : repository) });
+  for (const prefix of ["literal ` ", "literal `` ", "literal \\` "]) {
+    assert.throws(() => withIdentityLinks(prefix + "[home][notes:internal-plan.md]\n", repositoryIdentity(settings)), (error: unknown) => isForgeError(error, "forge_identity_copy_invalid"));
+  }
+});
+
+test("Markdown identity code and escaped examples stay examples under the shared grammar", () => {
+  const identity = repositoryIdentity(SETTINGS);
+  for (const source of [
+    "`[home][notes:internal-plan.md]`\n",
+    "`first\n[home][notes:internal-plan.md]\nlast`\n",
+    "``first ` [home][notes:internal-plan.md] last``\n",
+    "~~~md\n[home][notes:internal-plan.md]\n~~~\n",
+    "~~~md\n[home][notes:internal-plan.md]\n",
+    "\\[home][notes:internal-plan.md]\n",
+    "[literal marker](https://identity.invalid/0)\n\n`[home][notes:internal-plan.md]`\n",
+    "[escaped literal marker](https\\://identity.invalid/0)\n\n`[home][notes:internal-plan.md]`\n",
+    "[literal internal marker](identity-label-marker:0)\n\n`[home][notes:internal-plan.md]`\n",
+    "[escaped internal marker](identity-label-marker\\:0)\n\n`[home][notes:internal-plan.md]`\n",
+  ]) {
+    assert.equal(withIdentityLinks(source, identity), source, "examples need no notes authority and generate no definition");
+  }
 });
