@@ -17,7 +17,7 @@ Describe what someone can do or verify. Remove stock introductions such as
 `it is important to note that`. An inventory should explain what a file
 contains or does. Repeating its filename followed by `module` adds no detail.
 The repository keeps its reviewed spellings and list of phrases in
-[`shared/writing/style.json`](../../shared/writing/style.json).
+[`engine/src/shared/writing-config.ts`](../../engine/src/shared/writing-config.ts).
 
 The commit hook uses the local checker to read the complete staged file and
 locate changes. The required generated-values job checks the proposed tree

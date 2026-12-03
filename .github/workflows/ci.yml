@@ -131,7 +131,7 @@ jobs:
           git fetch --no-tags --depth=1 "$SERVER/$REPOSITORY" "$GITHUB_SHA"
           checker=engine/scripts/verification/writing-sources.ts
           git cat-file -e "$GITHUB_SHA:$checker"
-          git cat-file -e "$GITHUB_SHA:shared/writing/style.json"
+          git cat-file -e "$GITHUB_SHA:shared/writing/policy.ts"
           if ! git cat-file -e "HEAD:$checker" 2>/dev/null; then
             # The initial protected base predates the checker.
             git switch --quiet --detach "$GITHUB_SHA"

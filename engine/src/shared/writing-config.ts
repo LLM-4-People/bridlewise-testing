@@ -1,7 +1,16 @@
-{
+/** Accepted spellings and stock introductions, configured once for runtime and source consumers. */
+export type WritingPolicy = Readonly<{
+  /** Exact spellings, including multiword names and deliberately lowercase tools. */
+  names: readonly string[];
+  /** Specific interchangeable introductions that can be removed without losing the claim. */
+  filler: readonly string[];
+}>;
+
+export const WRITING_CONFIG: WritingPolicy = {
   "names": [
     "AGPL",
     "AGPL-3.0",
+    "AI",
     "API",
     "APIs",
     "ARIA",
@@ -165,4 +174,4 @@
     "it is important to note that",
     "it's important to note that"
   ]
-}
+} as const;
