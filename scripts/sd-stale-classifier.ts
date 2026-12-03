@@ -31,7 +31,8 @@
  * leak".
  */
 
-import { COMMAND_ENVIRONMENT } from "../engine/src/process/environment-projection.ts";
+import { CHECKOUT_COMMAND_ENVIRONMENT, projectEnvironment, SYSTEMD_RUN_ENVIRONMENT } from "../engine/src/process/environment-projection.ts";
+import { resolveDevOrigin } from "../shared/dev-origin.ts";
 import { USER_FOLDER_BOOT_VARIABLES } from "../engine/src/filesystem/user-folders.ts";
 
 // The pattern owner + the live pidfile read live in the census owner now;
@@ -162,7 +163,7 @@ export function posixShellQuoted(arg: string): string {
   return `'${arg.replaceAll("'", "'\\''")}'`;
 }
 
-const DEFAULT_SERVER_ENV_NAMES = new Set(COMMAND_ENVIRONMENT);
+const DEFAULT_SERVER_ENV_NAMES = new Set(CHECKOUT_COMMAND_ENVIRONMENT);
 
 /**
  * The dev server's launch environment, shared by systemd and direct launch.
@@ -170,10 +171,12 @@ const DEFAULT_SERVER_ENV_NAMES = new Set(COMMAND_ENVIRONMENT);
  * name, and the private homes' boot settings (the key home, the evidence
  * store, their XDG bases: USER_FOLDER_BOOT_VARIABLES, one list) pass through (no provider
  * key: the server reads providers from its DB). Ordinary process essentials reuse the server's
- * canonical default subprocess environment, without inheriting a caller's
+ * checkout command environment, including the caller's temporary folders, without inheriting
  * unrelated credentials or execution-injection variables.
  */
 export function serverLaunchEnvironment(env: NodeJS.ProcessEnv): Record<string, string> {
+  const origin = resolveDevOrigin(env);
+  if (!origin.ok) throw new Error(origin.reason);
   const selected: Record<string, string> = {};
   for (const [name, value] of Object.entries(env)) {
     if (typeof value === "string" && (
@@ -181,7 +184,16 @@ export function serverLaunchEnvironment(env: NodeJS.ProcessEnv): Record<string, 
       name.startsWith("HARNESS_WEB_") || name === "HARNESS_CONFIG_PATH" || USER_FOLDER_BOOT_VARIABLES.includes(name)
     )) selected[name] = value;
   }
+  if (origin.source !== "local") selected["HARNESS_WEB_ALLOWED_ORIGIN"] = origin.origin;
   return selected;
+}
+
+/** The service manager receives derived values plus only its existing routing environment. */
+export function serverManagerLaunchEnvironment(
+  env: NodeJS.ProcessEnv,
+  selected: Readonly<Record<string, string>>,
+): Record<string, string> {
+  return { ...projectEnvironment(env, SYSTEMD_RUN_ENVIRONMENT), ...selected };
 }
 
 /**

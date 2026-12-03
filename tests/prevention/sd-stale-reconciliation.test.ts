@@ -41,7 +41,7 @@
  */
 import { describe, expect, test, afterAll, vi } from "vitest";
 import { processIdentity, processIdentityRecord } from "../../engine/src/process/process-facts.ts";
-import { execSync } from "node:child_process";
+import { execSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createTempDir } from "../helpers/temp-dir.ts";
@@ -64,6 +64,7 @@ import {
   posixShellQuoted,
   systemdRunLaunchCommand,
   serverLaunchEnvironment,
+  serverManagerLaunchEnvironment,
 } from "../../scripts/sd-stale-classifier.ts";
 // The census owner — the /proc enumeration + the pattern tables live there
 // now (one census primitive consumed by sd.mjs AND the anatomy view); the
@@ -632,6 +633,19 @@ describe("sd.mjs start — the launch command's shell quoting (the words systemd
     expect(bareObserved).not.toContain(`--working-directory=${SPACE_TREE}`);
   });
 
+  test.each(["TMPDIR", "TMP", "TEMP"])("a launched child uses the private temporary directory supplied through %s", (name) => {
+    const selected = serverLaunchEnvironment({ [name]: probeDir });
+    const probe = [
+      'import assert from "node:assert/strict";',
+      'import { systemTempRoot } from "./engine/test/support/temp-dir.ts";',
+      "assert.equal(systemTempRoot(), process.argv[1]);",
+    ].join("\n");
+    const child = spawnSync(process.execPath, ["--input-type=module", "--eval", probe, probeDir], {
+      cwd: REPO_ROOT, env: selected, encoding: "utf8",
+    });
+    expect(child.status, child.stderr).toBe(0);
+  });
+
   test("configured web paths survive the real launch parser and unrelated environment stays out", () => {
     const marker = join(probeDir, "unwanted-expansion");
     const database = `${probeDir}/data 'quoted' $HOME $(touch ${posixShellQuoted(marker)}) \`touch ${posixShellQuoted(marker)}\`.db`;
@@ -678,9 +692,10 @@ describe("sd.mjs start — the launch command's shell quoting (the words systemd
   });
 
   test.each([
-    ["systemd", undefined], ["systemd", ""], ["systemd", "custom"],
-    ["fallback", undefined], ["fallback", ""], ["fallback", "custom"],
-  ] as const)("actual cmdStart wiring: %s with credential %s", async (branch, credential) => {
+    ["systemd", undefined, "start"], ["systemd", "", "start"], ["systemd", "custom", "start"],
+    ["fallback", undefined, "start"], ["fallback", "", "start"], ["fallback", "custom", "start"],
+    ["none", undefined, "stop"], ["none", undefined, "status"], ["none", undefined, "restart-invalid"],
+  ] as const)("actual lifecycle wiring: %s with credential %s for %s", async (branch, credential, command) => {
     // Execute the actual CLI module with external effects intercepted. This
     // proves dispatch/ENV wiring; the workflow separately proves real serving.
     const argv = process.argv;
@@ -688,6 +703,7 @@ describe("sd.mjs start — the launch command's shell quoting (the words systemd
     const key = `${probeDir}/actual key home\nline`;
     const messages: unknown[][] = [];
     const launches: string[][] = [];
+    const managerEnvironments: Array<Record<string, string>> = [];
     const children: Array<{ env: Record<string, string> }> = [];
     const unref = vi.fn();
     const close = vi.fn();
@@ -695,16 +711,24 @@ describe("sd.mjs start — the launch command's shell quoting (the words systemd
     vi.stubEnv("HARNESS_API_KEY", credential);
     vi.stubEnv("HARNESS_WEB_AUTH_PASSWORD", credential);
     vi.stubEnv("HARNESS_WEB_DB_PATH", database);
+    vi.stubEnv("TMPDIR", probeDir);
     vi.stubEnv("HARNESS_KEY_HOME", key);
     vi.stubEnv("HARNESS_WEB_HOST", "");
     vi.stubEnv("UNRELATED_TOKEN", "caller-only-credential");
+    vi.stubEnv("HARNESS_WEB_ALLOWED_ORIGIN", command === "start" ? undefined : "https://example.invalid/task");
+    vi.stubEnv("CODESPACES", "true");
+    vi.stubEnv("CODESPACE_NAME", "careful-horse-example");
+    vi.stubEnv("GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN", "app.github.dev");
+    vi.stubEnv("XDG_RUNTIME_DIR", "/scratch/manager");
+    vi.stubEnv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/scratch/manager/bus");
     vi.spyOn(console, "log").mockImplementation((...args) => { messages.push(args); });
     vi.spyOn(console, "error").mockImplementation((...args) => { messages.push(args); });
     vi.spyOn(process, "kill").mockImplementation(() => { throw new Error("wiring guard must never signal a process"); });
     vi.doMock("node:child_process", () => ({
-      execSync: (command: string) => {
+      execSync: (command: string, options: { env?: Record<string, string> }) => {
         if (command.startsWith("systemd-run ")) {
           launches.push(argvOf(command));
+          managerEnvironments.push(options.env ?? {});
           if (branch === "fallback") throw Object.assign(new Error(`secret command: ${command}`), { status: 71 });
           return "";
         }
@@ -733,20 +757,43 @@ describe("sd.mjs start — the launch command's shell quoting (the words systemd
     }));
     vi.doMock("../../scripts/sd-stale-classifier.ts", () => ({
       classifyStaleProcess, livePidfilePids: () => [], servingTreeLine, bootBindingLine,
-      bootServingVerdict, bootStderrTailMessage, systemdRunLaunchCommand, serverLaunchEnvironment,
+      bootServingVerdict, bootStderrTailMessage, systemdRunLaunchCommand, serverLaunchEnvironment, serverManagerLaunchEnvironment,
     }));
     try {
       const entry = join(REPO_ROOT, "scripts/sd.mjs");
-      process.argv = [process.execPath, entry, "start"];
+      process.argv = [process.execPath, entry, command === "restart-invalid" ? "restart" : command];
       // Execute the selected JavaScript CLI entry for its side effects.
       // It has no typed exports for this TypeScript guard to consume.
+      if (command === "restart-invalid") {
+        await expect(import(entry)).rejects.toThrow("Invalid HARNESS_WEB_ALLOWED_ORIGIN");
+        expect(launches).toHaveLength(0);
+        expect(messages.flat().join(" ")).not.toContain("Stopping dev server");
+        expect(messages.flat().join(" ")).not.toContain("boot tree:");
+        return;
+      }
       await import(entry);
+      if (command === "stop" || command === "status") {
+        expect(launches).toHaveLength(0);
+        expect(children).toHaveLength(0);
+        expect(messages.flat().join(" ")).toContain(command === "stop" ? "Stopping dev server" : "Status: STOPPED");
+        return;
+      }
       expect(launches, "the actual cmdStart must reach the launch boundary").toHaveLength(1);
+      expect(managerEnvironments).toHaveLength(1);
+      const managerEnvironment = managerEnvironments[0]!;
+      expect(managerEnvironment.TMPDIR).toBe(probeDir);
+      expect(managerEnvironment.HARNESS_WEB_ALLOWED_ORIGIN).toBe("https://careful-horse-example-5173.app.github.dev");
+      expect(managerEnvironment.XDG_RUNTIME_DIR).toBe("/scratch/manager");
+      expect(managerEnvironment.DBUS_SESSION_BUS_ADDRESS).toBe("unix:path=/scratch/manager/bus");
+      for (const name of ["CODESPACES", "CODESPACE_NAME", "GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN", "UNRELATED_TOKEN", "NODE_OPTIONS", "HARNESS_API_KEY"]) {
+        expect(Object.hasOwn(managerEnvironment, name), `${name} stays outside the manager launch`).toBe(false);
+      }
       const setenv = launches[0]!.filter((word) => word.startsWith("--setenv="));
       // NAMES ONLY on the command line: systemd-run reads the values from its
       // own (inherited) environment, so no path or password is in /proc.
       expect(setenv.every((word) => !word.slice("--setenv=".length).includes("=")), `no value on the command line: ${setenv.join(" ")}`).toBe(true);
       const forwarded = new Set(setenv.map((word) => word.slice("--setenv=".length)));
+      expect(forwarded.has("TMPDIR")).toBe(true);
       for (const name of ["HARNESS_WEB_DB_PATH", "HARNESS_KEY_HOME", "HARNESS_WEB_HOST"]) expect(forwarded.has(name), name).toBe(true);
       expect(forwarded.has("HARNESS_WEB_AUTH_PASSWORD"), "a set password is forwarded, an unset one is not invented").toBe(credential !== undefined);
       expect(forwarded.has("HARNESS_API_KEY"), "the dead provider-key variable is never forwarded").toBe(false);
@@ -756,6 +803,10 @@ describe("sd.mjs start — the launch command's shell quoting (the words systemd
         expect(children, "the failed systemd launch must actually dispatch the fallback").toHaveLength(1);
         expect(new Set(Object.keys(children[0]!.env)), "both branches receive the same selected caller environment").toEqual(forwarded);
         expect(children[0]!.env.HARNESS_WEB_DB_PATH).toBe(database);
+        expect(children[0]!.env.TMPDIR).toBe(probeDir);
+        expect(children[0]!.env.HARNESS_WEB_ALLOWED_ORIGIN).toBe(managerEnvironment.HARNESS_WEB_ALLOWED_ORIGIN);
+        expect(children[0]!.env.XDG_RUNTIME_DIR).toBeUndefined();
+        expect(children[0]!.env.DBUS_SESSION_BUS_ADDRESS).toBeUndefined();
         expect(unref).toHaveBeenCalledOnce();
         expect(close).toHaveBeenCalledExactlyOnceWith(73);
         expect(messages.flat().join(" "), "raw command errors must not expose credentials").not.toContain("secret command:");
