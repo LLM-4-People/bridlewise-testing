@@ -311,13 +311,14 @@ jobs:
 
   # The engine's own suite (engine/test, run by engine/scripts/tooling/
   # run-tests.ts, the one engine test door). It runs on non-draft pull requests,
-  # merge groups, main pushes and manual dispatches. It is NOT yet a required
-  # check: it becomes one (runbook
+  # main pushes and manual dispatches. The optional merge-group preview is
+  # omitted; main pushes retain the actual landed-tree health signal.
+  # It is NOT yet a required check: it becomes one (runbook
   # P0.9) once it is green on hosted runners, with every red fixed or filed
   # as an owned record. Its setup mirrors a shard's: the hooks, the bundle
   # and the confinement supervisor the suite's guards exercise.
   engine-suite:
-    if: *qualify
+    if: github.event_name != 'merge_group' && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     name: Engine suite
     runs-on: ubuntu-24.04
     timeout-minutes: 120
