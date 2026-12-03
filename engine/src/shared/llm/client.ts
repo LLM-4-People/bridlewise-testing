@@ -93,6 +93,8 @@ export class SharedLLMClient {
     this.queue = new RequestQueue(this.config.queue, this.config.concurrencyPolicy);
     this.failover = new FailoverSelector(this.config);
     this.adaptive = new AdaptiveController(this.config.adaptive, this.config.queue.maxConcurrency);
+    // A hold decision must not leave the queue outside the enabled profile's bounds.
+    if (this.adaptive.isEnabled()) this.queue.setConcurrency(this.adaptive.current());
     this.sseLimits = options.sseLimits; this.streamLimits = options.streamLimits;
     for (const identity of [this.config.model, this.config.providerId, ...this.config.models.map(model => model.model),
       ...this.config.providers.map(provider => provider.id), ...this.config.failover.models]) if (identity !== undefined) assertProviderIdentity(identity, this.heldCredentials);

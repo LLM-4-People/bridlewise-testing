@@ -19,9 +19,9 @@ This is the engineering roadmap for the Bridlewise development floor: what shipp
 <!-- BEGIN GENERATED: roadmap summary, from the tracker items and the decision records (harness sync; scripts/floor/roadmap-status.ts) -->
 ### Where the floor stands
 
-**0 of 57 tracked items shipped (0%).** The tracked total covers the roadmap's workstreams and exit criteria and every open tracker item. 7 not-planned statements sit outside it. A close counts as shipped only when linked evidence proves it; a close without proof reads claimed.
+**0 of 58 tracked items shipped (0%).** The tracked total covers the roadmap's workstreams and exit criteria and every open tracker item. 7 not-planned statements sit outside it. A close counts as shipped only when linked evidence proves it; a close without proof reads claimed.
 
-0 shipped · 24 claimed, unverified · 0 in progress · 32 planned · 1 blocked · 7 not planned.
+0 shipped · 24 claimed, unverified · 0 in progress · 33 planned · 1 blocked · 7 not planned.
 
 ### Milestones
 
@@ -32,7 +32,7 @@ A milestone's state is computed from its members: shipped when every planned mem
 | [M0](#m0--public-floor-online) | Public floor online | claimed | 0 | 0 |
 | [M1](#m1--reproducible-sharded-floor) | Reproducible, sharded floor | planned | 0 | 3 |
 | [M2](#m2--admission-evidence) | Admission evidence | planned | 0 | 6 |
-| [M3](#m3--product-hardening) | Product hardening | planned | 0 | 9 |
+| [M3](#m3--product-hardening) | Product hardening | planned | 0 | 10 |
 | [M4](#m4--sustainable-contribution) | Sustainable contribution | planned | 0 | 5 |
 
 ### Now / next / later
@@ -55,6 +55,7 @@ Every open workstream or exit criterion that names a horizon, ordered by horizon
 | later | **[Measured scale and performance envelope](../trackers/items/M3-SCALE.md)** | [M3](#m3--product-hardening) | planned | performance | [evidence\: performance\-probe](evidence.md#performance-probe) |
 | later | **[Accessibility and responsive behavior as tested contracts](../trackers/items/M3-A11Y.md)** | [M3](#m3--product-hardening) | planned | web | [evidence\: what\-none\-of\-this\-proves](evidence.md#what-none-of-this-proves) |
 | later | **[A stable extension surface with compatibility notes](../trackers/items/M3-EXTENSION.md)** | [M3](#m3--product-hardening) | planned | engine extension | [extending](../extending.md) |
+| later | **[Wire an explicitly configured adaptive queue profile into task clients](../trackers/items/ADAPTIVE-CONCURRENCY-OPT-IN.md)** | [M3](#m3--product-hardening) | planned | engine providers | [adaptive\-concurrency\: verification](../design/adaptive-concurrency.md#verification) |
 | later | **[Issue lanes with evidence requirements and a named next action](../trackers/items/M4-ISSUES.md)** | [M4](#m4--sustainable-contribution) | planned | maintainers | — |
 
 <!-- END GENERATED: roadmap summary -->
@@ -148,7 +149,7 @@ Carried from the hand\-kept roadmap plan when the roadmap became generated from 
 
 ## M3 · Product hardening
 
-**State:** planned — 0 of 11 members shipped, 2 claimed, 0 in progress, 0 blocked. [The record](../trackers/items/M3.md).
+**State:** planned — 0 of 12 members shipped, 2 claimed, 0 in progress, 0 blocked. [The record](../trackers/items/M3.md).
 
 **Problem\:** the preview has a supported backup/restore flow for the database and its key material, but limited provider coverage, Linux\-only confinement, and no published performance envelope\.
 
@@ -246,7 +247,7 @@ Each milestone group names its workstreams and exit criteria with the owner, the
 | **[A release is verifiable from published assets](../trackers/items/M2-X3.md)**<br>Exit: A release can be verified from published assets and instructions\. | claimed, unverified | release | [evidence\: product\-preview\-release](evidence.md#product-preview-release) |
 | **[The review boundary is stated without an audit claim](../trackers/items/M2-X4.md)**<br>Exit: The project states exactly what has and has not been reviewed, without implying that CI is an audit\. | claimed, unverified | maintainers | [evidence\: what\-none\-of\-this\-proves](evidence.md#what-none-of-this-proves) |
 
-#### M3 · Product hardening — planned (0 shipped · 9 open)
+#### M3 · Product hardening — planned (0 shipped · 10 open)
 
 **Workstreams**
 
@@ -268,6 +269,7 @@ Each milestone group names its workstreams and exit criteria with the owner, the
 | **[Backup and restore are one verified flow](../trackers/items/M3-X2.md)**<br>Exit: Backup and restore are one documented flow with a verification step\. | claimed, unverified | server database | [cli\: db\-backupts](../cli.md#db-backupts) |
 | **[Platform limits are stated before installation](../trackers/items/M3-X3.md)**<br>Exit: Platform limits are stated before installation\. | planned | engine platform | [evidence\: guardian](evidence.md#guardian) |
 | **[Performance claims link to a method and a report](../trackers/items/M3-X4.md)**<br>Exit: Performance claims link to a method and a report\. | planned | performance | [evidence\: performance\-probe](evidence.md#performance-probe) |
+| **[Wire an explicitly configured adaptive queue profile into task clients](../trackers/items/ADAPTIVE-CONCURRENCY-OPT-IN.md)**<br>Exit: The existing shared client supports opt\-in AIMD queue adjustment\. Enabled profiles now bound the actual queue&#39;s initial capacity, including when every completed request produces a hold decision; disabled profiles retain the configured queue capacity\. The private profile schema and effective\-default checks are consumed by the existing public configuration resolver, with a loopback fixed/adaptive comparison of native output, attempts, retries, cancellation and queue decisions\. This establishes behavior, not a throughput or coding\-quality improvement\. | planned | engine providers | [adaptive\-concurrency\: verification](../design/adaptive-concurrency.md#verification) |
 
 #### M4 · Sustainable contribution — planned (0 shipped · 5 open)
 
