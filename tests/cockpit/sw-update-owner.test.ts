@@ -22,8 +22,8 @@
  */
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { readMessaging } from "../../engine/src/workflow/messaging.ts";
+import { read } from "../helpers/source-scan.ts";
 
 import {
   clearSwUpdateForTests,
@@ -256,6 +256,17 @@ describe("B. the chip — the rendered contract", () => {
   });
 });
 
+test("the browser tab and installed app display the public product name", () => {
+  const name = readMessaging(process.cwd()).name;
+  const page = new DOMParser().parseFromString(read("index.html"), "text/html");
+  expect(page.title).toBe(name);
+  const manifestPath = page.querySelector('link[rel~="manifest"]')?.getAttribute("href");
+  expect(manifestPath).toBeTruthy();
+  const manifest = JSON.parse(read(`public${manifestPath}`));
+  expect(manifest.name).toBe(name);
+  expect(manifest.short_name).toBe(name);
+});
+
 describe("C. the wiring — main.ts consumes the watch (source floor)", () => {
   test("registration hands its result to watchServiceWorkerUpdate with the real container", () => {
     // A rung-5 floor, said plainly: jsdom has no service worker lifecycle to
@@ -263,7 +274,7 @@ describe("C. the wiring — main.ts consumes the watch (source floor)", () => {
     // rest. The two assertions are conjunctive on purpose: importing the
     // watch without calling it, or calling it off a different container,
     // both fail.
-    const src = readFileSync(join(process.cwd(), "src/cockpit/main.ts"), "utf8");
+    const src = read("src/cockpit/main.ts");
     expect(src).toMatch(/watchServiceWorkerUpdate\(\s*navigator\.serviceWorker\s*,/);
     expect(src).toMatch(/from "\.\/shell\/sw-update\.ts"/);
   });
