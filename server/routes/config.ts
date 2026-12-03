@@ -40,12 +40,12 @@ import { requireAdminContext } from "../auth/user-context.ts";
 import { invalidateToolManifestCache } from "../tools/tools-bridge.ts";
 import type { AsyncDbClient } from "../db/async-client.ts";
 // SPO: the config-snapshot key-based redaction is owned by the single
-// redaction owner (server/redaction.ts). This route imports it — it does
+// redaction owner (server/llm/redaction.ts). This route imports it — it does
 // not redefine the key patterns or the deep walker (No Scattered Helpers).
 // `redactBySensitiveKeys` masks values under sensitive KEY names
 // (apiKey/secret/password/token/credential/auth); `isSensitiveKey` is reused
 // for the PUT validation (reject writes to sensitive keys). The REST
-// egress choke point (`sendJson` in server/router.ts) additionally applies
+// egress choke point (`sendJson` in server/router/router.ts) additionally applies
 // the value-pattern `redactForUserDisplay` to every REST response, so a
 // secret that escapes the key-based pass (e.g. a value containing a
 // credential assignment under a non-sensitive key) is still caught —
@@ -96,7 +96,7 @@ function setByPath(obj: Record<string, unknown>, path: string, value: unknown): 
 // (No Scattered Helpers): the ad-hoc `sendError(res, status, code,
 // message)` helper that lived here AND in routes/models.ts is GONE. Routes
 // now THROW typed errors and the router's centralized error mapping
-// (statusForError + errorBody in server/router.ts) produces the
+// (statusForError + errorBody in server/router/router.ts) produces the
 // `{ error, message }` body with the right status. Single-Party-Owner:
 // error mapping has one owner (the router), not a per-route copy.
 
