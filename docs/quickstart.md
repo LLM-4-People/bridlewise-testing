@@ -55,10 +55,10 @@ npm ci
 chmod 600 engine/bridlewise.config.json
 ```
 
-Three details matter here:
+After installation, check the packages and the config file mode.
 
-1. **Both packages install separately.** The engine has its own `package.json` and lockfile. A root-only install leaves the engine incomplete.
-3. **The config must be `0600`.** Git does not preserve exact non-executable Unix modes, so a fresh checkout can materialize `engine/bridlewise.config.json` as `0644` or `0664`. Self-protection is enabled in the checked-in config, and the runtime fails closed with `config_mode_insecure` until the mode is fixed.
+- **Both packages install separately.** The engine has its own `package.json` and lockfile. A root-only install leaves the engine incomplete.
+- **The config must be `0600`.** Git does not preserve exact non-executable Unix modes, so a fresh checkout can materialize `engine/bridlewise.config.json` as `0644` or `0664`. Self-protection is enabled in the checked-in config, and the runtime fails closed with `config_mode_insecure` until the mode is fixed.
 
 If you prefer to inspect before running, the config is a strict, typed document. It contains no secrets; secrets live behind handles outside the repository.
 
@@ -166,7 +166,7 @@ node scripts/sd.mjs start
 | UI loads but no models | No provider saved for this account | Settings → Model providers; add a provider and a model, then set a default. |
 | `provider_key_missing` | Provider saved without a key | Edit the provider and add its key. |
 | `provider_not_configured` | No provider, no model chosen, or the model is not served | Add the model to a provider or choose a model that provider serves. |
-| `SelfProtectionUnavailableError` | Landlock is unavailable, or the guardian binary is missing | Use a Linux kernel with Landlock; build the guardian with `cd engine/guardian && make all`; check `node engine/src/cli.ts preflight` from `engine/`. WSL2 may not expose the needed ABI. |
+| `SelfProtectionUnavailableError` | Landlock is unavailable, or the guardian binary is missing | Use a Linux kernel with Landlock. From the repository root, build the guardian with `(cd engine/guardian && make all)`. Then follow [Verify the install](#verify-the-install) to run preflight. WSL2 may not expose the required Landlock ABI. |
 | Engine complains the bundled payload is missing | Production mode expects `engine/dist/bundle.js` | From `engine/`, run `npm run build:bundle`; after source changes, `node src/cli.ts harness sync --with-bundle`. |
 | Stale UI after a code change | Old Vite process or browser tab | `node scripts/sd.mjs restart`; reload the tab. Confirm the served tree with `status`. |
 | Registration refused as closed | A first account already exists | Sign in as the administrator. Open registration is closed by design after setup. |
