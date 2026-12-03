@@ -109,7 +109,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 import { bestEffort } from "./best-effort.ts";
-import { finiteNumber, nonNegativeNumber, type GateOutcome, type JudgedRunRecord, type RunQualification, type RunQualificationTerminal } from "./budget-verdict.ts";
+import { SUPERVISED_ENDINGS, finiteNumber, nonNegativeNumber, type GateOutcome, type JudgedRunRecord, type RunQualification, type RunQualificationTerminal } from "./budget-verdict.ts";
 import { auditEvent } from "./debug/debug-system.ts";
 import { contentKeyDigest, reproducedDigests, type CountedFlakeReproduction, type IdentityMove } from "./flake-reproduction.ts";
 import { atomicWriteFile } from "../filesystem/atomic-write.ts";
@@ -424,7 +424,7 @@ function judgedRows(entries: readonly Record<string, unknown>[]): JudgedRunRecor
 export const QUALIFICATION_INVOCATION_ENV = "HARNESS_RUN_INVOCATION";
 const INVOCATION_ID = /^qualification-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const TREE_ID = GIT_OBJECT_NAME;
-const TERMINAL_ENDINGS = ["exited", "stalled", "ceiling", "stopped", "signal", "unverified", "launcher-exited"] as const;
+const TERMINAL_ENDINGS = [...SUPERVISED_ENDINGS, "launcher-exited"] as const;
 
 /** The actual runner reads/forwards this token; malformed inherited state refuses. */
 export function qualificationInvocation(environment: Readonly<Record<string, string | undefined>>): string {
