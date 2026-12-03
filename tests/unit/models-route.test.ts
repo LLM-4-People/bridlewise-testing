@@ -16,6 +16,8 @@
  * what is under test is that a REAL request is attempted and its failure
  * reported honestly, not that some particular endpoint is up.
  */
+import { readFileSync } from "node:fs";
+import { spliceGeneratedBlock } from "../../engine/src/kernel/verification-paths.ts";
 import { vi, describe, test, expect, beforeAll, afterAll } from "vitest";
 
 // The connection probe is bounded by `providerTestTimeoutMs`, and this file
@@ -241,6 +243,43 @@ describe("testing a provider's connection", () => {
     expect(status).toBe(404);
     expect((json as { error: string }).error).toBe("provider_unknown");
   });
+});
+
+test("provider refusal reference matches the real setup errors", async () => {
+  const empty = parseProviderStore({ providers: [] });
+  const configured = parseProviderStore({
+    providers: [{ id: "example", baseUrl: "https://example.invalid", models: [{ id: "saved-model" }] }],
+  });
+  const cases = [
+    { trigger: "The account has no saved provider.", store: empty, model: null },
+    { trigger: "The run has no selected model and the account has no default.", store: configured, model: null },
+    { trigger: "The selected model is absent from all saved providers.", store: configured, model: "other-model" },
+    { trigger: "The selected model belongs to a provider with no saved key.", store: configured, model: "saved-model" },
+  ];
+  const rows = cases.map(({ trigger, store, model }) => {
+    try {
+      resolveProviderCredential(store, model, { isAdmin: false });
+    } catch (error) {
+      if (!(error instanceof ProviderNotConfiguredError)) throw error;
+      expect(error).toMatchObject({ statusCode: 428, retryable: false });
+      const message = error.message.replaceAll("|", "\\|");
+      return `| \`${error.code}\` | ${trigger} | ${message} |`;
+    }
+    throw new Error(`Expected a provider setup refusal for: ${trigger}`);
+  });
+  const table = [
+    "| Code | Trigger | Resolver message and remedy |",
+    "|---|---|---|",
+    ...rows,
+    "", // Separate the Markdown table from the closing HTML comment for kramdown.
+  ].join("\n");
+  const page = new URL("../../docs/refusals.md", import.meta.url);
+  const document = spliceGeneratedBlock(readFileSync(page, "utf8"), {
+    begin: "<!-- BEGIN GENERATED: provider setup refusals -->",
+    end: "<!-- END GENERATED: provider setup refusals -->",
+  }, table);
+  expect(document, "the refusal reference needs its generated block markers").not.toBeNull();
+  await expect(document).toMatchFileSnapshot("../../docs/refusals.md");
 });
 
 describe("the refusal and the setup surface read the SAME sentence", () => {

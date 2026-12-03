@@ -229,6 +229,7 @@ Model invocation, repository mutation, process execution, and network egress are
 | [Build roadmap][site:floor/roadmap/] | Milestones, workstreams, exit criteria, and help wanted |
 | [docs/testing.md](docs/testing.md) | The test map, prerequisites, commands, and how to add a test |
 | [docs/cli.md](docs/cli.md) | CLI, dev lifecycle, ledger inspection, database keys, guardian |
+| [Refusal reference](docs/refusals.md) | Model provider setup codes, their remedies, and how to reproduce them |
 | [docs/extending.md](docs/extending.md) | Blocks, tools, providers, MCP, embedding, quality packs |
 | [docs/shipping.md](docs/shipping.md) | Build outputs, verification, release assets, rollback |
 | [docs/decisions/](docs/decisions/) | The decision records, one per rule, with a generated index |
