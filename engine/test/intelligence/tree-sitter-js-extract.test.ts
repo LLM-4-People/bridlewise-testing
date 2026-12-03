@@ -3,6 +3,7 @@
  * cannot succeed as an empty map.
  */
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { fileURLToPath } from "node:url";
@@ -17,6 +18,7 @@ import { extractSymbolsTreeSitter } from "../../src/intelligence/tree-sitter-ext
 import type { FileInfo } from "../../src/intelligence/intelligence-types.ts";
 import { loadLanguage, loadTreeSitterLanguage, parseTreeSitterWasm, parseWithTreeSitter, type TreeNode } from "../../src/quality/languages/shared/tree-sitter-loader.ts";
 import { normalizeTreeSitter } from "../../src/shared/dedup-compression/dynamic-keywords.ts";
+import { createDefaultSyntaxValidatorRegistry, validateSyntax } from "../../src/editor/syntax-validator.ts";
 
 const FIXTURE = `
 export async function foo(a: number) {
@@ -218,6 +220,40 @@ test("the Bash backend parses the workflow's command substitution and compound t
   }
 });
 
+test("the shared Bash parsers read the complete guardian and runtime verification scripts", async () => {
+  await initTreeSitterBackend(["bash"]);
+  const registry = createDefaultSyntaxValidatorRegistry();
+  assert.equal(typeof registry.get(".sh"), "function", "exercise the registered Bash validator");
+  for (const relative of [
+    "../../guardian/tests/run-tests.sh",
+    "../../verification/benchmarks/runtime/verify-node-v24.18.0-linux-x64.sh",
+  ]) {
+    const path = fileURLToPath(new URL(relative, import.meta.url));
+    const source = readFileSync(path, "utf8");
+    const backend = parseSync("bash", source);
+    try {
+      assert.equal(backend.root.type, "program", path);
+      assert.equal(backend.root.text, source, path);
+      assert.equal(backend.root.hasError, false, path);
+      assert.ok(backend.root.namedChildren.length > 0, path);
+    } finally {
+      backend.done();
+    }
+    const quality = await parseTreeSitterWasm(source, "tree-sitter-bash.wasm");
+    try {
+      assert.equal(quality.root.text, source, path);
+      assert.equal(quality.root.hasError, false, path);
+      assert.ok(quality.root.namedChildren.length > 0, path);
+    } finally {
+      quality.done();
+    }
+    const result = validateSyntax(path, source, registry);
+    assert.equal(result.language, "bash", path);
+    assert.equal(result.valid, true, path);
+    assert.deepEqual(result.diagnostics, [], path);
+  }
+});
+
 test("the short-name quality loader preserves its grammar and parsed-root contracts", async () => {
   const [byName, byFile] = await Promise.all([loadLanguage("bash"), loadTreeSitterLanguage("tree-sitter-bash.wasm")]);
   assert.equal(byName, byFile, "the public short-name loader must return the canonical cached grammar");
@@ -260,6 +296,7 @@ test("owned Bash trees survive a sibling's repeated cleanup and preserve a borro
 
 test("working Bash parsing still reports incomplete conditions and quotes", async () => {
   await initTreeSitterBackend(["bash"]);
+  const registry = createDefaultSyntaxValidatorRegistry();
   for (const source of ["if [[ $value == yes ]]; then\n", "echo \"unterminated\n"]) {
     const parsed = parseSync("bash", source);
     try {
@@ -268,5 +305,9 @@ test("working Bash parsing still reports incomplete conditions and quotes", asyn
       parsed.done();
     }
     assert.equal((await parseWithTreeSitter(source, "bash")).hasError, true);
+    const result = validateSyntax("incomplete.sh", source, registry);
+    assert.equal(result.language, "bash");
+    assert.equal(result.valid, false);
+    assert.ok(result.diagnostics.some((diagnostic) => diagnostic.severity === "error"));
   }
 });

@@ -126,13 +126,15 @@ export function discoverTestNames(source: string): readonly string[] {
   }) as unknown as { program?: { body?: unknown[] } };
   if (!Array.isArray(parsed.program?.body)) throw new Error("test source has no program body");
   const body = parsed.program.body.filter(isAstNode);
-  assertTestDiscoveryAstBudget(body);
+  const childrenByNode = indexTestDiscoveryChildren(body);
   const bindings = topLevelBindings(body);
   const authority = testRegistrationAuthority(body);
   const allTestCalls = collectTestCalls(
     body,
     authority.registrars,
     authority.wrapperImplementationCalls,
+    undefined,
+    childrenByNode,
   );
   const modeledCalls = new Set<AstNode>();
   const names: string[] = [];
@@ -181,28 +183,30 @@ function assertModeledRegistrationCapacity(current: number, additional: number):
   }
 }
 
-function assertTestDiscoveryAstBudget(values: readonly unknown[]): void {
+/** Retain this one bounded parse's child lists for the subsequent registration walk. */
+function indexTestDiscoveryChildren(values: readonly unknown[]): ReadonlyMap<AstNode, readonly AstNode[]> {
   const pending: Array<Readonly<{ value: unknown; depth: number }>> =
     values.map((value) => ({ value, depth: 0 }));
-  const visited = new Set<object>();
-  let nodes = 0;
+  const childrenByNode = new Map<AstNode, readonly AstNode[]>();
+  const empty: readonly AstNode[] = [];
   while (pending.length > 0) {
     const { value, depth } = pending.pop()!;
     if (Array.isArray(value)) {
       for (const entry of value) pending.push({ value: entry, depth });
       continue;
     }
-    if (!isAstNode(value) || visited.has(value)) continue;
-    visited.add(value);
-    nodes += 1;
-    if (nodes > TEST_DISCOVERY.maximumAstNodes) {
+    if (!isAstNode(value) || childrenByNode.has(value)) continue;
+    if (childrenByNode.size >= TEST_DISCOVERY.maximumAstNodes) {
       throw new Error("test source exceeds the configured AST node ceiling");
     }
     if (depth > TEST_DISCOVERY.maximumAstDepth) {
       throw new Error("test source exceeds the configured AST depth ceiling");
     }
-    for (const child of astChildren(value)) pending.push({ value: child, depth: depth + 1 });
+    const children = astChildren(value);
+    childrenByNode.set(value, children.length === 0 ? empty : children);
+    for (const child of children) pending.push({ value: child, depth: depth + 1 });
   }
+  return childrenByNode;
 }
 
 export function buildTestInventory(
@@ -983,6 +987,7 @@ function collectTestCalls(
   registrars: ReadonlySet<string>,
   excludedCalls: ReadonlySet<AstNode>,
   initiallyShadowed: ReadonlySet<string> = new Set(),
+  childrenByNode?: ReadonlyMap<AstNode, readonly AstNode[]>,
 ): AstNode[] {
   const calls: AstNode[] = [];
   const visit = (value: unknown, shadowed: ReadonlySet<string>, contexts: ReadonlySet<string>): void => {
@@ -1029,7 +1034,7 @@ function collectTestCalls(
       }
       return;
     }
-    for (const child of astChildren(value)) visit(child, shadowed, contexts);
+    for (const child of childrenByNode?.get(value) ?? astChildren(value)) visit(child, shadowed, contexts);
   };
   visit(values, initiallyShadowed, new Set());
   return calls;

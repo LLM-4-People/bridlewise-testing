@@ -103,6 +103,22 @@ test("all consumer initialization orders and concurrent starts share runtime and
   }
 });
 
+test("concurrent backend startup creates one shared parser", () => {
+  assert.deepEqual(parserChild([
+    "let constructions = 0;",
+    "class CountingParser extends Parser { constructor(...args) { super(...args); constructions++; } }",
+    "Parser.Parser = CountingParser;",
+    "await Promise.all([backend.initTreeSitterBackend([]), backend.initTreeSitterBackend([])]);",
+    "assert.equal(constructions, 1);",
+    "await backend.initTreeSitterForExtract(['bash']);",
+    "const source = \"if [[ state == ready ]]; then\\n  echo ready\\nfi\\n\";",
+    "const parsed = backend.parseSync('bash', source);",
+    "try { assert.equal(parsed.root.text, source); assert.equal(parsed.root.hasError, false); } finally { parsed.done(); }",
+    "assert.equal(constructions, 1);",
+    "console.log(JSON.stringify({ constructions, usable: true }));",
+  ]), { constructions: 1, usable: true });
+});
+
 test("failed shared initialization and grammar loads allow a later corrected explicit call", () => {
   assert.deepEqual(parserChild([
     "let runtimeAttempts = 0; const originalInit = Parser.init; const runtimeCause = new TypeError('runtime fault');",

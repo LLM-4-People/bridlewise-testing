@@ -70,6 +70,8 @@ export type TreeSitterNode = Readonly<{
   endIndex: number;
   startPosition: Readonly<{ row: number; column: number }>;
   hasError: boolean;
+  isMissing: boolean;
+  children: readonly TreeSitterNode[];
   namedChildren: readonly TreeSitterNode[];
   descendantsOfType(types: readonly string[]): readonly TreeSitterNode[];
   childForFieldName(name: string): TreeSitterNode | null;
@@ -147,7 +149,7 @@ export async function initTreeSitterBackend(languageIds: readonly string[]): Pro
   }
   if (_parser === null) {
     const ctor = await ensureParserCtor();
-    _parser = new ctor();
+    if (_parser === null) _parser = new ctor();
   }
 }
 
