@@ -39,7 +39,7 @@ export function markupWritingSpans(path: string, source: string): readonly Writi
   if (/\.(?:md|markdown)$/u.test(normalized) || /(?:^|\/)(?:humans|llms)\.txt$/u.test(normalized)) {
     return markdownWritingSpans(path, source);
   }
-  if (/\.(?:html|htm)$/u.test(normalized)) return htmlWritingSpans(path, source);
+  if (/\.svg$/iu.test(path) || /\.(?:html|htm)$/u.test(normalized)) return htmlWritingSpans(path, source);
   if (normalized.endsWith(".svelte")) return componentWritingSpans(path, source);
   if (normalized.endsWith(".css")) return cssWritingSpans(path, source);
   throw new SyntaxError("Unsupported writing markup format: " + path);

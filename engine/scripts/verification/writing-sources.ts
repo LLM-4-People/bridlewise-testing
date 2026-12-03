@@ -8,6 +8,7 @@ import { InputError } from "../../src/kernel/errors.ts";
 import { ROOT_POLICY } from "../../src/kernel/root-policy.ts";
 import { isEntryPoint } from "../../src/runtime/cli-debug.ts";
 import { changedFiles, type ChangedFile } from "./added-content.ts";
+import { isSourceDirectoryReadme } from "./slice-projection-paths.ts";
 import { isOtherWritingPath, otherWritingSpans } from "./writing-other.ts";
 
 export type WritingFinding = Readonly<{path: string; line: number; rule: WritingRule | "writing_source_unreadable"}>;
@@ -17,9 +18,10 @@ type Format = "code" | "data" | "markup" | "other";
 const sourceExcerpts = new Set<string>(ROOT_POLICY.verification.addedContent.notTypeScriptExemptions);
 
 function formatOf(path: string): Format | undefined {
-  if (/(?:^|\/)(?:node_modules|vendor|third_party)\//u.test(path) || path.startsWith("engine/traceability/sources/")) return undefined;
+  if (/(?:^|\/)(?:node_modules|vendor|third_party)\//u.test(path)) return undefined;
+  if (path.startsWith("engine/traceability/sources/") && !isSourceDirectoryReadme(path)) return undefined;
   if (/(?:^|\/)(?:package-lock\.json|LICENSE(?:\.txt)?|OFL\.txt)$/iu.test(path)) return undefined;
-  if (/\.(?:md|markdown|html?|svelte|css)(?:\.tmpl)?$/iu.test(path) || /(?:^|\/)(?:humans|llms)\.txt$/u.test(path)) return "markup";
+  if (/\.(?:md|markdown|html?|svelte|css)(?:\.tmpl)?$/iu.test(path) || /\.svg$/iu.test(path) || /(?:^|\/)(?:humans|llms)\.txt$/u.test(path)) return "markup";
   if (/\.[cm]?[jt]sx?$/iu.test(path)) return sourceExcerpts.has(path) ? undefined : "code";
   // Recorded fixture data belongs to its producer. The code reader can still inspect authored comments.
   if (/(?:^|\/)(?:__fixtures__|fixtures|__snapshots__)\//u.test(path)) return undefined;

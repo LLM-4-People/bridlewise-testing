@@ -4,7 +4,8 @@ import { posix } from "node:path";
 
 import { extractMarkdownWriting, linkifyStreamText } from "../../../shared/markdown.ts";
 import { WRITING_MARKUP, writingMarkupFlow, type WritingSpan } from "../../../shared/writing/policy.ts";
-import { sourceViewOf } from "./source-view.ts";
+import { markdownFrontMatterRange } from "../../src/workflow/failure-owners.ts";
+import { blankSourceText, sourceViewOf } from "./source-view.ts";
 import { cssWritingSpans } from "./writing-css.ts";
 
 type HtmlNode = DefaultTreeAdapterTypes.Node;
@@ -13,7 +14,7 @@ export type LocatedPart = Readonly<{ text: string; offset: number; separatorBefo
 export type LocatedValue = Readonly<{ value: string; parts: readonly LocatedPart[]; offset: number }>;
 type PendingSpan = { -readonly [Key in keyof WritingSpan]: WritingSpan[Key] } & { offset: number; sequence?: number };
 type TextGroup = { kind: "prose" | "label"; inline: boolean; baseInline: boolean; unit: string; seenWord: boolean; segment: number; chunk: number; lines: Map<string, PendingSpan> };
-type TemplateDirective = Readonly<{ start: number; end: number; directive: string }>;
+type TemplateDirective = Extract<WritingTemplateRange, { kind: "tag" }>;
 type AttributeEntry = Readonly<{ attribute: HtmlElement["attrs"][number]; startOffset: number; endOffset: number; chain?: number; arm?: number }>;
 export type WritingTemplateRange =
   | Readonly<{ kind: "output"; start: number; end: number; directive: string }>
@@ -304,13 +305,36 @@ function sourceTree(path: string, source: string, lineAt: (offset: number) => nu
 
 /** Extract authored HTML text through parse5, retaining source-owned locations. */
 export function htmlWritingSpans(path: string, source: string, options: Readonly<{ templates?: boolean }> = {}): readonly WritingSpan[] {
-  const view = sourceViewOf(source, path);
-  const lineAt = (offset: number): number => view.lineAt(offset);
   const directives: TemplateDirective[] = [];
   const templates = options.templates ?? isWritingTemplateSource(path, source);
-  const masked = templates
-    ? maskWritingTemplates(source, (token) => { if (token.kind === "tag") directives.push(token); }) : source;
+  const svg = /\.svg$/iu.test(path);
+  // Jekyll front matter and an XML declaration are document metadata.
+  let markup = source;
+  if (svg) {
+    markup = markup.replaceAll("\r\n", "\n");
+    const front = templates ? markdownFrontMatterRange(markup + "\n") : null;
+    if (front !== null) markup = blankSourceText(markup.slice(0, front.body)) + markup.slice(front.body);
+    markup = markup.replace(/^(?:\uFEFF)?<\?xml\s[^?]*\?>/u, blankSourceText);
+  }
+  const view = sourceViewOf(markup, path);
+  const lineAt = (offset: number): number => view.lineAt(offset);
+  let hasTemplateOutput = false;
+  const masked = templates ? maskWritingTemplates(markup, token => {
+    if (token.kind === "tag") directives.push(token);
+    if (token.kind === "output") hasTemplateOutput = true;
+  }) : markup;
   const { tree, attributes: alternatives } = sourceTree(path, masked, lineAt, directives);
+  if (svg) {
+    const siblings = children(tree);
+    const roots = siblings.filter(isElement);
+    const strayText = siblings.some(node => defaultTreeAdapter.isTextNode(node) && /[^\t\n\r ]/u.test(node.value));
+    if (strayText) throw new SyntaxError(path + ": Unexpected text outside the standalone SVG root");
+    const includeOnly = masked.trim() === "" && !hasTemplateOutput && directives.length > 0
+      && directives.every(token => token.tagName === "include" || token.tagName === "include_relative");
+    if (!includeOnly && (roots.length !== 1 || roots[0]!.namespaceURI !== html.NS.SVG || roots[0]!.tagName !== "svg")) {
+      throw new SyntaxError(path + ": Unsupported standalone SVG root");
+    }
+  }
   const spans: PendingSpan[] = [];
   const activeUnits = new Set<string>();
   let sequence = 0;
@@ -365,9 +389,13 @@ export function htmlWritingSpans(path: string, source: string, options: Readonly
   const styleAttribute = (value: LocatedValue): void => {
     for (const span of cssWritingSpans(path, value.value, { context: "declarationList", offset: value.offset, lineAt: htmlWritingValueLineAt(value, lineAt) })) spans.push({ ...span, decoded: true, offset: value.offset });
   };
-  const walk = (node: HtmlNode, current: TextGroup): void => {
-    if (node.nodeName === "#text") { emit(textValue(node as DefaultTreeAdapterTypes.TextNode), current); return; }
+  const walk = (node: HtmlNode, current: TextGroup, svgText = false): void => {
+    if (node.nodeName === "#text") {
+      if (!svg || svgText) emit(textValue(node as DefaultTreeAdapterTypes.TextNode), current);
+      return;
+    }
     if (node.nodeName === "#comment") {
+      if (svg) return;
       const location = node.sourceCodeLocation;
       if (location === null || location === undefined) return failRange(0);
       const start = location.startOffset + 4;
@@ -378,6 +406,13 @@ export function htmlWritingSpans(path: string, source: string, options: Readonly
     }
     if (!isElement(node)) { for (const child of children(node)) walk(child, current); return; }
     const tag = node.tagName.toLowerCase();
+    if (svg) {
+      if (["metadata", "foreignobject", "script", "style"].includes(tag)) return;
+      const namespace = node.attrs.find(attribute => attribute.name === "xmlns" && !attribute.prefix);
+      if (node.namespaceURI !== html.NS.SVG || tag.includes(":") || namespace && namespace.value !== html.NS.SVG) {
+        throw new SyntaxError(path + ": Unsupported standalone SVG namespace");
+      }
+    }
     if (tag === "style") {
       const location = node.sourceCodeLocation;
       if (location?.startTag === undefined) return failRange(0);
@@ -393,11 +428,18 @@ export function htmlWritingSpans(path: string, source: string, options: Readonly
     for (const entry of attributes) {
       const { attribute } = entry;
       const name = attribute.name.toLowerCase();
+      if (svg && !name.startsWith("aria-")) continue;
       if (name === "style") { styleAttribute(attributeValue(entry)); continue; }
       const inputLabel = tag === "input" && name === "value" && attributes.some((candidate) =>
         candidate.attribute.name === "type" && WRITING_MARKUP.inputLabelTypes.has(candidate.attribute.value.trim().toLowerCase())
         && (candidate.chain === undefined || candidate.chain !== entry.chain || candidate.arm === entry.arm));
       if (WRITING_MARKUP.textAttributes.has(name) || inputLabel) emit(attributeValue(entry), group("label"));
+    }
+    if (svg) {
+      const owner = tag === "title" || tag === "text" ? group("label") : tag === "desc" ? group("prose") : undefined;
+      const inline = svgText && (tag === "tspan" || tag === "textpath" || tag === "a");
+      for (const child of children(node)) walk(child, owner ?? current, owner !== undefined || inline);
+      return;
     }
     const roles = attributes.filter((entry) => entry.attribute.name === "role").flatMap((entry) => entry.attribute.value.trim().toLowerCase().split(/\s+/u));
     const flow = writingMarkupFlow(tag, roles, { kind: current.kind, inline: current.inline });

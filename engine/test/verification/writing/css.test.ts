@@ -4,6 +4,8 @@ import test from "node:test";
 import { extractMarkdownWriting } from "../../../../shared/markdown.ts";
 import { findingsForSpans, writingMatcher } from "../../../../shared/writing/policy.ts";
 import { cssWritingSpans } from "../../../scripts/verification/writing-css.ts";
+import { svelteWritingSpans } from "../../../scripts/verification/writing-svelte.ts";
+import { htmlWritingSpans } from "../../../scripts/verification/writing-html.ts";
 import { sourceViewOf } from "../../../scripts/verification/source-view.ts";
 import { InputError } from "../../../src/kernel/errors.ts";
 
@@ -222,4 +224,59 @@ test("adjacent content strings compose their visible phrase while slash alternat
   assert.deepEqual(findingsForSpans(spans, matcher), []);
   assert.deepEqual(findingsForSpans(cssWritingSpans("labels.css", source.replace(';', ' / "lowercase";')), matcher),
     [{ line: 1, rule: "writing_sentence_case" }]);
+});
+
+
+test("CSS comment margins preserve wrapped sentences and real new sentences on changed lines", () => {
+  const matcher = writingMatcher({ names: [], filler: ["In short"] });
+  const cases = [
+    { text: '/* The file contains\n * two images. */', expected: [] },
+    { text: '/* The file closed.\n * review it. */', expected: [{ line: 2, rule: "writing_sentence_case" }] },
+    { text: '/* In\n * short, use two images. */', expected: [{ line: 2, rule: "writing_formulaic_phrase" }] },
+  ] as const;
+  for (const sample of cases) {
+    assert.deepEqual(findingsForSpans(cssWritingSpans("labels.css", sample.text), matcher, new Set([2])), sample.expected);
+  }
+});
+
+test("real Svelte style comments retain the same wrapped-prose and changed-line behavior", () => {
+  const matcher = writingMatcher({ names: [], filler: ["In short"] });
+  const cases = [
+    { text: '/* The file contains\n * two images. */', expected: [] },
+    { text: '/* The file closed.\n * review it. */', expected: [{ line: 3, rule: "writing_sentence_case" }] },
+    { text: '/* In\n * short, use two images. */', expected: [{ line: 3, rule: "writing_formulaic_phrase" }] },
+  ] as const;
+  for (const sample of cases) {
+    const source = `<style>\n${sample.text}\n.badge { color: currentColor; }\n</style>`;
+    assert.deepEqual(findingsForSpans(svelteWritingSpans("Example.svelte", source), matcher, new Set([3])), sample.expected);
+  }
+});
+
+test("comment margins preserve remaining indentation and explicit Markdown list structure", () => {
+  const body = '\n *     Keep these four spaces.\n * - Review this record.\n * - Keep this behavior.\n ';
+  const normalized = '\n    Keep these four spaces.\n- Review this record.\n- Keep this behavior.\n ';
+  const expected = extractMarkdownWriting(normalized);
+  const actual = cssWritingSpans("labels.css", `/*${body}*/`);
+  const projection = (spans: readonly { text: string; line: number; kind: string; opaque?: true; sentenceStart?: true }[]) =>
+    spans.map(({ text, line, kind, opaque, sentenceStart }) => ({ text, line, kind, opaque, sentenceStart }));
+  assert.deepEqual(projection(actual), projection(expected));
+});
+
+
+test("decoded HTML style-attribute newlines use the provided original-source line map", () => {
+  const matcher = writingMatcher({ names: [], filler: ["In short"] });
+  const cases = [
+    { text: '/* The file contains\n * two images. */', expected: [] },
+    { text: '/* The file closed.\n * review it. */', expected: [{ line: 1, rule: "writing_sentence_case" }] },
+    { text: '/* In\n * short, use two images. */', expected: [{ line: 1, rule: "writing_formulaic_phrase" }] },
+  ] as const;
+  for (const sample of cases) {
+    const spans = cssWritingSpans("Example.html", sample.text, { context: "declarationList", lineAt: () => 1 });
+    assert.ok(spans.every((span) => span.line === 1));
+    assert.deepEqual(findingsForSpans(spans, matcher, new Set([1])), sample.expected);
+    const source = `<span style="${sample.text.replaceAll("\n", "&#10;")}"></span>`;
+    const embedded = htmlWritingSpans("Example.html", source);
+    assert.ok(embedded.every((span) => span.line === 1));
+    assert.deepEqual(findingsForSpans(embedded, matcher, new Set([1])), sample.expected);
+  }
 });

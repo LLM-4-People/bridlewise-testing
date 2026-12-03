@@ -36,7 +36,7 @@ import {
   engineModuleSourceRelativeByNames,
 } from "../../../src/shared/module-location.ts";
 import { S2_OFFICIAL_FRAGMENT_MANIFEST_SCHEMA } from "../../verification/official-fragment-manifest.ts";
-import { SLICE_PROJECTION_PATHS } from "../../verification/slice-projection-paths.ts";
+import { isSourceDirectoryReadme, SLICE_PROJECTION_PATHS } from "../../verification/slice-projection-paths.ts";
 import {
   parseS2ResearchManifestText,
   S2_RESEARCH_MANIFEST_PATH,
@@ -508,7 +508,7 @@ function verifyS31Artifact(root: string, trace: S31Trace, violations: string[]):
  */
 function evidenceSurface(paths: readonly string[], folder: string): readonly string[] {
   return paths
-    .filter((path) => path.startsWith(folder) && !path.endsWith("/README.md"))
+    .filter((path) => path.startsWith(folder) && !isSourceDirectoryReadme(path))
     .toSorted();
 }
 

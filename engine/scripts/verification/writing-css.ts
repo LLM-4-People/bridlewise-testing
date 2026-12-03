@@ -146,6 +146,11 @@ function firstLetterOnly(rule: CssNode): boolean {
   return selectors.length > 0 && selectors.every(firstLetterSubject);
 }
 
+/** Remove the conventional block-comment margin before using Markdown's grammar. */
+function commentMarkdownSource(text: string): string {
+  return text.replace(/(^|\n)[ \t]*\*(?:[ \t]|(?=\r?(?:\n|$)))/gu, "$1");
+}
+
 /**
  * Extract authored writing from CSS syntax without resolving custom properties or the cascade.
  * Font-variant shaping is outside this extractor's case-transform coverage.
@@ -213,11 +218,17 @@ export function cssWritingSpans(path: string, source: string, options: CssWritin
 
   const spans: Array<WritingSpan & { offset: number }> = [];
   for (const comment of comments) {
-    const firstLine = physicalLine(comment.offset);
-    for (const [index, span] of extractMarkdownWriting(comment.text).entries()) {
+    const bodyStart = comment.offset + 2;
+    const lineOffsets = [bodyStart];
+    for (let newline = comment.text.indexOf("\n"); newline !== -1; newline = comment.text.indexOf("\n", newline + 1)) {
+      lineOffsets.push(bodyStart + newline + 1);
+    }
+    for (const [index, span] of extractMarkdownWriting(commentMarkdownSource(comment.text)).entries()) {
+      const at = lineOffsets[span.line - 1];
+      if (at === undefined) throw new HarnessError("The Markdown comment line has no original CSS position", "writing_css_mapping_failed");
       spans.push({
         ...span,
-        line: firstLine + span.line - 1,
+        line: physicalLine(at),
         unit: `css-comment:${baseOffset + comment.offset}:${span.unit ?? `span:${index}`}`,
         offset: comment.offset,
       });

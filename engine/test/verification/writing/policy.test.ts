@@ -79,3 +79,27 @@ test("Table headings use sentence case and data cells retain status values", () 
     {line: 3, rule: "writing_sentence_case"},
   ]);
 });
+
+test("Changes to traceability directory documentation use Markdown source lines", async () => {
+  const text = ["# Before Change", "", "## Updated Section", "", "A quoted command is `old — bytes`."];
+  const patch = {bytes: Buffer.from(text.join("\n")), addedLines: [3, 5].map(line => ({line, text: text[line - 1]!}))};
+  const root = "engine/traceability/sources/";
+  const documents = ["README.md", "path-policy/unicode-17.0.0/README.md"].map(path => root + path);
+  assert.deepEqual(await writingFindings(documents.map(path => ({path, ...patch}))),
+    documents.map(path => ({path, line: 3, rule: "writing_sentence_case"})));
+});
+
+test("Changed-line writing checks preserve vendored data and legal text", async () => {
+  const external = "Upstream text — reproduced here verbatim.";
+  const patch = {bytes: Buffer.from(external), addedLines: [{line: 1, text: external}]};
+  const paths = [
+    "engine/traceability/sources/path-policy/unicode-17.0.0/ReadMe.txt",
+    "engine/traceability/sources/s2/mcp-tools.ts",
+    "engine/traceability/sources/s2/openai-chat-stream.yaml",
+    "engine/traceability/sources/s3.1/jcs-unicode-input.json",
+    "engine/traceability/sources/future/vendor/README.md",
+    "engine/traceability/sources/future/README.markdown",
+    "LICENSE", "NOTICE",
+  ];
+  assert.deepEqual(await writingFindings(paths.map(path => ({path, ...patch}))), []);
+});
