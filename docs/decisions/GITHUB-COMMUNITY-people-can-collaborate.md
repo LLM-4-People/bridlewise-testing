@@ -25,11 +25,10 @@ collaborate, help and interact".
   governance and moderation.
 - Agent pull requests are legible and answerable by humans.
 
-Done so far: the contribution guide, governance and code of conduct
-(`CONTRIBUTING.md`, `GOVERNANCE.md`, `CODE_OF_CONDUCT.md`), issue and pull
-request templates, and a development container (`.devcontainer/devcontainer.json`).
+The implementation note of 2026-10-21 recorded contributor guides, templates
+and a development container. Generating the guides, automating triage and
+admitting fork contributions were still work to do at that point.
 
-Still missing: the files are written by hand, not generated; there are no
-triage or IssueOps bots, no good-first-issue projection from the tracker, no
-contributor credit, and fork pull requests do not yet go through the agents'
-door (P5.4).
+The [community feature registry](../community/features.json) records evidence
+for each live feature and tracking issues for planned work. The generated
+[support guide](../../SUPPORT.md#planned) lists those plans for contributors.

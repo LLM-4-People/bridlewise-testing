@@ -25,11 +25,11 @@ The user, 2026-10-15: "yes count in cpu work".
   browser speed gates; [NO-LOAD-BLOCK](NO-LOAD-BLOCK-nothing-is-blocked-by-cpu-load.md)
   makes it the rule for every judged measurement.
 
-Done so far: the suite budget is a CPU budget. `engine/src/shared/run-cpu.ts`
-reads a run's CPU time, and `engine/src/shared/budget-verdict.ts` judges it
-(`engine/test/prevention/suite-cpu-budget.test.ts` drives that door).
+The implementation note of 2026-10-21 recorded a process CPU-time budget.
+It identified instruction counts, sandbox measurements, concurrent suites
+and a verdict independent of saturation as work still to do at that point.
 
-Still missing (TEST-10X): the counter is process CPU time, not instructions
-retired, and the verdict still defers a saturated host as provisional, so the
-judgement is not yet fully load-independent; the measurement does not yet come
-from the sandbox's instruments; suites do not yet run concurrently.
+The [CPU measurement code](../../engine/src/shared/run-cpu.ts) records the
+work of a run. The [suite budget tests](../../engine/test/prevention/suite-cpu-budget.test.ts)
+exercise the [verdict](../../engine/src/shared/budget-verdict.ts), including
+when the measurement is reported as unjudged.
