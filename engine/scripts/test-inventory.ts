@@ -91,10 +91,11 @@ type TestSourceRead = Readonly<{
   bytes: Buffer;
   sourceHash: string;
 }>;
-type TestSourceSnapshot = Readonly<{
+type TestSourceDigest = Pick<TestSourceRead, "sourceId" | "sourceHash">;
+type TestSourceSnapshot<T = TestSourceRead> = Readonly<{
   scope: TestSurfaceScope;
   recognizablePaths: readonly string[];
-  sources: readonly TestSourceRead[];
+  sources: readonly T[];
 }>;
 
 /**
@@ -215,7 +216,7 @@ export function buildTestInventory(
 ): TestInventory {
   if (typeof candidateRoot !== "string") throw new Error("candidate root must be a string");
   const root = resolve(candidateRoot);
-  const snapshot = readTestSourceSnapshot(root, options.dispositionManifest);
+  const snapshot = readTestSourceSnapshot(root, (source) => source, options.dispositionManifest);
   return buildTestInventoryFromSnapshot(snapshot);
 }
 
@@ -332,12 +333,12 @@ export function loadTestInventoryWithSnapshot(candidateRoot: string): Readonly<{
   if (inventory.schemaVersion !== ROOT_POLICY.verification.testInventorySchema) {
     throw new Error("test inventory schema is not the root policy's");
   }
-  const built = readTestSourceSnapshot(root);
+  const built = readTestSourceSnapshot(root, (source) => source);
   assertSameTestInventoryProjection(inventory, buildTestInventoryFromSnapshot(built));
   return deepFreeze({ inventory, snapshot: testInventorySnapshotHashes(built) });
 }
 
-function testInventorySnapshotHashes(snapshot: TestSourceSnapshot): TestInventorySourceSnapshot {
+function testInventorySnapshotHashes(snapshot: TestSourceSnapshot<TestSourceDigest>): TestInventorySourceSnapshot {
   return deepFreeze({
     scope: snapshot.scope,
     recognizablePaths: snapshot.recognizablePaths,
@@ -379,11 +380,11 @@ function assertInventoryMatchesSnapshotHashes(
       throw new Error("test inventory snapshot source hash is invalid");
     }
   }
-  assertSameTestSourceSnapshotHashes(snapshot, readTestSourceSnapshotForScope(root, snapshot.scope));
+  assertSameTestSourceSnapshotHashes(snapshot, readTestSourceSnapshotForScope(root, snapshot.scope, testSourceDigest));
 }
 
 /** Shared hash-only comparison, after each caller has obtained the appropriate current bound scope. */
-function assertSameTestSourceSnapshotHashes(snapshot: TestInventorySourceSnapshot, current: TestSourceSnapshot): void {
+function assertSameTestSourceSnapshotHashes(snapshot: TestInventorySourceSnapshot, current: TestSourceSnapshot<TestSourceDigest>): void {
   if (canonicalHash(current.scope) !== canonicalHash(snapshot.scope) ||
     canonicalHash(current.recognizablePaths) !== canonicalHash(snapshot.recognizablePaths)) {
     throw new Error("test inventory source scope is stale");
@@ -453,7 +454,7 @@ function assertInventoryMatchesBoundProjection(
 }
 
 function assertInventoryMatchesCurrentSources(root: string, inventory: TestInventory): void {
-  const expected = buildTestInventoryFromSnapshot(readTestSourceSnapshotForScope(root, inventory.scope));
+  const expected = buildTestInventoryFromSnapshot(readTestSourceSnapshotForScope(root, inventory.scope, (source) => source));
   assertSameTestInventoryProjection(inventory, expected);
 }
 
@@ -499,7 +500,7 @@ function assertProductionInventorySnapshotCurrent(
   snapshot: TestSourceSnapshot,
   inputs: TestInventoryProductionInputs,
 ): void {
-  const current = readTestSourceSnapshot(root);
+  const current = readTestSourceSnapshot(root, testSourceDigest);
   assertSameTestSourceSnapshotHashes(testInventorySnapshotHashes(snapshot), current);
   const gitRecognizable = gitTrackedRecognizableTestPaths(root);
   if (canonicalHash(testInventoryProductionInputs(root, gitRecognizable)) !== canonicalHash(inputs)) {
@@ -545,7 +546,7 @@ function main(argv: readonly string[]): number {
     : { kind: "verified", ...assertTestSurfaceConservation(gitRecognizable, scopeForConservation(root)) } as const;
   const transactionPresent = existsSync(journalPathFor(root, TRANSACTION_JOURNAL));
   const productionInputs = argv[0] === "--write" ? testInventoryProductionInputs(root, gitRecognizable) : undefined;
-  const sourceSnapshot = readTestSourceSnapshot(root);
+  const sourceSnapshot = readTestSourceSnapshot(root, (source) => source);
   const inventory = buildTestInventoryFromSnapshot(sourceSnapshot);
   const inventoryBytes = `${canonicalJson(inventory)}\n`;
   const inventoryPath = join(root, INVENTORY_PATH);
@@ -596,17 +597,18 @@ function main(argv: readonly string[]): number {
   return 0;
 }
 
-function readTestSourceSnapshot(
+function readTestSourceSnapshot<T>(
   root: string,
+  project: (source: TestSourceRead) => T,
   dispositionManifest?: TestSurfaceDispositionManifest,
-): TestSourceSnapshot {
+): TestSourceSnapshot<T> {
   const { before, recognizablePaths } = readRecognizableTestSurface(root);
   const manifest = dispositionManifest ?? loadBoundTestSurfaceManifest(root);
   const scope = buildTestSurfaceScope(recognizablePaths, manifest);
   if (scope.unsupportedSourceIds.length > 0) {
     throw new Error(`${TEST_DISCOVERY.dispositionRegistry.qualificationGuidance}: ${scope.unsupportedSourceIds.join(",")}`);
   }
-  return readCanonicalTestSources(root, before, recognizablePaths, scope);
+  return readCanonicalTestSources(root, before, recognizablePaths, scope, project);
 }
 
 /**
@@ -638,7 +640,11 @@ export function computeTestSurfaceFingerprint(candidateRoot: string): string {
   });
 }
 
-function readTestSourceSnapshotForScope(root: string, scopeValue: TestSurfaceScope): TestSourceSnapshot {
+function readTestSourceSnapshotForScope<T>(
+  root: string,
+  scopeValue: TestSurfaceScope,
+  project: (source: TestSourceRead) => T,
+): TestSourceSnapshot<T> {
   const scope = parseTestSurfaceScope(scopeValue);
   const { before, recognizablePaths } = readRecognizableTestSurface(root);
   const categorizedPaths = [
@@ -651,7 +657,7 @@ function readTestSourceSnapshotForScope(root: string, scopeValue: TestSurfaceSco
   if (canonicalHash(categorizedPaths) !== canonicalHash(recognizablePaths)) {
     throw new Error("test inventory recognizable source scope is stale");
   }
-  return readCanonicalTestSources(root, before, recognizablePaths, scope);
+  return readCanonicalTestSources(root, before, recognizablePaths, scope, project);
 }
 
 function readRecognizableTestSurface(root: string): Readonly<{
@@ -807,19 +813,24 @@ function gitTrackedRecognizableTestPaths(root: string): readonly string[] | unde
     .toSorted(compareUtf8Bytes);
 }
 
-function readCanonicalTestSources(
+function testSourceDigest({ sourceId, sourceHash }: TestSourceRead): TestSourceDigest {
+  return { sourceId, sourceHash };
+}
+
+function readCanonicalTestSources<T>(
   root: string,
   before: readonly SafeRepositoryTreeEntry[],
   recognizablePaths: readonly string[],
   scope: TestSurfaceScope,
-): TestSourceSnapshot {
+  project: (source: TestSourceRead) => T,
+): TestSourceSnapshot<T> {
   const entryByPath = new Map(before.map((entry) => [entry.path, entry]));
   const candidates = scope.canonicalNodeSourceIds.map((path) => {
     const entry = entryByPath.get(path);
     if (entry?.kind !== "file") throw new Error(`qualified test source is unavailable: ${path}`);
     return entry;
   });
-  const sources: TestSourceRead[] = [];
+  const sources: T[] = [];
   for (const candidate of candidates) {
     if (candidate.kind !== "file" || !isQualifiedCanonicalNodeTestSource(candidate.path)) {
       throw new Error(`test inventory source path is invalid: ${candidate.path}`);
@@ -828,11 +839,11 @@ function readCanonicalTestSources(
     if (read.identityHash !== candidate.identityHash) {
       throw new Error(`test inventory source changed during discovery: ${candidate.path}`);
     }
-    sources.push(Object.freeze({
+    sources.push(project(Object.freeze({
       sourceId: candidate.path,
       bytes: read.bytes,
       sourceHash: sha256(read.bytes),
-    }));
+    })));
   }
   const after = testTree(root);
   if (canonicalHash(before) !== canonicalHash(after)) {
