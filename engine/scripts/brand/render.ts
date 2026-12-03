@@ -149,7 +149,12 @@ export const FRONT_DOORS: readonly Readonly<{ path: string; begin: string; end: 
     path: "docs/index.md",
     begin: "# BEGIN GENERATED: the site's title and description, from docs/brand/messaging.json (harness sync)",
     end: "# END GENERATED: the site's title and description",
-    render: (m) => [`title: ${JSON.stringify(`${m.name}: ${m.promise}`)}`, `description: ${JSON.stringify(m.description)}`].join("\n"),
+    render: (m) => {
+      const description = m.previewPagesUrl
+        ? `${m.description} Follow a fix from its failing test to its passing check in the guided demo.`
+        : m.description;
+      return [`title: ${JSON.stringify(m.promise)}`, `description: ${JSON.stringify(description)}`].join("\n");
+    },
   },
 ]);
 

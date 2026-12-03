@@ -1,8 +1,8 @@
 ---
 layout: default
 # BEGIN GENERATED: the site's title and description, from docs/brand/messaging.json (harness sync)
-title: "Bridlewise: Every claim comes with a receipt."
-description: "Where Bridlewise, a free, local-first cockpit for AI coding runs, is built and verified. Every public claim links to the check that backs it, and a claim whose check fails is retracted automatically. Developer preview: not production-ready, not for sensitive code."
+title: "Every claim comes with a receipt."
+description: "Where Bridlewise, a free, local-first cockpit for AI coding runs, is built and verified. Every public claim links to the check that backs it, and a claim whose check fails is retracted automatically. Developer preview: not production-ready, not for sensitive code. Follow a fix from its failing test to its passing check in the guided demo."
 # END GENERATED: the site's title and description
 permalink: /
 page_class: home
@@ -22,6 +22,9 @@ page_class: home
   </div>
   <p class="hero-note">Developer preview. Not production-ready, not audited, not for sensitive code.</p>
 <!-- END GENERATED: the site's front door -->
+  {% if site.preview_pages_url and site.preview_pages_url != empty %}
+  <p><a class="button" href="{{ site.preview_pages_url | append: 'run-preview/' | escape }}">Try the guided coding demo</a> Follow a recorded fix from the failing test through the patch to the passing check.</p>
+  {% endif %}
 
   <figure class="hero-figure">
     <img src="{{ '/assets/hero.png' | relative_url }}" alt="The Bridlewise cockpit: a run rendered as a causal stream of turns, tool calls, file effects, checks, and findings">
@@ -45,13 +48,13 @@ page_class: home
         <tr><th>Beat</th><th>What the record holds</th></tr>
       </thead>
       <tbody>
-        <tr><td><strong>1 · Intent</strong></td><td>The prompt, project, model, and plan — what the run is trying to do.</td></tr>
+        <tr><td><strong>1 · Intent</strong></td><td>The prompt and plan describe the task. The record also names the project and model.</td></tr>
         <tr><td><strong>2 · Boundary</strong></td><td>The provider, tool registry, policy, project root, and confinement decision.</td></tr>
         <tr><td><strong>3 · Tool</strong></td><td>The registered tool, typed arguments, and the pre-dispatch gate's answer.</td></tr>
-        <tr><td><strong>4 · Effect</strong></td><td>A file diff, command result, or process effect — with a rollback handle where one exists.</td></tr>
+        <tr><td><strong>4 · Effect</strong></td><td>A file diff, command result, or process effect, with a rollback handle when available.</td></tr>
         <tr><td><strong>5 · Check</strong></td><td>The check, its before-and-after state, and the delta that actually moved.</td></tr>
         <tr><td><strong>6 · Finding</strong></td><td>What a check or detector found, with its source and derivation.</td></tr>
-        <tr><td><strong>7 · Decision</strong></td><td>Allow, deny, stop, retry, or escalate — including the typed refusals.</td></tr>
+        <tr><td><strong>7 · Decision</strong></td><td>The decision to allow, deny, stop, retry, or escalate. Each refusal includes its type.</td></tr>
         <tr><td><strong>8 · Release</strong></td><td>What leaves the harness: a diff, a report, a commit, or a published artifact.</td></tr>
       </tbody>
     </table>
@@ -89,39 +92,35 @@ page_class: home
 
 <section class="section">
   <div class="section-head">
-    <p class="eyebrow">Two instruments, clearly labeled</p>
-    <h2>Don't just read the claim. Move through the record.</h2>
-    <p class="section-lede">Both pages are interactive, self-contained illustrations. Neither calls a model, executes a tool, or changes a real policy. That is the point: you can inspect the shape before you install anything.</p>
+    <h2>Explore the run and its checks</h2>
+    <p class="section-lede">The run timeline and policy lab use example data in your browser. To inspect the project's published checks and decisions, open the GitHub map.</p>
   </div>
   <div class="feature-grid">
     <article class="feature">
-      <p class="feature-kicker">Instrument 01 · The flight recorder</p>
-      <h3>Run 0001: trace the request boundary</h3>
-      <p>Move through eight beats — intent, model turn, governed tool, file effect, check, finding, refusal, release. Follow cause to effect, inspect the evidence, and see where a redaction happened.</p>
+      <h3>Trace a request in run 0001</h3>
+      <p>Select an event to see what triggered it, read the recorded test for unauthenticated requests, or inspect a redacted tool result.</p>
       <p><a href="{{ '/run/' | relative_url }}">Enter the run record →</a></p>
     </article>
     <article class="feature">
-      <p class="feature-kicker">Instrument 02 · The governance console</p>
-      <h3>Flip a capability. Watch the receipt refuse.</h3>
-      <p>Toggle capabilities, try an action, and read the typed refusal. The safety floor cannot be toggled. The real engine's policy is code, not this console; the console makes the posture legible.</p>
+      <h3>Try a policy decision</h3>
+      <p>Change a capability and try the same action again. The receipt explains the decision. The safety floor stays in place throughout the example.</p>
       <p><a href="{{ '/policy-lab/' | relative_url }}">Open the policy lab →</a></p>
     </article>
     <article class="feature">
-      <p class="feature-kicker">Instrument 03 · The repository</p>
-      <h3>The project is a run record too.</h3>
-      <p>Actions are checks. Security is custody. Releases are effects. Issues are findings. The GitHub map names what each surface proves — and what it does not.</p>
+      <h3>Inspect the project on GitHub</h3>
+      <p>Find the workflow that ran a check, the issue that records a finding, or the release that shipped a change.</p>
       <p><a href="{{ '/github/' | relative_url }}">Read the GitHub map →</a></p>
     </article>
   </div>
 
   <div class="screenshot-grid">
     <figure class="screenshot">
-      <img src="{{ '/assets/run-record-preview.png' | relative_url }}" alt="The illustrative Run 0001 record, with a causal timeline of eight beats and an inspector showing a file effect">
-      <figcaption><strong>RUN 0001.</strong> A synthetic record with a causal timeline, evidence inspector, typed refusal, and a redaction. <a href="{{ '/run/' | relative_url }}">Open it →</a></figcaption>
+      <img src="{{ '/assets/run-record-preview.png' | relative_url }}" alt="Run 0001 shows an eight-beat timeline with a test for unauthenticated requests open in the inspector">
+      <figcaption><strong>Run 0001.</strong> Follow a tool call through the example timeline. <a href="{{ '/run/' | relative_url }}">Explore the timeline →</a></figcaption>
     </figure>
     <figure class="screenshot">
       <img src="{{ '/assets/policy-lab-preview.png' | relative_url }}" alt="The illustrative governance lab, showing capability gates, a preflight receipt, action probes, and the immutable safety floor">
-      <figcaption><strong>POLICY LAB.</strong> Six gates, one floor. Flip a capability and watch the receipt refuse. <a href="{{ '/policy-lab/' | relative_url }}">Open it →</a></figcaption>
+      <figcaption><strong>Policy lab.</strong> Inspect the six capability gates and the actions they govern. <a href="{{ '/policy-lab/' | relative_url }}">Try the policy lab →</a></figcaption>
     </figure>
   </div>
 </section>
@@ -157,27 +156,26 @@ page_class: home
 
 <section class="section">
   <div class="section-head">
-    <p class="eyebrow">The cockpit</p>
-    <h2>Instrument glass over a paper logbook.</h2>
-    <p class="section-lede">Carbon dark grounds, engraved labels, one live beam for what is actually happening, and a light logbook theme that reads like paper. The design is documented, not decorative.</p>
+    <h2>Inside the cockpit</h2>
+    <p class="section-lede">These screenshots show a local run, its measurements, and the settings available to the person running it.</p>
   </div>
 
   <div class="screenshot-grid">
     <figure class="screenshot">
-      <img src="{{ '/assets/cockpit-flow.png' | relative_url }}" alt="The FLOW shows a run as typed beats with visible verbs and causal connections">
-      <figcaption><strong>FLOW.</strong> The run, full-bleed. Prose at a readable measure; instruments across the width.</figcaption>
+      <img src="{{ '/assets/cockpit-flow.png' | relative_url }}" alt="Chat shows a completed file read and a reply explaining how the server checks a request">
+      <figcaption><strong>Flow.</strong> Read the conversation alongside its tool calls.</figcaption>
     </figure>
     <figure class="screenshot">
       <img src="{{ '/assets/cockpit-switch.png' | relative_url }}" alt="The switch shows projects and recent conversations with measured outcomes">
-      <figcaption><strong>SWITCH.</strong> The recency river of projects and conversations, with measured outcomes.</figcaption>
+      <figcaption><strong>Switch.</strong> Reopen a project or a recent conversation.</figcaption>
     </figure>
     <figure class="screenshot">
-      <img src="{{ '/assets/cockpit-instruments.png' | relative_url }}" alt="The Instruments room lists measured signals with their actions">
-      <figcaption><strong>INSTRUMENTS.</strong> Measured values, honest absence, and the verb attached to each fact.</figcaption>
+      <img src="{{ '/assets/cockpit-instruments.png' | relative_url }}" alt="Instruments reports 271 measured signals, with controls to pin a reading or ask about it">
+      <figcaption><strong>Instruments.</strong> Pin a reading or ask what it measures.</figcaption>
     </figure>
     <figure class="screenshot">
       <img src="{{ '/assets/cockpit-settings.png' | relative_url }}" alt="The settings room indexes settings with their current values">
-      <figcaption><strong>SETTINGS.</strong> One searchable index; the value and its commit action stay together.</figcaption>
+      <figcaption><strong>Settings.</strong> Find a setting and inspect its current value.</figcaption>
     </figure>
   </div>
 </section>
@@ -194,7 +192,7 @@ page_class: home
 </section>
 
 <section class="section cta">
-  <p class="eyebrow">Take it for a spin — carefully</p>
+  <p class="eyebrow">Try it on a disposable copy</p>
   <h2>Clone it. Read the record. Tell us what breaks.</h2>
   <p>Install with Node 24, start the loopback server, create the first account, and point it at a disposable repository. If the evidence does not match the claim, that is a bug worth reporting.</p>
   <div class="actions">

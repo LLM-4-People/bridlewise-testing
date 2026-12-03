@@ -36,6 +36,24 @@ const SOURCE: Messaging = {
 };
 /** The words a surface renders: the source plus the addresses package.json declares. */
 const MESSAGING: Words = { ...SOURCE, repositoryUrl: "https://github.com/o/r", siteUrl: "https://o.github.io/r/" };
+
+test("The homepage description mentions the guided demo only when a preview site is configured", () => {
+  const metadata = FRONT_DOORS.find((door) => door.path === "docs/index.md" && door.begin.startsWith("# BEGIN"));
+  assert.ok(metadata);
+  const render = (words: Words) => metadata.render(words, [], new Map());
+  const title = `title: ${JSON.stringify(SOURCE.promise)}`;
+  const noPreview = `${title}\ndescription: ${JSON.stringify(SOURCE.description)}`;
+  assert.equal(render(MESSAGING), noPreview);
+  assert.equal(render({ ...MESSAGING, previewPagesUrl: "" }), noPreview);
+
+  const demo = `${SOURCE.description} Follow a fix from its failing test to its passing check in the guided demo.`;
+  for (const previewPagesUrl of ["https://preview.example.test/", "https://elsewhere.example.test/renamed/"]) {
+    assert.equal(render({ ...MESSAGING, previewPagesUrl }), `${title}\ndescription: ${JSON.stringify(demo)}`);
+  }
+  const identity = JSON.parse(readFileSync(join(REPOSITORY_ROOT, ".github/forge/repository-identity.json"), "utf8"));
+  assert.equal(readWords(REPOSITORY_ROOT).previewPagesUrl, identity.preview?.pagesUrl ?? "");
+});
+
 const CLAIMS: Claim[] = [
   { id: "green", kind: "holds-when-green", text: "Green <claim>", checks: ["ci"], evidence: "tests/a.test.ts" },
   { id: "two", kind: "holds-when-green", text: "Two checks", checks: ["ci", "codeql"], evidence: null },
