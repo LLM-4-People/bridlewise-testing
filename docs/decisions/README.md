@@ -40,6 +40,7 @@ check` reports it stale): change a decision's file, never its row.
 
 | Id | Decision | By | State |
 |---|---|---|---|
+| [ADAPT-DIR](ADAPT-DIR-learned-strategies-through-governed-evolution.md) | Learn operating strategies through governed evolution | user | pending (ADAPTIVE-EVOLUTION) |
 | [BE-PROACTIVE](BE-PROACTIVE-apply-principles-broadly.md) | Be proactive: apply principles broadly | user | standing |
 | [BUILD-ITERATE-REUSE](BUILD-ITERATE-REUSE-extend-the-existing-owner.md) | Build, iterate, reuse and improve | user | standing |
 | [DESIGN-SYSTEM](DESIGN-SYSTEM-one-design-system.md) | One design system across the harness | user | pending (DESIGN-SYSTEM) |

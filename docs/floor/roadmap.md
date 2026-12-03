@@ -19,9 +19,9 @@ This is the engineering roadmap for the Bridlewise development floor: what shipp
 <!-- BEGIN GENERATED: roadmap summary, from the tracker items and the decision records (harness sync; scripts/floor/roadmap-status.ts) -->
 ### Where the floor stands
 
-**0 of 57 tracked items shipped (0%).** The tracked total covers the roadmap's workstreams and exit criteria and every open tracker item. 7 not-planned statements sit outside it. A close counts as shipped only when linked evidence proves it; a close without proof reads claimed.
+**0 of 66 tracked items shipped (0%).** The tracked total covers the roadmap's workstreams and exit criteria and every open tracker item. 7 not-planned statements sit outside it. A close counts as shipped only when linked evidence proves it; a close without proof reads claimed.
 
-0 shipped · 24 claimed, unverified · 0 in progress · 32 planned · 1 blocked · 7 not planned.
+0 shipped · 24 claimed, unverified · 1 in progress · 38 planned · 3 blocked · 7 not planned.
 
 ### Milestones
 
@@ -305,8 +305,17 @@ Every open tracker item outside the milestone plan appears here, by lane. An ite
 
 | Task | State | Owner | Evidence |
 |---|---|---|---|
+| **[Adaptive harness evolution through its unavoidable gate](../trackers/items/ADAPTIVE-EVOLUTION.md)** | blocked \(blocked by CFG, TF\-0, PRM\-0, MEM, SPEND\-1, CORE\-NO\-BYPASS, NATIVE\-ONE\) | — | — |
+| **[CFG](../trackers/items/CFG.md)** | planned | — | — |
+| **[CORE\-NO\-BYPASS](../trackers/items/CORE-NO-BYPASS.md)** | in progress \(decision D\-19 built\) | — | — |
 | **[Bring the supported suite under the calibrated\-work cap](../trackers/items/FLOOR-SUITE-CALIBRATED-CAP.md)** | blocked \(blocked by RISK\-NO\-CALIBRATED\-JUDGED\-RUN\) | — | — |
+| **[MEM](../trackers/items/MEM.md)** | planned | — | — |
+| **[NATIVE\-ONE](../trackers/items/NATIVE-ONE.md)** | planned | — | — |
+| **[PRM\-0](../trackers/items/PRM-0.md)** | planned | — | — |
 | **[No clean judged run in calibrated\-work/v1 yet](../trackers/items/RISK-NO-CALIBRATED-JUDGED-RUN.md)** | planned | — | [evidence\: the\-supported\-suite\-on\-one\-host](evidence.md#the-supported-suite-on-one-host) |
+| **[Observe spend through its existing owner](../trackers/items/SPEND-0.md)** | planned | — | — |
+| **[Govern adaptive experiment spend](../trackers/items/SPEND-1.md)** | blocked \(blocked by SPEND\-0\) | — | — |
+| **[Shared evaluation and qualification prerequisites](../trackers/items/TF-0.md)** | planned | — | — |
 
 #### Flaky burn-down owners
 
