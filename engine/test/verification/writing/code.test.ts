@@ -1,3 +1,4 @@
+import samples from "./markup-samples.json" with { type: "json" };
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -31,7 +32,7 @@ test("strict source parsing supports JS, TS, JSX, TSX and declarations", () => {
 test("visible JSX and explicit attributes preserve physical lines and raw entities", () => {
   const source = [
     "const view = <section>",
-    '  <h1 title="Current &#x2014; status">Current &mdash; status</h1>',
+    samples.code.heading,
     '  <input aria-label="Search NASA records" placeholder={"Search\\u2014records"} />',
     "  <p>First line",
     "    second line</p>",
@@ -230,18 +231,18 @@ test("sentence openers do not leak onto physical comment or template continuatio
 });
 
 test("JavaScript escapes use Babel cooked values while HTML-looking strings stay literal", () => {
-  const source = String.raw`throw new Error("Save \u2014 retry"); console.log("Show &mdash; literally");`;
+  const source = samples.code.javascriptMessage;
   assert.deepEqual(withoutJsxFlowMetadata("diagnostic.ts", source), [
     { line: 1, text: "Save — retry", kind: "prose", decoded: true, sentenceStart: true },
-    { line: 1, text: "Show &mdash; literally", kind: "prose", decoded: true, sentenceStart: true },
+    { line: 1, text: samples.code.literalMessage, kind: "prose", decoded: true, sentenceStart: true },
   ]);
 });
 
 test("JSX entities are decoded exactly once by Babel", () => {
-  const source = '<p title="Save &mdash; retry">Show &amp;mdash; literally</p>;';
+  const source = samples.code.jsxParagraph;
   assert.deepEqual(withoutJsxFlowMetadata("view.tsx", source), [
     { line: 1, text: "Save — retry", kind: "label", decoded: true },
-    { line: 1, text: "Show &mdash; literally", kind: "prose", decoded: true },
+    { line: 1, text: samples.code.literalMessage, kind: "prose", decoded: true },
   ]);
 });
 
@@ -249,14 +250,14 @@ test("cooked newlines and Unicode retain their physical source lines", () => {
   const source = [
     'console.error("First \\',
     String.raw`second \u{1F600}\x21");`,
-    '<p>First &#10; same &amp;mdash;',
-    'second &unknown; &#x1F600;</p>;',
+    samples.code.jsxFirstLine,
+    samples.code.jsxSecondLine,
   ].join("\r\n");
   assert.deepEqual(withoutJsxFlowMetadata("view.tsx", source), [
     { line: 1, text: "First", kind: "prose", decoded: true, sentenceStart: true },
     { line: 2, text: "second 😀!", kind: "prose", decoded: true },
-    { line: 3, text: "First \n same &mdash;", kind: "prose", decoded: true },
-    { line: 4, text: "second &unknown; 😀", kind: "prose", decoded: true },
+    { line: 3, text: samples.code.cookedFirstLine, kind: "prose", decoded: true },
+    { line: 4, text: samples.code.cookedSecondLine, kind: "prose", decoded: true },
   ]);
 });
 
