@@ -146,9 +146,19 @@ function firstLetterOnly(rule: CssNode): boolean {
   return selectors.length > 0 && selectors.every(firstLetterSubject);
 }
 
-/** Remove the conventional block-comment margin before using Markdown's grammar. */
+/** Remove an established block-comment margin before using Markdown's grammar. */
 function commentMarkdownSource(text: string): string {
-  return text.replace(/(^|\n)[ \t]*\*(?:[ \t]|(?=\r?(?:\n|$)))/gu, "$1");
+  const lines = text.split("\n");
+  const margin = /^[ \t]*\*(?:[ \t]|(?=\r?$))/u;
+  let hasLead = false;
+  for (const line of lines) {
+    if (margin.test(line)) return lines.map((part) => part.replace(margin, "")).join("\n");
+    // A blank after an undecorated lead leaves later stars to Markdown's list grammar.
+    if (line.trim() === "") {
+      if (hasLead) return text;
+    } else hasLead = true;
+  }
+  return text;
 }
 
 /**

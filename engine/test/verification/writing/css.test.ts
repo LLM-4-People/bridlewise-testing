@@ -281,3 +281,69 @@ test("decoded HTML style-attribute newlines use the provided original-source lin
     assert.deepEqual(findingsForSpans(embedded, matcher, new Set([1])), sample.expected);
   }
 });
+
+
+test("An undecorated paragraph break preserves real star and dash list items", () => {
+  const matcher = writingMatcher({ names: [], filler: [] });
+  for (const marker of ["*", "-"]) {
+    const body = ` Introduction.\n\n ${marker} lowercase source list item\n ${marker} following item\n `;
+    const spans = cssWritingSpans("labels.css", `/*${body}*/`);
+    const expected = [{ line: 3, rule: "writing_sentence_case" }, { line: 4, rule: "writing_sentence_case" }];
+    assert.deepEqual(findingsForSpans(spans, matcher, new Set([3, 4])), expected);
+    assert.deepEqual(findingsForSpans(spans, matcher, new Set([4])), [expected[1]]);
+    const source = `<style>\n/*${body}*/\n</style>`;
+    assert.deepEqual(findingsForSpans(svelteWritingSpans("Example.svelte", source), matcher, new Set([5])),
+      [{ line: 5, rule: "writing_sentence_case" }]);
+  }
+});
+
+test("Star-only starts retain the conventional block-comment margin interpretation", () => {
+  const matcher = writingMatcher({ names: [], filler: [] });
+  // Without an undecorated paragraph break, bare stars can also be a comment margin.
+  for (const opening of ["/*", "/**"]) {
+    const source = `${opening}\n * lowercase margin start\n * following words.\n */`;
+    assert.deepEqual(findingsForSpans(cssWritingSpans("labels.css", source), matcher, new Set([2, 3])),
+      [{ line: 2, rule: "writing_sentence_case" }]);
+  }
+});
+
+test("An established margin preserves soft paragraphs, nested lists and code exclusions", () => {
+  const body = [
+    "",
+    " * The file contains",
+    " * two images.",
+    " *",
+    " *     lowercase code — example",
+    " *",
+    " * - lowercase outer item",
+    " *   - lowercase child item",
+    " *",
+    " * ```css",
+    ' * --example: "lowercase code — example";',
+    " * ```",
+    " ",
+  ].join("\n");
+  const normalized = [
+    "",
+    "The file contains",
+    "two images.",
+    "",
+    "    lowercase code — example",
+    "",
+    "- lowercase outer item",
+    "  - lowercase child item",
+    "",
+    "```css",
+    '--example: "lowercase code — example";',
+    "```",
+    " ",
+  ].join("\n");
+  const projection = (spans: readonly { text: string; line: number; kind: string; opaque?: true; sentenceStart?: true }[]) =>
+    spans.map(({ text, line, kind, opaque, sentenceStart }) => ({ text, line, kind, opaque, sentenceStart }));
+  const spans = cssWritingSpans("labels.css", `/*${body}*/`);
+  assert.deepEqual(projection(spans), projection(extractMarkdownWriting(normalized)));
+  const matcher = writingMatcher({ names: [], filler: [] });
+  const expected = [{ line: 7, rule: "writing_sentence_case" }, { line: 8, rule: "writing_sentence_case" }];
+  assert.deepEqual(findingsForSpans(spans, matcher, new Set([3, 5, 7, 8, 11])), expected);
+  assert.deepEqual(findingsForSpans(spans, matcher, new Set([8])), [expected[1]]);
+});
