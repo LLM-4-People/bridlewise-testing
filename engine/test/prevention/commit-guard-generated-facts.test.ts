@@ -27,11 +27,13 @@ import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 
 import { indexEntries } from "../../src/git/index-entries.ts";
 import { revisionFileText } from "../../src/git/repository-ownership.ts";
 import { ROOT_POLICY } from "../../src/kernel/root-policy.ts";
-import { generatedOutputPaths } from "../../src/workflow/hash-binding-registry.ts";
+import { generatedOutputPaths, repairAllBindings } from "../../src/workflow/hash-binding-registry.ts";
+import { runBundleBuildStep } from "../../src/workflow/harness-commands.ts";
 import { wrapResult } from "../../src/workflow/command-result.ts";
 import { syncFrozenRecords } from "../../src/workflow/record-links.ts";
 import { snapshotWorkingTree, stageInCopy } from "../../src/git/working-copy.ts";
@@ -44,12 +46,17 @@ function runGuard(root: string): Readonly<{ status: number; stderr: string }> {
   return { status: result.status ?? -1, stderr: result.stderr };
 }
 
-/**
- * The copy's OWN generator (`harness sync`), which owns its fixed point: ONE
- * invocation converges even after a registry edit (it repeats its pass until
- * one changes nothing — a1b-design M3), so a second call is never needed.
- */
-function regenerate(engineRoot: string): void {
+/** Prepare the two edited inputs' bindings and bundle, then let the complete sync verify its fixed point. */
+async function regenerate(engineRoot: string): Promise<void> {
+  const repaired = repairAllBindings(engineRoot, { write: true });
+  assert.equal(repaired.allMatch, true, "The fixture must repair the requirements pins");
+  // The four trace identities depend on constants initialized when requirements.ts loads.
+  // Load the copy's binding owner after its new requirements pins are on disk.
+  const bindingModule = pathToFileURL(join(engineRoot, "src", "workflow", "hash-binding-registry.ts"));
+  const copyBindings: typeof import("../../src/workflow/hash-binding-registry.ts") = await import(bindingModule.href);
+  assert.equal(copyBindings.repairAllBindings(engineRoot, { write: true }).allMatch, true, "The fixture must repair the trace identities");
+  const bundle = await runBundleBuildStep(engineRoot);
+  assert.equal(bundle.status, "pass", "The copy's bundle must build from the repaired sources");
   const result = spawnSync(process.execPath, [join(engineRoot, "src", "cli.ts"), "harness", "sync"], {
     cwd: engineRoot, encoding: "utf8", timeout: 600_000, maxBuffer: 1 << 26,
   });
@@ -75,7 +82,7 @@ function stagedFactsEntries(root: string, sources: Readonly<Record<string, strin
   return entries;
 }
 
-test("commit guard: the staged tree is certified — stale, unstaged, source-less and second-source-unstaged outputs are refused", () => {
+test("The commit guard accepts fresh staged outputs and refuses stale outputs or either missing source", async () => {
   const copy = createRepositoryWorkingCopy("commit-guard-facts-");
   try {
     stubTypecheck(join(copy.root, "package.json"));
@@ -127,7 +134,7 @@ test("commit guard: the staged tree is certified — stale, unstaged, source-les
     assert.notEqual(editedRegistry, oldRegistry, "the registry edit must change a source");
     writeFileSync(registry, editedRegistry);
     writeFileSync(narrative, editedNarrative);
-    regenerate(copy.engineRoot);
+    await regenerate(copy.engineRoot);
 
     // D. The narrative is staged; ONLY the registry source is missing.
     stageInCopy(copy.root, [...generatedOutputPaths(), narrativePath]);
@@ -143,6 +150,7 @@ test("commit guard: the staged tree is certified — stale, unstaged, source-les
     const sourceless = runGuard(copy.root);
     assert.equal(sourceless.status, 1, `outputs staged without their source must be refused:\n${sourceless.stderr}`);
     assert.match(sourceless.stderr, /STAGED engine's generated facts/u);
+    assert.match(sourceless.stderr, /hash-bindings/u);
 
     // E. Stage the edited registry with the ORIGINAL narrative, then restore
     // the edited narrative only on disk. No generator runs between D and F.
@@ -155,6 +163,7 @@ test("commit guard: the staged tree is certified — stale, unstaged, source-les
     const secondSource = runGuard(copy.root);
     assert.equal(secondSource.status, 1, `an unstaged second source must be refused:\n${secondSource.stderr}`);
     assert.match(secondSource.stderr, /STAGED engine's generated facts/u);
+    assert.match(secondSource.stderr, /hash-bindings/u);
     stageInCopy(copy.root, [narrative]);
     const coherentEntries = stagedFactsEntries(copy.root, {
       [registryPath]: editedRegistry, [narrativePath]: editedNarrative,
