@@ -16,6 +16,8 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 
+import { DEBUG_CONFIG_DEFAULTS } from "../../src/shared/debug/debug-config.ts";
+import { configureDebugSystem, createCollectingSink, resetDebugSystem } from "../../src/shared/debug/debug-system.ts";
 import { resetToolResultRegistration } from "../../src/memory/tool-result-exposure.ts";
 import {
   TOOL_RESULT_STORE_DEFAULT_CONFIG,
@@ -116,6 +118,42 @@ test("summarizeSearchResult: JSON-encoded results", () => {
   assert.match(summary, /Found 2 results in 2 files for 'foo'/);
   assert.match(summary, /src\/a\.ts \(foo\)/);
   assert.match(summary, /src\/b\.ts \(bar\)/);
+});
+
+test("summarizeSearchResult: malformed rows preserve valid hits without parse diagnostics in either debug state", () => {
+  const privateText = ["private", "search", "row", "fixture"].join("_");
+  const input = [
+    `{${privateText}`,
+    JSON.stringify({ path: "src/kept.ts", line: 4, symbol: "kept" }),
+    "{",
+    "src/plain.ts:9:plain",
+    '{"path":null}',
+  ].join("\n");
+  const observations: { configured: boolean; stderr: string; eventCount: number }[] = [];
+  for (const configured of [false, true]) {
+    resetDebugSystem();
+    const sink = createCollectingSink();
+    const previousWrite = process.stderr.write;
+    let stderr = "";
+    try {
+      if (configured) configureDebugSystem({ ...DEBUG_CONFIG_DEFAULTS, enabled: true, sinks: { enabledSinks: ["collecting"] } }, [sink]);
+      process.stderr.write = ((chunk: unknown) => { stderr += String(chunk); return true; }) as typeof process.stderr.write;
+      const summary = summarizeSearchResult({ query: "kept" }, input);
+      assert.match(summary, /Found 5 results in 2 files for 'kept'/);
+      assert.match(summary, /src\/kept\.ts \(kept\)/);
+      assert.match(summary, /src\/plain\.ts \(plain\)/);
+      assert.equal(summary.includes(privateText), false);
+      assert.equal(JSON.stringify({ stderr, events: sink.events }).includes(privateText), false);
+      observations.push({ configured, stderr, eventCount: sink.events.length });
+    } finally {
+      process.stderr.write = previousWrite;
+      resetDebugSystem();
+    }
+  }
+  assert.deepEqual(observations, [
+    { configured: false, stderr: "", eventCount: 0 },
+    { configured: true, stderr: "", eventCount: 0 },
+  ], "an expected JSON parse miss is not an operational error");
 });
 
 test("summarizeReadResult: lists declared symbols", () => {
