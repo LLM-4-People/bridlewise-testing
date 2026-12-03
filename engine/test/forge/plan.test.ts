@@ -12,6 +12,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { DEFAULT_WRITING_POLICY as publicWritingPolicy, isExternalWritingQuote, lintAuthoredText } from "../../../shared/writing/policy.ts";
+import { markdownWritingSpans } from "../../scripts/verification/writing-markdown.ts";
 import { DEFAULT_WRITING_POLICY as runtimeWritingPolicy, findingsForSpans, lintAuthoredLabel, writingMatcher, type WritingSpan } from "../../src/shared/writing-policy.ts";
 import { runForgeCli } from "../../src/workflow/forge/cli.ts";
 import { forgeDeclarations } from "../../src/workflow/forge/declarations.ts";
@@ -123,6 +124,41 @@ test("the shared vocabulary admits established AI without admitting title case",
   for (const text of ["AI Assistance", "AI-Assisted Contributions"]) {
     assert.deepEqual(lintAuthoredLabel(text).map(finding => finding.rule), ["writing_sentence_case"]);
     assert.deepEqual(lintAuthoredText("## " + text, "markdown").map(finding => finding.rule), ["writing_sentence_case"]);
+  }
+});
+
+test("established names reach runtime labels and visible Markdown labels", () => {
+  const labels = [
+    "Why not a VS Code extension?",
+    "I understand this is a developer preview with no support SLA.",
+    "Publish with Pages",
+    "Use IBM Plex Sans",
+    "Use IBM Plex Mono",
+    "Use Chat Completions",
+    "Use OpenAI Chat Completions",
+  ];
+  const actual = labels.map(text => ({
+    text,
+    runtime: lintAuthoredLabel(text),
+    publicLabel: lintAuthoredText(text, "label"),
+    markdown: lintAuthoredText("## " + text, "markdown"),
+    visibleLabels: findingsForSpans(markdownWritingSpans("docs/guide.md", `## ${text}\n\n<button>${text}</button>`), writingMatcher()),
+  }));
+  assert.deepEqual(actual, labels.map(text => ({text, runtime: [], publicLabel: [], markdown: [], visibleLabels: []})));
+});
+
+test("established names preserve ordinary title case and wrong spelling findings", () => {
+  for (const text of [
+    "Why Not a VS Code Extension?", "Use Vs Code", "Use VS code", "Use SLAS", "Use PAGES",
+    "Use IBM Plex sans", "Use OpenAI Chat completions", "Use The Feature", "Use Pages Settings",
+  ]) {
+    assert.deepEqual(lintAuthoredLabel(text).map(finding => finding.rule), ["writing_sentence_case"], text);
+    assert.deepEqual(lintAuthoredText(text, "label").map(finding => finding.rule), ["writing_sentence_case"], text);
+    assert.deepEqual(lintAuthoredText("## " + text, "markdown"), [{line: 1, rule: "writing_sentence_case"}], text);
+    assert.deepEqual(findingsForSpans(markdownWritingSpans("docs/guide.md", `## ${text}\n\n<button>${text}</button>`), writingMatcher()), [
+      {line: 1, rule: "writing_sentence_case"},
+      {line: 3, rule: "writing_sentence_case"},
+    ], text);
   }
 });
 
