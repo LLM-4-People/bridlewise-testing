@@ -55,6 +55,10 @@ const DECLARED: Readonly<Record<string, Readonly<{ count: number; reason: string
     count: 2,
     reason: "an import-time boot refusal must stop module evaluation before anything else loads, with the configuration-error status (78)",
   },
+  "engine/test/process/bounded-run-fixture.mjs": {
+    count: 5,
+    reason: "raw bounded-run fixture leaders end while descendants/IPC stay open; TERM exit0 and safety/owned-pipe terminal statuses are the behavior these process-bound tests drive",
+  },
   "engine/test/migration-write-authority/hostile/worker.ts": {
     count: 3,
     reason: "a hostile fixture whose abrupt death (137) or immediate end is the behaviour the test drives",
