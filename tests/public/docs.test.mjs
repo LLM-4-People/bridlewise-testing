@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { checkDocsLinks } from "../../scripts/check-docs-links.mjs";
+import { extractMarkdown } from "../../shared/markdown.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const read = (path) => readFileSync(join(ROOT, path), "utf8");
@@ -144,8 +145,11 @@ test("the fail-first evidence rule has one owner and the pages point to it", () 
   assert.ok(read("docs/process/WORKFLOW.md").includes("AGENTS.md#evidence"), "the workflow must route the evidence bar");
 });
 
-test("the shipping page names no release workflow the tree does not hold", () => {
-  const shipping = read("docs/shipping.md");
-  assert.doesNotMatch(shipping, /`release\.yml`/u, "the tree has no .github/workflows/release.yml");
-  assert.match(shipping, /Tagging `v\*` is a release marker, not a workflow trigger/u);
+test("the shipping guide links to the product release workflow and its published assets", () => {
+  const { links } = extractMarkdown(read("docs/shipping.md"));
+  const targets = links.map(({ target }) => target);
+  const product = "{{site.product_repository_url}}";
+  const workflow = ".github/workflows/release.yml";
+  assert.deepEqual(targets.filter((target) => target.endsWith(workflow)), [`${product}/blob/main/${workflow}`]);
+  assert.ok(targets.includes(`${product}/releases`), "the published assets link belongs to the product");
 });
