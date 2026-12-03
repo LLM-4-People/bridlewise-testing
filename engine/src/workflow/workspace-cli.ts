@@ -19,6 +19,7 @@ import {
   type WorkspaceCreateRequest,
   type WorkspaceManager,
   type WorkspaceManagerTimeouts,
+  type WorkspaceAdministrationSnapshot,
 } from "./workspace-manager.ts";
 import { wrapResult, type HarnessCommandResult } from "./command-result.ts";
 import type { ConflictReport, LandReceipt, MergeReceipt, ValidationReport, WorkspaceRecord } from "./workspace-contracts.ts";
@@ -42,6 +43,7 @@ import type { PublishedRound } from "./workspace-forge.ts";
  *   recover <id>                             finish or roll back a merge whose integrator died
  *   abort <id> [--quarantine]                remove (or preserve) the worktree and branch
  *   snapshot <id> --label <label>            record the worktree's tree (a recovery point, never the commit of record)
+ *     [--administration-only]                instead preserve a private, non-atomic observation of known Git metadata
  *   list | status <id> | sweep
  *
  * The CLI resolves the central `workspaceIsolation` section (a typed blocker
@@ -69,6 +71,7 @@ export type WorkspaceCliOutput =
   | Readonly<{ action: "merge"; receipt: MergeReceipt }>
   | Readonly<{ action: "land"; receipt: LandReceipt }>
   | Readonly<{ action: "snapshot"; snapshot: WorkingTreeSnapshot }>
+  | Readonly<{ action: "snapshot-administration"; snapshot: WorkspaceAdministrationSnapshot }>
   | Readonly<{ action: "list"; records: readonly WorkspaceRecord[] }>
   | Readonly<{ action: "sweep"; swept: readonly string[]; orphaned: readonly string[] }>
   | Readonly<{ conflict: ConflictReport }>;
@@ -181,7 +184,11 @@ async function dispatch(
   }
   if (action === "snapshot") {
     const [workspaceId, flags] = splitId(args, "snapshot");
-    if (flags.length !== 2 || flags[0] !== "--label") throw new InputError("workspace snapshot requires <id> --label <label>", "input_error");
+    if (flags.length === 3 && flags[0] === "--label" && flags[2] === "--administration-only") {
+      const snapshot = manager.snapshot(workspaceId, flags[1]!, { administrationOnly: true });
+      return wrapResult("workspace snapshot", deepFreeze({ action: "snapshot-administration", snapshot }), { status: snapshot.sourceMatchesReadback === true ? "pass" : "fail" });
+    }
+    if (flags.length !== 2 || flags[0] !== "--label") throw new InputError("workspace snapshot requires <id> --label <label> [--administration-only]", "input_error");
     return wrapResult("workspace snapshot", deepFreeze({ action: "snapshot", snapshot: manager.snapshot(workspaceId, flags[1]!) }), { status: "pass" });
   }
   if (action === "status") {
