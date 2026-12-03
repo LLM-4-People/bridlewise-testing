@@ -17,7 +17,7 @@ import { DbClient } from "../../server/db/client.ts";
 import { archiveConversations, verifyConversationArchive } from "../../server/db/conversation-archive.ts";
 import { preArchiveCopyPath } from "../../engine/src/filesystem/database-files.ts";
 import { createTempDir } from "../helpers/temp-dir.ts";
-import { configureDebugSystem, createCollectingSink, resetDebugSystem } from "../../engine/src/shared/debug/debug-system.ts";
+import { configureDebugSystem, createCollectingSink, redactDiagnosticText, resetDebugSystem } from "../../engine/src/shared/debug/debug-system.ts";
 import { DEBUG_CONFIG_DEFAULTS } from "../../engine/src/shared/debug/debug-config.ts";
 
 /** When set, the archive file is damaged right after it is written (a disk that lied, a torn write). */
@@ -117,16 +117,24 @@ describe("the conversation archive", () => {
   });
 
   test("the removal is an AUDIT event (the always-recorded floor), naming the archive and its digest", () => {
-    const dir = createTempDir("conversation-archive-audit-");
-    const { path, chats } = seeded(dir);
-    const sink = createCollectingSink();
-    configureDebugSystem({ ...DEBUG_CONFIG_DEFAULTS, enabled: false, sinks: { ...DEBUG_CONFIG_DEFAULTS.sinks, enabledSinks: ["collecting"] } }, [sink]);
-    try {
-      const result = archiveConversations({ dbPath: path, chatIds: [chats[0]!.id] });
-      const audits = sink.events.filter((event) => event.kind === "audit" && event.category === "database.conversations.archived");
-      expect(audits).toHaveLength(1);
-      expect(audits[0]!.context).toMatchObject({ archive: result.archive, digest: result.digest, conversations: 1 });
-    } finally { resetDebugSystem(); }
+    // A random directory suffix can contain a secret-text indicator. Exercise
+    // both projections explicitly; the random mkdtemp tail is never the oracle.
+    for (const { cue, projectedCue } of [
+      { cue: "NDSnjt", projectedCue: "N[REDACTED]jt" },
+      { cue: "NABcjt", projectedCue: "NABcjt" },
+    ]) {
+      const dir = createTempDir(`conversation-archive-audit-${cue}-`);
+      const { path, chats } = seeded(dir);
+      const sink = createCollectingSink();
+      configureDebugSystem({ ...DEBUG_CONFIG_DEFAULTS, enabled: false, sinks: { ...DEBUG_CONFIG_DEFAULTS.sinks, enabledSinks: ["collecting"] } }, [sink]);
+      try {
+        const result = archiveConversations({ dbPath: path, chatIds: [chats[0]!.id] });
+        const audits = sink.events.filter((event) => event.kind === "audit" && event.category === "database.conversations.archived");
+        expect(audits).toHaveLength(1);
+        expect(audits[0]!.context).toMatchObject({ archive: redactDiagnosticText(result.archive), digest: result.digest, conversations: 1 });
+        expect(audits[0]!.context["archive"]).toContain(`conversation-archive-audit-${projectedCue}-`);
+      } finally { resetDebugSystem(); }
+    }
   });
 
   test("an archive whose bytes changed does not verify", () => {
