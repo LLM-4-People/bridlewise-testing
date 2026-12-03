@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { readdirSync } from "node:fs";
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import { gitOutput } from "../../../src/git/tree-reader.ts";
-import { createFirstSeedRefs, rehearseFirstSeed } from "../../../src/workflow/forge/publish/first-seed.ts";
+import { createFirstSeedRefs, rehearseFirstSeed, rehearseFirstSeedToFile } from "../../../src/workflow/forge/publish/first-seed.ts";
 import { inspectFirstSeed } from "../../../scripts/tooling/seed-product.ts";
 import { githubClient } from "../../../src/workflow/forge/github.ts";
 import { memoryCredential } from "../../../src/workflow/forge/credentials.ts";
@@ -31,6 +32,66 @@ test("the first seed restores the original product and annotated objects without
   const side = { name: "side", object: fixture.git(["rev-parse", "refs/tags/side"]), commit: fixture.tip(SOURCE) };
   assert.throws(() => prepare({ tip, tags: [...tags, side] }), /first-parent history/u);
   assert.deepEqual(readdirSync(root), []);
+});
+
+test("The file receiver creates the whole seed together and refuses preexisting or raced refs", () => {
+  const fixture = promotionFixture("first-seed-file-offer");
+  const initial = fixture.tip(TARGET);
+  fixture.git(["tag", "-a", "v1", initial, "-m", "historical release"]);
+  const tip = fixture.commit(TARGET, { "product.txt": "published product" });
+  const name = "refs/tags/v1";
+  const tag = fixture.git(["rev-parse", name]);
+  const product = "refs/heads/product";
+  const expected = { tip, tags: [{ name: "v1", object: tag, commit: initial }] };
+  const temporary = createTempDir("first-seed-file-senders-");
+
+  for (const variant of ["fresh", "ancestor", "partial", "identical", "race-ancestor", "race-identical", "race-tag", "no-atomic", "dangling-symbolic"]) {
+    const receiver = { ...fixture.repository, root: createTempDir("first-seed-file-receiver-") };
+    const git = (argv: string[]) => gitOutput(receiver, argv).stdout.toString("utf8").trim();
+    git(["init", "--bare", "--template=", "."]);
+    // Use a disjoint default, and preload fixture objects only for the cases that need
+    // another writer to install refs. The fresh receiver gets the actual graph by push.
+    git(["fetch", "--no-tags", fixture.root, `refs/heads/${SOURCE}:refs/heads/main`]);
+    const main = git(["rev-parse", "refs/heads/main"]);
+    if (variant !== "fresh") git(["fetch", "--no-tags", fixture.root, `refs/heads/${TARGET}:refs/fixture/tip`, `${name}:refs/fixture/tag`]);
+    const before = new Map([["refs/heads/main", main]]);
+    if (variant === "ancestor") before.set(product, initial);
+    if (variant === "partial" || variant === "identical") before.set(name, tag);
+    if (variant === "identical") before.set(product, tip);
+    for (const [ref, oid] of before) git(["update-ref", ref, oid]);
+    if (variant === "dangling-symbolic") git(["symbolic-ref", product, "refs/heads/missing"]);
+    if (variant === "no-atomic") git(["config", "receive.advertiseAtomic", "false"]);
+    if (variant.startsWith("race-")) {
+      const ref = variant === "race-tag" ? name : product;
+      const oid = variant === "race-tag" ? tag : variant === "race-identical" ? tip : initial;
+      // receive-pack has advertised absence but has not yet obtained the ref locks.
+      // This separate git process sees the receiver's existing object store.
+      const hooks = join(receiver.root, "hooks");
+      mkdirSync(hooks);
+      const program = [
+        `#!${process.execPath}`,
+        `require("node:child_process").execFileSync(${JSON.stringify(receiver.executable)}, ${JSON.stringify(["-C", receiver.root, "update-ref", ref, oid, "0".repeat(40)])}, { env: { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });`,
+        "",
+      ];
+      writeFileSync(join(hooks, "pre-receive"), program.join("\n"), { mode: 0o700 });
+      before.set(ref, oid);
+    }
+    const transfer = () => rehearseFirstSeedToFile(receiver, temporary, fixture.root, TARGET, expected, receiver.timeoutMs, receiver.timeoutMs);
+    if (variant === "fresh") {
+      assert.equal(transfer().status, "created");
+      before.set(product, tip);
+      before.set(name, tag);
+      assert.equal(git(["rev-parse", `${name}^{commit}`]), initial);
+    } else if (variant === "dangling-symbolic") {
+      assert.throws(transfer, /direct ref/u);
+      assert.equal(git(["symbolic-ref", product]), "refs/heads/missing");
+    } else {
+      assert.throws(transfer, /atomic first-seed offer was refused/u, variant);
+    }
+    const actual = git(["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags"]);
+    assert.deepEqual(actual.split("\n").sort(), [...before].map(([ref, oid]) => `${ref} ${oid}`).sort(), variant);
+    assert.deepEqual(readdirSync(temporary), []);
+  }
 });
 
 test("seed installation is create-only, refuses partial or conflicting refs, and recognizes a complete exact recovery", () => {

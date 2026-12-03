@@ -1,5 +1,12 @@
-import { createOwnedTemporaryDirectory, removeOwnedTemporaryDirectory } from "../../../filesystem/private-state.ts";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { atomicWriteFile } from "../../../filesystem/atomic-write.ts";
+import { readDurableFile, withDurableDirectory } from "../../../filesystem/durable-filesystem.ts";
+import { resolveLocation } from "../../../filesystem/path-identity.ts";
+import { createOwnedTemporaryDirectory, ensurePrivateStateDirectory, removeOwnedTemporaryDirectory } from "../../../filesystem/private-state.ts";
 import { type GitRepository, gitOutput, nativeObjectRepository, resolveRevision } from "../../../git/tree-reader.ts";
+import { createPerOperationPinnedWorktreeGitExec, createWorktreeGitPort } from "../../../git/worktree-port.ts";
+import { DEFAULT_GIT_RUNTIME_MAXIMUM_BYTES } from "../../workflow-config.ts";
 import { GIT_OBJECT_NAME } from "../../../git/git-port.ts";
 import { INPUT_ERROR_CODE, InputError } from "../../../kernel/errors.ts";
 
@@ -22,6 +29,21 @@ function readRef(repository: GitRepository, ref: string): string | null {
   return resolveRevision(repository, ref, "object");
 }
 
+function requireDirectRef(repository: GitRepository, ref: string): void {
+  const symbolic = gitOutput(repository, ["symbolic-ref", "--quiet", ref], { allowed: [0, 1, 128], environment: gitEnvironment });
+  requireSeed(symbolic.status !== 0, "A seed destination must be a direct ref.");
+}
+
+function seedDestinations(expected: ProductSeed): Map<string, string> {
+  const refs = new Map([["refs/heads/product", expected.tip]]);
+  for (const tag of expected.tags) {
+    const ref = `refs/tags/${tag.name}`;
+    requireSeed(!refs.has(ref), "Repeated release tag.");
+    refs.set(ref, tag.object);
+  }
+  return refs;
+}
+
 /** Create all destination refs together. Callers supply a private bare repository containing the original objects. */
 export function createFirstSeedRefs(repository: GitRepository, expected: ProductSeed): "created" | "already-present" {
   const local = nativeObjectRepository(repository);
@@ -29,23 +51,20 @@ export function createFirstSeedRefs(repository: GitRepository, expected: Product
   requireSeed(git(["rev-parse", "--is-bare-repository"]) === "true", "A first seed requires a bare destination.");
   requireSeed(GIT_OBJECT_NAME.test(expected.tip) && resolveRevision(local, expected.tip) === expected.tip, "The reviewed product tip must be a native commit.");
   requireSeed(expected.tags.length > 0, "At least one historical release tag is required.");
-  const refs = new Map([["refs/heads/product", expected.tip]]);
+  const refs = seedDestinations(expected);
   const firstParents = new Set(git(["rev-list", "--first-parent", expected.tip]).split("\n"));
   for (const tag of expected.tags) {
     requireSeed(GIT_OBJECT_NAME.test(tag.object) && GIT_OBJECT_NAME.test(tag.commit), "A release must bind its tag and commit object IDs.");
     const ref = `refs/tags/${tag.name}`;
     git(["check-ref-format", ref]);
-    requireSeed(!refs.has(ref), "Repeated release tag.");
     requireSeed(git(["cat-file", "-t", tag.object]) === "tag", "A historical release must retain its annotated tag.");
     // Check the embedded name and direct target as well as the peeled result.
     const headers = git(["cat-file", "tag", tag.object]).split("\n\n", 1)[0]!.split("\n");
     requireSeed(headers[0] === `object ${tag.commit}` && headers[1] === "type commit" && headers[2] === `tag ${tag.name}`, "The annotated release object does not match its declared name or commit.");
     requireSeed(firstParents.has(tag.commit), "The historical release is outside the product first-parent history.");
-    refs.set(ref, tag.object);
   }
   const before = [...refs].map(([ref, expectedOid]) => {
-    const symbolic = gitOutput(local, ["symbolic-ref", "--quiet", ref], { allowed: [0, 1, 128], environment: gitEnvironment });
-    requireSeed(symbolic.status !== 0, "A seed destination must be a direct ref.");
+    requireDirectRef(local, ref);
     return { actual: readRef(local, ref), expectedOid };
   });
   if (before.every(({ actual, expectedOid }) => actual === expectedOid)) return "already-present";
@@ -76,11 +95,79 @@ function prepareFirstSeed(empty: GitRepository, source: string, sourceBranch: st
   return { status, product: expected.tip, tree: resolveRevision(empty, expected.tip, "tree"), tags: expected.tags };
 }
 
-/** The portable first-publication stage. It writes solely in newly owned storage and releases that storage after readback. */
-export function rehearseFirstSeed(git: GitRepository, temporaryRoot: string, source: string, sourceBranch: string, expected: ProductSeed, fetchTimeoutMs: number) {
-  const root = createOwnedTemporaryDirectory(temporaryRoot, "product-first-seed-");
+const acceptedOfferName = "accepted-offer";
+
+function installOfferGuard(root: string, refs: ReadonlyMap<string, string>): void {
+  const hooks = ensurePrivateStateDirectory(join(root, "hooks"));
+  const accepted = join(root, acceptedOfferName);
+  // Git supplies one row per offered update on this connection. It omits up-to-date
+  // refs. Requiring the complete set also refuses identical, mixed and partial offers.
+  const rows = [...refs].map(([ref, oid]) => `${oid} ${oid} ${ref} ${"0".repeat(40)}`).sort();
+  const guard = [
+    `#!${process.execPath}`,
+    'const fs = require("node:fs");',
+    'const input = fs.readFileSync(0, "utf8");',
+    'if (!input.endsWith("\\n")) process.exit(1);',
+    `const expected = ${JSON.stringify(rows)};`,
+    'const rows = input.slice(0, -1).split("\\n").sort();',
+    'if (rows.length !== expected.length || rows.some((row, i) => row !== expected[i])) process.exit(1);',
+    `fs.writeFileSync(${JSON.stringify(accepted)}, "accepted", { flag: "wx", mode: 0o600 });`,
+    "",
+  ];
+  const written = atomicWriteFile(join(hooks, "pre-push"), guard.join("\n"), { requiredMode: 0o700 });
+  requireSeed(written.success, "The private sender could not install its create-only offer guard.");
+}
+
+/**
+ * Exercise the native create-only offer. The sender is always newly owned. The caller supplies
+ * a trusted local bare receiver. The workflow creates its own receiver and accepts no target URL.
+ */
+export function rehearseFirstSeedToFile(receiver: GitRepository, temporaryRoot: string, source: string, sourceBranch: string, expected: ProductSeed, fetchTimeoutMs: number, pushTimeoutMs: number) {
+  const destination = resolveLocation(receiver.root, "local bare receiver");
+  const local = nativeObjectRepository({ ...receiver, root: destination });
+  const git = (args: string[]) => gitOutput(local, args, { environment: gitEnvironment }).stdout.toString("utf8").trim();
+  requireSeed(git(["rev-parse", "--is-bare-repository"]) === "true" && resolveLocation(git(["rev-parse", "--absolute-git-dir"])) === destination, "The destination must be the root of a local bare repository.");
+
+  const root = createOwnedTemporaryDirectory(temporaryRoot, "product-first-seed-sender-");
   try {
-    return prepareFirstSeed({ ...git, root }, source, sourceBranch, expected, fetchTimeoutMs);
+    const sender = { ...receiver, root };
+    const result = prepareFirstSeed(sender, source, sourceBranch, expected, fetchTimeoutMs);
+    const refs = seedDestinations(expected);
+    for (const ref of refs.keys()) requireDirectRef(local, ref);
+    installOfferGuard(root, refs);
+    // Keep the remote configuration and hook on the private sender. The underlying Git
+    // port retains atomic receive-pack semantics, including races after the advertisement.
+    gitOutput(sender, ["remote", "add", "seed", pathToFileURL(destination).href], { environment: gitEnvironment });
+    const pinned = createPerOperationPinnedWorktreeGitExec(sender.executable, DEFAULT_GIT_RUNTIME_MAXIMUM_BYTES);
+    const port = createWorktreeGitPort({ exec: request => pinned({
+      ...request, network: false,
+      args: ["-c", "protocol.allow=never", "-c", "protocol.file.allow=always", ...request.args],
+    }) });
+    const refspecs = [...refs].map(([ref, oid]) => `${oid}:${ref}`);
+    const pushed = port.pushAtomic(root, "seed", refspecs, pushTimeoutMs);
+    requireSeed(pushed.status === 0, "The atomic first-seed offer was refused.");
+    const accepted = withDurableDirectory({ absoluteRoot: root, relativeSegments: [], create: false }, directory => readDurableFile(directory, acceptedOfferName));
+    requireSeed(accepted.disposition === "present" && accepted.bytes.toString("utf8") === "accepted", "Git did not confirm the create-only advertisement.");
+    requireSeed(pushed.refs.length === refs.size && pushed.refs.every(row => row.flag === "*" && refs.get(row.destination) === row.source), "Git did not report the creation of every reviewed seed ref.");
+    for (const [ref, oid] of refs) {
+      requireDirectRef(local, ref);
+      requireSeed(readRef(local, ref) === oid, "The transferred seed ref differs from the reviewed object.");
+    }
+    for (const tag of expected.tags) requireSeed(resolveRevision(local, `refs/tags/${tag.name}`) === tag.commit, "The transferred release tag peels to a different commit.");
+    git(["fsck", "--strict", "--no-reflogs"]);
+    return result;
+  } finally {
+    removeOwnedTemporaryDirectory(root);
+  }
+}
+
+/** Rehearse both ends of the file transfer in fresh job-owned bare repositories. */
+export function rehearseFirstSeed(git: GitRepository, temporaryRoot: string, source: string, sourceBranch: string, expected: ProductSeed, fetchTimeoutMs: number, pushTimeoutMs = fetchTimeoutMs) {
+  const root = createOwnedTemporaryDirectory(temporaryRoot, "product-first-seed-receiver-");
+  try {
+    const receiver = { ...git, root };
+    gitOutput(receiver, ["init", "--bare", "--template=", "."], { environment: gitEnvironment });
+    return rehearseFirstSeedToFile(receiver, temporaryRoot, source, sourceBranch, expected, fetchTimeoutMs, pushTimeoutMs);
   } finally {
     removeOwnedTemporaryDirectory(root);
   }

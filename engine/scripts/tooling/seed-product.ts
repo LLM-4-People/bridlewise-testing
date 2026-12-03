@@ -75,9 +75,9 @@ if (isEntryPoint(import.meta.url)) {
   if (input === undefined || !dispatchId || process.argv.length !== 4) throw new InputError("Pass the reviewed seed JSON and the dispatch repository ID.", INPUT_ERROR_CODE);
   const document = loadPinnedConfigSnapshot().document;
   const repository = configuredGitRepository(document, process.cwd());
-  const fetchMs = worktreeOperationTimeouts(document).fetchMs;
+  const { fetchMs, pushMs } = worktreeOperationTimeouts(document);
   const client = configuredForgeClient(environmentCredential("product-seed-reader", "GITHUB_TOKEN"));
   const receipt = await inspectFirstSeed(JSON.parse(input), configuredRepositoryIdentity(), client, dispatchId,
-    (url, branch, seed) => rehearseFirstSeed(repository, tmpdir(), url, branch, seed, fetchMs));
+    (url, branch, seed) => rehearseFirstSeed(repository, tmpdir(), url, branch, seed, fetchMs, pushMs));
   process.stdout.write(`${JSON.stringify(receipt)}\n`);
 }
