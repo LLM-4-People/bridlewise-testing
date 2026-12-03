@@ -1,10 +1,12 @@
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, type BigIntStats } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 
 import { HarnessError, InputError } from "../kernel/errors.ts";
-import { deepFreeze, generateId, sha256 } from "../kernel/integrity.ts";
+import { canonicalJson, deepFreeze, generateId, sha256 } from "../kernel/integrity.ts";
 import { ROOT_POLICY } from "../kernel/root-policy.ts";
 import { ensurePrivateStateDirectory } from "../filesystem/private-state.ts";
+import { configuredRuntimeAdmission, hasAdmittedNodeRuntime, withAdmittedNodeRuntime } from "../runtime/admitted-node-runtime.ts";
+import { ensureReceiptAuthority, readImmutableEvidence, writeImmutableEvidence, type ImmutableReceiptWrite, type ReceiptAuthority } from "../filesystem/immutable-receipt.ts";
 import { detectWriteSetConflictAmong } from "../agents/agent-config.ts";
 import { DEFAULT_TIMELINE_QUERY_LIMIT, type TimelineConfig, type WorkspaceIsolationConfig } from "../kernel/config-contracts.ts";
 import {
@@ -270,10 +272,33 @@ export type WorkspaceManager = Readonly<{
   recover(workspaceId: string): Promise<WorkspaceRecord>;
   abort(workspaceId: string, options?: Readonly<{ quarantine?: boolean; reason?: string }>): Promise<WorkspaceRecord>;
   snapshot(workspaceId: string, label: string): WorkingTreeSnapshot;
+  /** A bounded private observation of native administration; no tree/ref or lifecycle mutation. */
+  snapshot(workspaceId: string, label: string, options: Readonly<{ administrationOnly: true }>): WorkspaceAdministrationSnapshot;
   list(): readonly WorkspaceRecord[];
   status(workspaceId: string): WorkspaceRecord;
   /** Ends expired leases, recovers dead integrators, removes expired quarantines; reports live records whose worktree is gone. */
   sweep(): Promise<WorkspaceSweep>;
+}>;
+
+type GitAdministrationMetadata = Readonly<{
+  device: string; inode: string; ownerUid: string; ownerGid: string; links: string; mode: string; size: string;
+  modifiedNanoseconds: string; changedNanoseconds: string; accessedNanoseconds: string; createdNanoseconds: string;
+}>;
+
+/** Byte custody only: neither an atomic/latest view nor a Git object backup or cleanup authorization. */
+export type WorkspaceAdministrationSnapshot = Readonly<{
+  kind: "git-administration";
+  workspaceId: string;
+  recordRevision: number;
+  label: string;
+  observedAt: string;
+  atomic: false;
+  latest: false;
+  outcome: "captured" | "source-changed" | "source-unavailable";
+  sourceMatchesReadback: boolean | null;
+  authority: ReceiptAuthority;
+  manifest: ImmutableReceiptWrite;
+  files: readonly Readonly<{ relativePath: string; metadata: GitAdministrationMetadata; receipt: ImmutableReceiptWrite }>[];
 }>;
 
 /** What a sweep did: the workspaces it ended or finished, and the live ones whose worktree is gone (reported, untouched). */
@@ -2196,8 +2221,133 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions): Worksp
     return abortInternal(requireOwnedRecord(workspaceId), abortOptions.quarantine ?? false, abortOptions.reason ?? "operator abort");
   }
 
-  function snapshotWorkspace(workspaceId: string, label: string): WorkingTreeSnapshot {
+  type AdministrationFile = Readonly<{ relativePath: string; metadata: GitAdministrationMetadata; bytes: Buffer }>;
+  type AdministrationObservation = Readonly<{
+    stamp: string;
+    marker: Readonly<{ metadata: GitAdministrationMetadata; sha256: string }>;
+    directories: readonly Readonly<{ relativePath: string; metadata: GitAdministrationMetadata }>[];
+    files: readonly AdministrationFile[];
+  }>;
+
+  function administrationMetadata(stat: BigIntStats): GitAdministrationMetadata {
+    return { device: String(stat.dev), inode: String(stat.ino), ownerUid: String(stat.uid), ownerGid: String(stat.gid), links: String(stat.nlink), mode: String(stat.mode), size: String(stat.size), modifiedNanoseconds: String(stat.mtimeNs), changedNanoseconds: String(stat.ctimeNs), accessedNanoseconds: String(stat.atimeNs), createdNanoseconds: String(stat.birthtimeNs) };
+  }
+
+  // Reads can update atime; retain its original observation without treating it as a content change.
+  function administrationIdentity(metadata: GitAdministrationMetadata): string {
+    const { accessedNanoseconds: _access, ...identity } = metadata;
+    return canonicalJson(identity);
+  }
+
+  function administrationFile(path: string, relativePath: string): AdministrationFile {
+    const before = lstatSync(path, { bigint: true }), uid = process.getuid?.();
+    const maximum = Math.min(ROOT_POLICY.runtime.limits.maximumGitOutputBytes, ROOT_POLICY.receipts.immutableExecution.maximumBytes);
+    const check = (stat: BigIntStats): void => {
+      if (!stat.isFile() || stat.nlink !== 1n || uid === undefined || stat.uid !== BigInt(uid)) throw new InputError("native administration is not an owned regular file", "workspace_administration_snapshot_unavailable");
+      if (stat.size > BigInt(maximum)) throw new InputError("native administration exceeds the existing byte limit", "workspace_administration_snapshot_too_large");
+      if (administrationIdentity(administrationMetadata(stat)) !== administrationIdentity(administrationMetadata(before))) throw new InputError("native administration changed during observation", "workspace_administration_snapshot_changed");
+    };
+    check(before);
+    if (realpathSync(path) !== resolve(path)) throw new InputError("native administration path is aliased", "workspace_administration_snapshot_unavailable");
+    const descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      // Verify the opened descriptor BEFORE reading, including its bounded size and lexical identity.
+      check(fstatSync(descriptor, { bigint: true }));
+      const expected = Number(before.size), bytes = Buffer.alloc(expected + 1);
+      let count = 0;
+      while (count < bytes.length) {
+        const read = readSync(descriptor, bytes, count, bytes.length - count, count);
+        if (read === 0) break;
+        count += read;
+      }
+      check(fstatSync(descriptor, { bigint: true }));
+      check(lstatSync(path, { bigint: true }));
+      if (count !== expected || realpathSync(path) !== resolve(path)) throw new InputError("native administration changed during its bounded read", "workspace_administration_snapshot_changed");
+      return { relativePath, metadata: administrationMetadata(before), bytes: bytes.subarray(0, count) };
+    } finally { closeSync(descriptor); }
+  }
+
+  /** Read only the owned linked directory's known flat files; no worktree traversal or Git write. */
+  function observeAdministration(record: WorkspaceRecord): AdministrationObservation {
+    const worktree = record.lease.worktreePath, markerPath = join(worktree, ".git");
+    const root = lstatSync(worktree, { bigint: true });
+    if (!root.isDirectory() || realpathSync(worktree) !== resolve(worktree)) throw new InputError("administration snapshot requires the owned linked worktree", "workspace_administration_snapshot_unavailable");
+    const marker = administrationFile(markerPath, ".git");
+    // Git resolves marker syntax through the invoking repository's existing query owner.
+    const repository = options.repository(checkoutRoot);
+    const gitdir = gitOutput(repository, ["rev-parse", "--resolve-git-dir", markerPath]).stdout.toString("utf8").trim();
+    if (dirname(gitdir) !== join(registry.commonDir, "worktrees") || realpathSync(gitdir) !== resolve(gitdir)) throw new InputError("linked Git directory differs from the owned repository", "workspace_administration_snapshot_unavailable");
+    const registration = git.worktreeList(checkoutRoot, timeouts.inspectMs).find((entry) => entry.path === worktree);
+    if (registration === undefined || registration.bare || registration.branch !== (record.lease.branch === null ? null : `refs/heads/${record.lease.branch}`)) throw new InputError("native registration differs from the owned record", "workspace_administration_snapshot_unavailable");
+    const directory = (path: string, relativePath: string): Readonly<{ relativePath: string; metadata: GitAdministrationMetadata }> => {
+      const stat = lstatSync(path, { bigint: true }), uid = process.getuid?.();
+      if (!stat.isDirectory() || uid === undefined || stat.uid !== BigInt(uid) || realpathSync(path) !== resolve(path)) throw new InputError("native administration directory is unavailable", "workspace_administration_snapshot_unavailable");
+      return { relativePath, metadata: administrationMetadata(stat) };
+    };
+    const directories = [directory(gitdir, ".")], names = readdirSync(gitdir).sort();
+    const allowed = new Set(["HEAD", "index", "commondir", "gitdir", "config.worktree", "logs", "refs", "ORIG_HEAD", "FETCH_HEAD"]);
+    if (names.some((name) => !allowed.has(name))) throw new InputError("unclassified native administration remains in place", "workspace_administration_snapshot_unavailable");
+    if (names.includes("refs")) {
+      const path = join(gitdir, "refs"), entry = directory(path, "refs");
+      if (readdirSync(path).length !== 0) throw new InputError("nonempty native refs directory remains in place", "workspace_administration_snapshot_unavailable");
+      directories.push(entry);
+    }
+    let logNames: string[] = [];
+    if (names.includes("logs")) {
+      directories.push(directory(join(gitdir, "logs"), "logs"));
+      logNames = readdirSync(join(gitdir, "logs"));
+      if (logNames.some((name) => name !== "HEAD")) throw new InputError("unclassified native log remains in place", "workspace_administration_snapshot_unavailable");
+    }
+    const fileNames = [...names.filter((name) => name !== "logs" && name !== "refs"), ...(logNames.includes("HEAD") ? ["logs/HEAD"] : [])];
+    const files = fileNames.map((name) => administrationFile(join(gitdir, name), name));
+    const backlink = files.find((file) => file.relativePath === "gitdir"), common = files.find((file) => file.relativePath === "commondir");
+    if (backlink === undefined || common === undefined || resolve(gitdir, backlink.bytes.toString("utf8").trim()) !== markerPath || resolve(gitdir, common.bytes.toString("utf8").trim()) !== registry.commonDir) throw new InputError("native linked directory's two-way identity differs", "workspace_administration_snapshot_unavailable");
+    const configFile = files.find((file) => file.relativePath === "config.worktree");
+    if (configFile !== undefined) {
+      const key = ROOT_POLICY.workflow.commitIdentity.agentCheckoutKey.toLowerCase();
+      const identityKeys = new Set(["user.name", "user.email", key, "author.name", "author.email", "committer.name", "committer.email"]);
+      // Git is the sole config parser. Inspect the EXACT captured bytes without includes or target config execution.
+      let entries: readonly string[];
+      try { entries = gitOutput(repository, ["config", "--file", "-", "--null", "--list", "--no-includes"], { input: configFile.bytes }).stdout.toString("utf8").split("\0").filter(Boolean); }
+      catch { throw new InputError("Git could not classify the captured worktree configuration", "workspace_administration_snapshot_unavailable"); }
+      const seen = new Set<string>();
+      for (const entry of entries) {
+        const split = entry.indexOf("\n"), name = entry.slice(0, split).toLowerCase();
+        if (split < 0 || !identityKeys.has(name) || seen.has(name) || (name === key && entry.slice(split + 1) !== "true")) throw new InputError("worktree configuration is outside the native identity key boundary", "workspace_administration_snapshot_unavailable");
+        seen.add(name);
+      }
+      if (!seen.has(key) || ["user", "author", "committer"].some((role) => seen.has(`${role}.name`) !== seen.has(`${role}.email`))) throw new InputError("worktree identity configuration is incomplete", "workspace_administration_snapshot_unavailable");
+    }
+    const markerObservation = { metadata: marker.metadata, sha256: sha256(marker.bytes) };
+    const stamp = sha256(canonicalJson({ record, registration, marker: { identity: administrationIdentity(marker.metadata), sha256: markerObservation.sha256 }, directories: directories.map(({ relativePath, metadata }) => ({ relativePath, identity: administrationIdentity(metadata) })), files: files.map(({ relativePath, metadata, bytes }) => ({ relativePath, identity: administrationIdentity(metadata), sha256: sha256(bytes) })) }));
+    return { stamp, marker: markerObservation, files, directories };
+  }
+
+  function snapshotAdministration(record: WorkspaceRecord, label: string): WorkspaceAdministrationSnapshot {
+    const observation = observeAdministration(record), observedAt = iso(now());
+    const area = repositoryRegistryArea(registry, "retainedGitAdministration"), authority = ensureReceiptAuthority(registry.root, relative(registry.root, area));
+    // Generic immutable receipts give private local byte custody, not execution/source admission or an off-host backup.
+    const files = observation.files.map((file) => {
+      const receipt = writeImmutableEvidence(authority, { mode: "content-addressed", namespace: "files", extension: ".bin", contentKind: "blob", bytes: file.bytes });
+      if (!readImmutableEvidence(authority, receipt.path, "blob").equals(file.bytes)) throw new InputError("administration snapshot readback differs", "workspace_administration_snapshot_unavailable");
+      return { relativePath: file.relativePath, metadata: file.metadata, receipt };
+    });
+    const bytes = Buffer.from(`${canonicalJson({ schemaVersion: 1, kind: "git-administration", workspaceId: record.workspaceId, recordRevision: record.revision, label: recordedReason(label), observedAt, atomic: false, latest: false, sourceScope: "known-per-worktree-administration-files", marker: { custody: "identity-observation-only", ...observation.marker }, excludes: ["worktree-contents", "common-git-administration", "git-objects"], sourceObservation: observation.stamp, directories: observation.directories, files })}\n`);
+    const manifest = writeImmutableEvidence(authority, { mode: "content-addressed", namespace: "manifests", extension: ".json", contentKind: "canonical-json", bytes });
+    if (!readImmutableEvidence(authority, manifest.path, "canonical-json").equals(bytes)) throw new InputError("administration manifest readback differs", "workspace_administration_snapshot_unavailable");
+    let sourceMatchesReadback: boolean | null = null;
+    try { sourceMatchesReadback = observeAdministration(requireOwnedRecord(record.workspaceId)).stamp === observation.stamp; } catch { /* Unknown is never reported as unchanged. No original is restored, removed or retried. */ }
+    return deepFreeze({ kind: "git-administration", workspaceId: record.workspaceId, recordRevision: record.revision, label: recordedReason(label), observedAt, atomic: false, latest: false, outcome: sourceMatchesReadback === true ? "captured" : sourceMatchesReadback === false ? "source-changed" : "source-unavailable", sourceMatchesReadback, authority, manifest, files });
+  }
+
+  function snapshotWorkspace(workspaceId: string, label: string): WorkingTreeSnapshot;
+  function snapshotWorkspace(workspaceId: string, label: string, snapshotOptions: Readonly<{ administrationOnly: true }>): WorkspaceAdministrationSnapshot;
+  function snapshotWorkspace(workspaceId: string, label: string, snapshotOptions?: Readonly<{ administrationOnly: true }>): WorkingTreeSnapshot | WorkspaceAdministrationSnapshot {
     const record = requireOwnedRecord(workspaceId);
+    if (snapshotOptions?.administrationOnly === true) {
+      const operation = (): WorkspaceAdministrationSnapshot => snapshotAdministration(record, label);
+      return hasAdmittedNodeRuntime() ? operation() : withAdmittedNodeRuntime(configuredRuntimeAdmission(), operation);
+    }
     if (isTerminalWorkspaceState(record.state)) throw new InputError(`workspace ${workspaceId} is terminal (${record.state})`, "workspace_terminal");
     return snapshot(record.lease.worktreePath, { message: `workspace ${workspaceId} snapshot ${label}`, name: `${workspaceId}.${label}`, ...snapshotIdentity });
   }

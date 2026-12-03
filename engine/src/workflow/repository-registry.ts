@@ -52,6 +52,8 @@ export const REPOSITORY_REGISTRY_AREAS = deepFreeze({
   locks: "locks",
   timeline: "timeline",
   promotion: "promotion",
+  /** Private immutable observations of known per-worktree Git administration; no cleanup authority. */
+  retainedGitAdministration: "retained-git-administration",
 } as const);
 
 export type RepositoryRegistryArea = keyof typeof REPOSITORY_REGISTRY_AREAS;

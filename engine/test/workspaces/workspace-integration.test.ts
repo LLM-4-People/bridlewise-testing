@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdtempSync, rmdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, existsSync, lstatSync, mkdtempSync, rmdirSync, readFileSync, readlinkSync, readdirSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { readLinuxMountPoints } from "../../src/filesystem/linux-path.ts";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import { HarnessError } from "../../src/kernel/errors.ts";
 import { sha256 } from "../../src/kernel/integrity.ts";
+import { readImmutableEvidence } from "../../src/filesystem/immutable-receipt.ts";
 import { ROOT_POLICY } from "../../src/kernel/root-policy.ts";
 import { landCommit } from "../../src/workflow/tree-landing.ts";
 import { WEB_RUN_HISTORY_PATH, suiteLedgerPaths, type SuiteLedgerName } from "../../src/shared/run-history.ts";
@@ -1492,6 +1493,87 @@ test("a workspace's snapshot refs go with it at abort (A5-design L4), and stay w
   assert.equal(rawGit(root, ["branch", "--list", kept.lease.branch!]), "", "the expired quarantine's branch is gone");
   assert.deepEqual(refsOf(kept.workspaceId), []);
   assert.equal(later.status(kept.workspaceId).state, "quarantined", "the record stays: the account of what was quarantined");
+});
+
+test("administration-only snapshot preserves the observed USER config and native state without claiming an atomic latest copy", async () => {
+  const { root } = initTempRepo("ws-admin-snapshot");
+  const config = makeTestConfig(mkWorkspaceTempDir("ws-admin-snapshot-wt"));
+  const native = makeGitPort();
+  let enabledChange = false, observations = 0, changedConfig: Buffer | null = null;
+  let worktree = "", localConfig = "";
+  const git = { ...native, worktreeList: (cwd: string, timeout: number) => {
+    if (enabledChange && ++observations === 2) {
+      rawGit(worktree, ["config", "--worktree", "user.name", "Later fixture user"]);
+      changedConfig = readFileSync(localConfig);
+    }
+    return native.worktreeList(cwd, timeout);
+  } };
+  const { manager } = makeManager(root, { config, git });
+  const record = await manager.create({ agentName: "snapshotter", mode: "feature", writeSet: ["src"] });
+  worktree = record.lease.worktreePath;
+  const admin = dirname(rawGit(worktree, ["rev-parse", "--path-format=absolute", "--git-path", "index"]));
+  localConfig = join(admin, "config.worktree");
+  for (const role of ["user", "author", "committer"]) {
+    rawGit(worktree, ["config", "--worktree", `${role}.name`, "Snapshot fixture user"]);
+    rawGit(worktree, ["config", "--worktree", `${role}.email`, "snapshot@example.invalid"]);
+  }
+  writeFileSync(localConfig, `${readFileSync(localConfig).toString("utf8").trimEnd()} # retained inline operator note\n# retained full-line operator note\n`);
+  const userBytes = readFileSync(localConfig);
+  writeFileSync(join(worktree, "README.md"), "an unstaged fixture edit\n");
+  writeFile(worktree, "src/staged.txt", "staged fixture bytes\n");
+  rawGit(worktree, ["add", "--", "src/staged.txt"]);
+  writeFile(worktree, "loose.txt", "an untracked fixture file\n");
+  const directoryBytes = (directory: string): readonly unknown[] => readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)).map((entry) => {
+    const path = join(directory, entry.name), stat = lstatSync(path);
+    return [entry.name, stat.mode, stat.ino, stat.nlink, stat.uid, stat.gid, stat.size, stat.mtimeMs, stat.ctimeMs, entry.isDirectory() ? directoryBytes(path) : sha256(readFileSync(path))];
+  });
+  const recordPath = join(workspaceRecordStores(registryOf(root)).current, `${record.workspaceId}.json`);
+  const frame = (): unknown => ({
+    administration: directoryBytes(admin), marker: sha256(readFileSync(join(worktree, ".git"))),
+    sources: ["README.md", ".gitignore", "src/staged.txt", "loose.txt"].map((name) => [name, sha256(readFileSync(join(worktree, name)))]),
+    record: sha256(readFileSync(recordPath)), refs: rawGit(root, ["show-ref"]),
+    commonLogs: directoryBytes(join(root, ".git/logs")), commonConfig: sha256(readFileSync(join(root, ".git/config"))),
+    registration: rawGit(root, ["worktree", "list", "--porcelain"]),
+  });
+  const before = frame();
+  const snapshot = manager.snapshot(record.workspaceId, "observed-user", { administrationOnly: true });
+  assert.equal(snapshot.kind, "git-administration");
+  assert.equal(snapshot.outcome, "captured");
+  assert.equal(snapshot.sourceMatchesReadback, true);
+  assert.equal(snapshot.atomic, false);
+  assert.equal(snapshot.latest, false);
+  const saved = snapshot.files.find((file) => file.relativePath === "config.worktree")!;
+  assert.deepEqual(readImmutableEvidence(snapshot.authority, saved.receipt.path, "blob"), userBytes, "all seven identity values and raw operator notes round-trip exactly");
+  assert.equal(saved.receipt.authorityStage, "durable-local-creation-unadmitted");
+  const manifest = JSON.parse(readImmutableEvidence(snapshot.authority, snapshot.manifest.path, "canonical-json").toString("utf8")) as { sourceScope: string; marker: { custody: string }; files: readonly { relativePath: string }[] };
+  assert.equal(manifest.sourceScope, "known-per-worktree-administration-files");
+  assert.equal(manifest.marker.custody, "identity-observation-only");
+  for (const file of snapshot.files) assert.deepEqual(readImmutableEvidence(snapshot.authority, file.receipt.path, "blob"), readFileSync(join(admin, file.relativePath)));
+  assert.deepEqual(frame(), before, "source, complete linked administration, refs/reflogs, record and registration remain unchanged");
+
+  const { runWorkspaceCli } = await import("../../src/workflow/workspace-cli.ts");
+  const cli = await runWorkspaceCli(worktree, ["snapshot", record.workspaceId, "--label", "cli-observed", "--administration-only"]);
+  assert.equal(cli.status, "pass");
+  assert.ok("action" in cli.result);
+  assert.equal(cli.result.action, "snapshot-administration", "the actual CLI returns the separate administration outcome");
+  assert.deepEqual(frame(), before);
+
+  const oversized = join(admin, "FETCH_HEAD");
+  writeFileSync(oversized, "");
+  truncateSync(oversized, Math.min(ROOT_POLICY.runtime.limits.maximumGitOutputBytes, ROOT_POLICY.receipts.immutableExecution.maximumBytes) + 1);
+  const oversizedBefore = frame();
+  assert.throws(() => manager.snapshot(record.workspaceId, "bounded", { administrationOnly: true }), throwsCode("workspace_administration_snapshot_too_large"));
+  assert.deepEqual(frame(), oversizedBefore, "an oversized ordinary file is retained unchanged on refusal");
+  // Ordinary fixture setup continues from the refused size case; no product cleanup or retry occurred.
+  writeFileSync(oversized, "");
+  enabledChange = true;
+  const changed = manager.snapshot(record.workspaceId, "observed-before-change", { administrationOnly: true });
+  enabledChange = false;
+  assert.equal(changed.outcome, "source-changed");
+  assert.equal(changed.sourceMatchesReadback, false);
+  assert.ok(changedConfig !== null);
+  assert.deepEqual(readFileSync(localConfig), changedConfig, "the independent ordinary config writer's later B remains in place");
+  assert.deepEqual(readImmutableEvidence(changed.authority, changed.files.find((file) => file.relativePath === "config.worktree")!.receipt.path, "blob"), userBytes, "the receipt accurately preserves observed A without restoring it over B");
 });
 
 test("the CLI states each command's own outcome: a successful abort or list of a record with a failed validation is a pass", async () => {
