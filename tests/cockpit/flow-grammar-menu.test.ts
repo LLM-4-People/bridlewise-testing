@@ -69,6 +69,8 @@ describe("grammarMenuFor — the live `/` menu", () => {
     const menu = grammarMenuFor("?");
     expect(menu.length).toBeGreaterThan(0);
     for (const item of menu) expect(item.head.startsWith("?")).toBe(true);
+    expect(menu.find((item) => item.head === "? symbols <query>")?.detail).toMatch(/indexed/i);
+    expect(grammarMenuFor("? symbols request handler").find((item) => item.head === "? symbols <query>")?.detail).toBe("→ code.search");
   });
 
   test("MUTATION: plain words produce NO menu", () => {
