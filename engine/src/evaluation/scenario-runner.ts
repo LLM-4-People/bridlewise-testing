@@ -402,6 +402,7 @@ async function executeRun(
       modelRevision: attestation.modelRevision,
       isReference: request.runReferenceTransport ?? false,
       oracleResults: deepFreeze([]),
+      ...(attestation.capabilityProbe !== undefined ? { capabilityProbe: attestation.capabilityProbe } : {}),
     });
   }
 
