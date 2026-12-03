@@ -81,6 +81,26 @@ test("a link planted at the path is refused by the open, never followed to its t
   assert.equal(Number(statSync(target).mode & 0o7777), 0o644);
 });
 
+test("a contained file unlinked after open is refused with its real zero-name inode before any chmod", () => {
+  const folder = createTempDir("file-mode-unlinked-");
+  const file = join(folder, "held.json");
+  writeFileSync(file, "{}\n", { mode: 0o600 });
+  const script = `import fs from "node:fs";import {syncBuiltinESMExports} from "node:module";
+    const path=${JSON.stringify(file)},ino=fs.statSync(path).ino,real=fs.fstatSync;
+    let observed=null,calls=0;
+    fs.fstatSync=(...args)=>{let stat=real(...args);if(stat.ino===ino&&observed===null){fs.unlinkSync(path);stat=real(...args);observed=stat.nlink;}return stat;};
+    fs.fchmodSync=()=>{calls++;throw new Error("an unlinked inode reached chmod");};syncBuiltinESMExports();
+    const {settleContainedFileMode}=await import(${JSON.stringify(OWNER)});
+    const {resolveLocation}=await import(${JSON.stringify(new URL("../../src/filesystem/path-identity.ts", import.meta.url).href)});
+    let code=null;try{settleContainedFileMode(resolveLocation(${JSON.stringify(folder)},"the fixture"),"held.json",0o644);}catch(error){code=error.code;}
+    console.log(JSON.stringify({observed,calls,code,exists:fs.existsSync(path)}));`;
+  const child = spawnSync(process.execPath, ["--no-warnings", "--input-type=module", "-e", script], { encoding: "utf8" });
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout.trim().split("\n").at(-1)!), {
+    observed: 0, calls: 0, code: "file_mode_unsafe_file", exists: false,
+  });
+});
+
 test("settling the LIVE configuration's mode from a test changes nothing about it (#293)", () => {
   // The live document is at its required mode (the checkout setup and CI set it before any run): the owner's
   // answer is "already", and the identity every configuration bootstrap compares is exactly what it was.

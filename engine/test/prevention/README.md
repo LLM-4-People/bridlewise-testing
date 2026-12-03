@@ -27,7 +27,7 @@ The `engine/test/prevention/` folder of the development surface.
 - `filesystem-cache-shared-counter.test.ts` — prevention test for the filesystem-backed shared write counter.
 - `flaky-test-memory.test.ts` — a TEST THAT IS GREEN TODAY AND RED YESTERDAY IS AN UNREAD BUG REPORT. The failure this guard exists for: a wire-level data-corruption bug presented….
 - `hermetic-suites-have-no-skips.test.ts` — THE HERMETIC SUITES HAVE NO SKIPS: no `.skip`/`.skipIf`/`.runIf` call and no `skip` option in any engine canonical or web vitest source; what depends on the world outside the checkout lives in the one live suite (engine/live/). A remaining site passes only while an open task row names its file and this guard.
-- `git-freshness.test.ts` — the `git-freshness.test` module.
+- `git-freshness.test.ts`. Checks native Git freshness and permissions that Git does not record. Public non-executable source must remain group-readable, and classified private files must retain their exact policy mode.
 - `gitignore-anchoring.test.ts` — nO IGNORE RULE REACHES FURTHER THAN THE PLACE IT NAMES. The rule and its wording live in `scripts/verification/gitignore-anchoring.ts`; this file….
 - `guard-dossier.test.ts` — tHE DOCUMENTED-MUTATION INDEX — the engine estate's half of the gate.
 - `integration-awareness-arch-owner.test.ts` — test/prevention/integration-awareness-arch-owner.test.ts.
