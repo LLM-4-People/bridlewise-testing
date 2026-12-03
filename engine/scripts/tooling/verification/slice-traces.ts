@@ -246,7 +246,10 @@ const S31_TRACE_SCHEMA = z.strictObject({
 
 type S31Trace = z.infer<typeof S31_TRACE_SCHEMA>;
 
+type CheckInventoryNames = (names: ReadonlySet<string> | undefined) => void;
+
 export type SliceVerificationInput = Readonly<{
+  requireTestInventory?: boolean;
   root: string;
   paths: readonly string[];
   registry: RequirementsRegistry | undefined;
@@ -255,9 +258,20 @@ export type SliceVerificationInput = Readonly<{
 
 export function verifySliceTraces(input: SliceVerificationInput): readonly string[] {
   const references: string[] = [];
-  verifyS2(input.root, input.paths, input.registry, input.violations, references);
-  verifyS24(input.root, input.registry, input.violations, references);
-  verifyS31(input.root, input.paths, input.registry, input.violations, references);
+  const inventoryChecks: CheckInventoryNames[] = [];
+  verifyS2(input.root, input.paths, input.registry, input.violations, references, inventoryChecks);
+  verifyS24(input.root, input.registry, input.violations, references, inventoryChecks);
+  verifyS31(input.root, input.paths, input.registry, input.violations, references, inventoryChecks);
+  // Compare every slice with one freshly verified inventory from this root.
+  if (input.requireTestInventory || inventoryChecks.length > 0) {
+    let names: ReadonlySet<string> | undefined;
+    try {
+      names = new Set(loadTestInventory(input.root).tests.map((entry) => entry.name));
+    } catch {
+      if (input.requireTestInventory) input.violations.push("test-inventory-invalid-or-incomplete");
+    }
+    for (const check of inventoryChecks) check(names);
+  }
   return Object.freeze(references);
 }
 
@@ -267,6 +281,7 @@ function verifyS2(
   registry: RequirementsRegistry | undefined,
   violations: string[],
   references: string[],
+  inventoryChecks: CheckInventoryNames[],
 ): void {
   const value = parseJson(join(root, "traceability", "s2.json"), violations);
   const parsed = S2_TRACE_SCHEMA.safeParse(value);
@@ -294,7 +309,7 @@ function verifyS2(
   }
   verifyS2Artifact(root, trace, violations);
   verifyS2OfficialFragments(root, paths, trace, violations);
-  verifyS2Fixtures(root, paths, trace, violations);
+  verifyS2Fixtures(root, paths, trace, violations, inventoryChecks);
   const s2Sources = [
     "capability-negotiation.ts", "kernel/contracts.ts", "event-state.ts", "json-integrity.ts",
     "offline-contracts.ts", "protocol-projections.ts", "schema-subset.ts",
@@ -313,6 +328,7 @@ function verifyS24(
   registry: RequirementsRegistry | undefined,
   violations: string[],
   references: string[],
+  inventoryChecks: CheckInventoryNames[],
 ): void {
   const value = parseJson(join(root, "traceability", "s2.4.json"), violations);
   const parsed = S24_TRACE_SCHEMA.safeParse(value);
@@ -340,14 +356,10 @@ function verifyS24(
     trace.behaviors.some((behavior) => new Set(behavior.scenarios).size < 3)) {
     violations.push("s2.4-scenario-coverage-invalid");
   }
-  try {
-    const inventoryNames = new Set(loadTestInventory(root).tests.map((entry) => entry.name));
-    if (trace.behaviors.some((behavior) => !inventoryNames.has(behavior.testName))) {
-      violations.push("s2.4-test-inventory-link-missing");
-    }
-  } catch {
-    violations.push("s2.4-test-inventory-unavailable");
-  }
+  inventoryChecks.push((names) => {
+    if (!names) violations.push("s2.4-test-inventory-unavailable");
+    else if (trace.behaviors.some((behavior) => !names.has(behavior.testName))) violations.push("s2.4-test-inventory-link-missing");
+  });
   if (trace.requirementsRegistry.fileSha256 !== REQUIREMENTS_REGISTRY_FILE_SHA256 ||
     trace.requirementsRegistry.sourceArtifactSha256 !== REQUIREMENTS_REGISTRY_SOURCE_SHA256 ||
     trace.requirementsRegistry.schemaHash !== REQUIREMENTS_REGISTRY_SCHEMA_HASH ||
@@ -368,6 +380,7 @@ function verifyS31(
   registry: RequirementsRegistry | undefined,
   violations: string[],
   references: string[],
+  inventoryChecks: CheckInventoryNames[],
 ): void {
   const parsedTrace = S31_TRACE_SCHEMA.safeParse(parseJson(join(root, "traceability", "s3.1.json"), violations));
   if (!parsedTrace.success) {
@@ -390,14 +403,10 @@ function verifyS31(
     trace.behaviors.some((behavior) => new Set(behavior.scenarios).size !== behavior.scenarios.length)) {
     violations.push("s3.1-behavior-order-or-scenario-identity");
   }
-  try {
-    const inventoryNames = new Set(loadTestInventory(root).tests.map((entry) => entry.name));
-    if (trace.behaviors.some((behavior) => !inventoryNames.has(behavior.testName))) {
-      violations.push("s3.1-test-inventory-link-missing");
-    }
-  } catch {
-    violations.push("s3.1-test-inventory-unavailable");
-  }
+  inventoryChecks.push((names) => {
+    if (!names) violations.push("s3.1-test-inventory-unavailable");
+    else if (trace.behaviors.some((behavior) => !names.has(behavior.testName))) violations.push("s3.1-test-inventory-link-missing");
+  });
   if (trace.contracts.schemaDialect !== ROOT_POLICY.forensics.schemaDialect ||
     trace.contracts.canonicalization !== ROOT_POLICY.forensics.canonicalization ||
     trace.contracts.schemaBundleHash !== FORENSIC_SCHEMA_BUNDLE_HASH ||
@@ -663,21 +672,20 @@ function verifyS2Artifact(root: string, trace: S2Trace, violations: string[]): v
   }
 }
 
-function verifyS2Fixtures(root: string, paths: readonly string[], trace: S2Trace, violations: string[]): void {
+function verifyS2Fixtures(root: string, paths: readonly string[], trace: S2Trace, violations: string[], inventoryChecks: CheckInventoryNames[]): void {
   const linkedPaths: string[] = [];
   const linkedHashes = new Set<string>();
-  let inventoryNames: ReadonlySet<string> = new Set();
-  try {
-    inventoryNames = new Set(loadTestInventory(root).tests.map((entry) => entry.name));
-  } catch {
-    violations.push("s2-test-inventory-unavailable");
-  }
+  inventoryChecks.push((names) => {
+    if (!names) violations.push("s2-test-inventory-unavailable");
+  });
   for (const [index, behavior] of trace.behaviors.entries()) {
     const expectedId = `S2-B${String(index + 1).padStart(2, "0")}`;
+    inventoryChecks.push((names) => {
+      if (!names?.has(behavior.testName)) violations.push(`s2-behavior-test-missing:${expectedId}`);
+    });
     if (behavior.id !== expectedId || !behavior.testName.startsWith(`${expectedId} `)) {
       violations.push(`s2-behavior-identity:${expectedId}`);
     }
-    if (!inventoryNames.has(behavior.testName)) violations.push(`s2-behavior-test-missing:${expectedId}`);
     const behaviorHashes = new Set<string>();
     for (const fixture of behavior.fixtures) {
       linkedPaths.push(fixture.path);
