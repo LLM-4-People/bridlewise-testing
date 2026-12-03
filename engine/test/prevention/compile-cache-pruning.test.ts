@@ -13,12 +13,12 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 
-import { createTempDir } from "../support/temp-dir.ts";
+import { createTempDir, withTempDir } from "../support/temp-dir.ts";
 import {
   pruneCompileCache,
   parsePruneStamp,
@@ -136,29 +136,38 @@ test("compile-cache bound: at enablement, at most one prune per interval (a stam
 
 test("compile-cache bound: the ENABLER prunes, reports through the logger on STDERR (stdout stays the runner's data), says a missing policy, and says a prune that FAILED", () => {
   const owner = pathToFileURL(join(import.meta.dirname, "..", "..", "scripts", "tooling", "compile-cache.ts")).href;
-  const run = (policy: string, plant?: (cacheHome: string) => void) => {
-    const cacheHome = createTempDir("cc-enabler-");
-    plant?.(cacheHome);
-    const environment: NodeJS.ProcessEnv = { ...process.env, XDG_CACHE_HOME: cacheHome };
-    delete environment["NODE_COMPILE_CACHE"];
-    delete environment["NODE_DISABLE_COMPILE_CACHE"];
-    const child = spawnSync(process.execPath, ["--input-type=module", "-e", `const { enableSharedCompileCache } = await import(${JSON.stringify(owner)}); enableSharedCompileCache(${policy});`], { env: environment, encoding: "utf8" });
-    assert.equal(child.status, 0, child.stderr);
-    return child;
-  };
+  const run = (policy: string, plant?: (cacheHome: string) => void | (() => void)) => withTempDir("cc-enabler-", (cacheHome) => {
+    const restore = plant?.(cacheHome);
+    try {
+      const environment: NodeJS.ProcessEnv = { ...process.env, XDG_CACHE_HOME: cacheHome };
+      delete environment["NODE_COMPILE_CACHE"];
+      delete environment["NODE_DISABLE_COMPILE_CACHE"];
+      const child = spawnSync(process.execPath, ["--input-type=module", "-e", `const { enableSharedCompileCache } = await import(${JSON.stringify(owner)}); enableSharedCompileCache(${policy});`], { env: environment, encoding: "utf8" });
+      assert.equal(child.status, 0, child.stderr);
+      return child;
+    } finally {
+      if (typeof restore === "function") restore();
+    }
+  });
   const bounded = run(JSON.stringify(POLICY));
   assert.equal(bounded.stdout, "", "nothing on stdout: a runner reads its stdout as data");
   const unbounded = run("undefined");
   assert.equal(unbounded.stdout, "");
   assert.ok(unbounded.stderr.includes("the shared V8 compile cache is NOT bounded"), unbounded.stderr);
   // A version folder this user cannot read: the prune's walk fails, and the enabler SAYS so.
+  let failedCacheHome: string | undefined;
   const failed = run(JSON.stringify(POLICY), (cacheHome) => {
+    failedCacheHome = cacheHome;
     const unreadable = join(cacheHome, "bridlewise", "v8-compile-cache", "v0-unreadable");
     mkdirSync(unreadable, { recursive: true });
+    const originalMode = statSync(unreadable).mode & 0o777;
     chmodSync(unreadable, 0o000);
+    return () => chmodSync(unreadable, originalMode);
   });
   assert.equal(failed.stdout, "");
   assert.ok(failed.stderr.includes("PRUNE FAILED, the cache is NOT bounded this time"), failed.stderr);
+  assert.ok(failedCacheHome !== undefined);
+  assert.equal(existsSync(failedCacheHome), false, "ordinary temporary cleanup removes the permission-restored fixture");
 });
 
 test("compile-cache bound: the prune stamp is ONE typed record — written by its one writer, read back field by field — and a malformed stamp is a typed refusal, never a substring guess", () => {
