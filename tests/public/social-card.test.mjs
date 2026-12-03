@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 
 import { JSDOM } from "jsdom";
+import { SOCIAL_CARD } from "../../engine/scripts/brand/render.ts";
 import { readClaims } from "../../engine/scripts/brand/claims.ts";
 import { readWords } from "../../engine/scripts/brand/words.ts";
 import { buildStatus } from "../../scripts/floor/status.mjs";
@@ -73,9 +74,16 @@ test("brand build publishes the same judged claims and commit on the social card
       `${words.status} ${words.license}.`,
     ].join(" ");
     const preview = readFileSync(join(site, "_includes/social-preview.html"), "utf8");
-    const captured = /\{% capture share_alt %\}([\s\S]*?)\{% endcapture %\}/u.exec(preview);
-    assert.ok(captured, "the default image has a text alternative");
-    assert.equal(JSDOM.fragment(captured[1]).textContent, expectedAlt);
+    const metadata = JSDOM.fragment(preview);
+    const fallback = [
+      "{% else %}",
+      `{% assign share_image = '/${SOCIAL_CARD.files.logbook}' %}{% capture share_alt %}${expectedAlt}{% endcapture %}`,
+      "{% endif %}",
+    ].join("\n");
+    assert.ok(metadata.textContent.includes(fallback), "the default image captures the complete judged text alternative");
+    for (const selector of ['meta[property="og:image:alt"]', 'meta[name="twitter:image:alt"]']) {
+      assert.equal(metadata.querySelector(selector)?.getAttribute("content"), "{{ share_alt }}");
+    }
     for (const verdict of ["designed", "not-claimed"]) {
       const label = card.querySelector(`dd[data-verdict="${verdict}"]`).previousElementSibling.textContent;
       for (const cell of ledger.querySelectorAll(`tr[data-verdict="${verdict}"] td:last-child`)) assert.equal(cell.textContent, label);
