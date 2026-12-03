@@ -87,7 +87,7 @@ export type LandingFailure =
  */
 const LANDING_GIT_OPERATIONS = deepFreeze({
   reconcile: ["ls-remote (the hold)", "fetch (the hold)", "ls-remote (the tips)", "fetch (the tips)", "merge-base (behind)", "merge-base (ahead)", "merge-base (the source)"],
-  sweep: ["worktree list", "worktree remove", "worktree prune"],
+  sweep: ["worktree list", "worktree remove"],
   candidate: ["worktree add --detach", "merge-base --is-ancestor", "merge -s ours", "read-tree -u --reset", "add -A + write-tree"],
   settle: ["add -A + write-tree (before converge)", "ls-files (before converge)", "add -A + write-tree (after converge)", "diff (regenerated)", "add -A + write-tree (after verify)"],
   perConvergePass: ["add -A + write-tree", "ls-files"],
@@ -519,8 +519,7 @@ export function pushToRemote(git: WorktreeGitPort, repoRoot: string, remote: str
  * Removes the candidates under `directory` — this repository's worktrees
  * whose folder sits directly in it and whose name `isCandidate` accepts —
  * keeping the newest when `keepNewest` (a failed candidate kept for
- * inspection), then prunes git's worktree records. Answers the removed paths.
- * Nothing else is touched.
+ * inspection). Only the selected registrations are removed. Answers their paths.
  */
 export function sweepCandidates(git: WorktreeGitPort, repoRoot: string, directory: string, isCandidate: (name: string) => boolean, keepNewest: boolean, timeoutMs: number): readonly string[] {
   // git records a worktree's real path: compare against both spellings of the folder.
@@ -534,6 +533,5 @@ export function sweepCandidates(git: WorktreeGitPort, repoRoot: string, director
     removeGateLogs(path);
     git.worktreeRemove({ repoRoot, worktreePath: path, force: true, timeoutMs });
   }
-  git.worktreePrune(repoRoot, timeoutMs);
   return deepFreeze(removed);
 }
