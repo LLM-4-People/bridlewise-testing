@@ -167,6 +167,8 @@ export type SupervisedCommandOptions = Readonly<{
    * sink receives it (the supervisor passes fd 4 through as the command's fd 3).
    */
   onResult?: (chunk: Buffer) => void;
+  /** Passive native-issued full identity, before any result-channel facts are trusted. */
+  onAnnouncement?: (identity: ProcessIdentity) => unknown;
   /** Aborting it stops the command and every descendant (the supervisor's SIGTERM path). */
   stop?: AbortSignal;
   /** Stops the run when THIS process receives SIGINT, SIGTERM or SIGHUP (an operator's Ctrl-C takes every descendant down too). */
@@ -199,6 +201,8 @@ export type SupervisedCommand = Readonly<{
  * the kill grace).
  */
 export function superviseCommand(options: SupervisedCommandOptions): Promise<SupervisedCommand> {
+  const onAnnouncement = options.onAnnouncement;
+  const observeAnnouncement = onAnnouncement === undefined ? undefined : guarded("process.supervised-run.announcement", onAnnouncement);
   const killGraceMs = options.killGraceMs;
   const passFd = options.onResult !== undefined;
   const args = supervisorArguments(options.hardCeilingMs, killGraceMs, options.command, options.args, passFd);
@@ -235,8 +239,11 @@ export function superviseCommand(options: SupervisedCommandOptions): Promise<Sup
   (child.stdio[3] as Readable).on("data", guarded("process.supervised-run.receipt", (chunk: Buffer) => {
     receipt.push(chunk);
     if (announced) return;
+    const identity = readSupervisorReceipt(Buffer.concat(receipt).toString("utf8")).announcedCommand;
+    if (identity === undefined || identity.startTime === null) return;
     announced = true;
     if (stopPending) child.kill("SIGTERM");
+    observeAnnouncement?.(identity);
   }));
   child.stdout!.on("data", guarded("process.supervised-run.stdout", (chunk: Buffer) => { lastOutputAt = Date.now(); options.onStdout(chunk); }));
   child.stderr!.on("data", guarded("process.supervised-run.stderr", (chunk: Buffer) => { lastOutputAt = Date.now(); options.onStderr(chunk); }));

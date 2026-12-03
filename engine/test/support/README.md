@@ -43,6 +43,7 @@ The `engine/test/support/` folder of the development surface.
 - `planned-node-test-evidence.ts` — the `planned-node-test-evidence` module.
 - `planned-node-test-runtime-environments.ts` — the `planned-node-test-runtime-environments` module.
 - `planned-node-test-source-authority.ts` — the `planned-node-test-source-authority` module.
+- `projector-memory-run.ts` — shared parent supervision and cgroup observations for the projector memory fixture, plus its non-allocating observation control. Preserves native endings and explicit missing counters; uses canonical admission and cleanup.
 - `refused-alias-probe.ts` — measures whether a bind-mount alias of a refused folder reaches the compiler floor (the identity check), in a private mount namespace.
 - `repository-local-temporary-worker.ts` — the `repository-local-temporary-worker` module.
 - `repository-local-temporary.ts` — repository-local test fixtures and working copies (`createRepositoryLocalTemporaryDirectory`, `createRepositoryWorkingCopy`) under ONE owned root per process (`owner-<pid>-<start>-<nonce>`: created through `createOwnedTemporaryDirectory`, so a root a killed process left is swept by the next creation; removed at exit).

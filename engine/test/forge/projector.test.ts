@@ -15,7 +15,7 @@
  *   V-28 a field GitHub silently drops is `projection_unverified`, never a success.
  */
 import assert from "node:assert/strict";
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -40,6 +40,7 @@ import { DEFAULT_SELF_PROTECTION_CONFIG, parseSelfProtectionConfig } from "../..
 import { emptyKeepOutFacts } from "../support/keep-out-facts.ts";
 import { requireHost } from "../support/host-requirement.ts";
 import { createTempDir } from "../support/temp-dir.ts";
+import { runProjectorMemoryCase, runProjectorMemoryObservationControl } from "../support/projector-memory-run.ts";
 import { testGitIdentityEnvironment } from "../support/test-git-identity.ts";
 import { configuredRepositoryIdentity } from "../../src/workflow/forge/repository-identity.ts";
 import { memoryStore } from "./projection-store.ts";
@@ -87,7 +88,15 @@ test("D is the tracker's issues and labels, with permalinks at S and the project
   assert.notEqual(computeProjection(input(INPUT.items, "f".repeat(40)), CONFINEMENT).digest, digest);
 });
 
-test("memory is the admitted run's cgroup cap (the one memory-bounds owner): a program allocating three times its run's memory.max, read from the run's own cgroup, is refused typed projection_memory_exhausted", () => {
+test("projector memory observations retain an owned one-percent run and its natural-exit facts", async () => {
+  const directory = createTempDir("projector-memory-observer-");
+  const ran = await runProjectorMemoryObservationControl({ engineRoot: ENGINE_ROOT, evidenceDirectory: directory });
+  assert.equal(ran.status, 0, JSON.stringify(ran.parentObservation));
+  assert.equal(ran.parentObservation.native.noOwnedChildren, true);
+  assert.ok(ran.parentObservation.postExit);
+});
+
+test("memory is the admitted run's cgroup cap (the one memory-bounds owner): a program allocating three times its run's memory.max, read from the run's own cgroup, is refused typed projection_memory_exhausted", async () => {
   requireHost(resolveGuardianBinaryPath(ENGINE_ROOT) !== undefined, "the built guardian (make -C engine/guardian all)");
   // Runs of this test's own registry, admitted at 1% of the host's memory with no swap, in a child process (admission moves its process into the run's scope).
   const directory = createTempDir("projector-memory-");
@@ -110,8 +119,8 @@ test("memory is the admitted run's cgroup cap (the one memory-bounds owner): a p
     `try { confinedCall(module, String(3 * max), confinement); ending = "ANSWERED"; } catch (error) { ending = \`REFUSED \${error.code}\`; }`,
     `process.stdout.write(\`\${ending} scope=\${scope} max=\${max}\\n\`);`,
   ].join("\n"));
-  const ran = spawnSync(process.execPath, ["--experimental-strip-types", script], { cwd: ENGINE_ROOT, encoding: "utf8", env: process.env });
-  assert.equal(ran.status, 0, ran.stderr);
+  const ran = await runProjectorMemoryCase({ engineRoot: ENGINE_ROOT, script, evidenceDirectory: directory });
+  assert.equal(ran.status, 0, JSON.stringify({ status: ran.status, signal: ran.signal, error: ran.error === undefined ? null : { message: ran.error.message, code: (ran.error as NodeJS.ErrnoException).code }, stdout: ran.stdout, stderr: ran.stderr, parentObservation: ran.parentObservation }));
   // No swap under the cap: three times memory.max cannot be held, so the kernel ends the program and the admission owner refuses the run, typed.
   assert.match(ran.stdout, /^REFUSED projection_memory_exhausted scope=\/\S+\/bridlewise-run-[0-9a-f-]+\.scope max=[1-9]\d*$/mu, `${ran.stdout} ${ran.stderr}`);
 });

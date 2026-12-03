@@ -17,12 +17,13 @@
  * Never read here: another process's ENVIRONMENT. It holds that process's
  * secrets, and no yes/no question this repository asks needs it.
  */
-import { readdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, readlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { SecurityError } from "../kernel/errors.ts";
 import { ROOT_POLICY } from "../kernel/root-policy.ts";
 import { debugLog } from "../shared/debug/debug-system.ts";
+import { sameIdentity } from "../shared/identity.ts";
 
 const PROCFS = ROOT_POLICY.filesystemInfrastructure.procfsRoot;
 /** The suffix procfs appends to a link whose target was unlinked. */
@@ -51,8 +52,100 @@ export function procfsDocument(...segments: readonly string[]): string | undefin
 }
 
 /** THIS process's cgroup v2 path (the unified `0::` line of `/proc/self/cgroup`), or `undefined` when it cannot be read. */
+function cgroupPathIn(document: string | undefined): string | undefined {
+  return document?.split("\n").find((line) => line.startsWith("0::"))?.slice(3);
+}
 export function ownCgroupPath(): string | undefined {
-  return procfsDocument("self", "cgroup")?.split("\n").find((line) => line.startsWith("0::"))?.slice(3);
+  return cgroupPathIn(procfsDocument("self", "cgroup"));
+}
+
+const CGROUP_ROOT = "/sys/fs/cgroup";
+
+/** New observation authority requires a known-equal current start time; generic unreadable liveness is not authority. */
+function freshOwnProcessIdentity(identity: ProcessIdentity): boolean {
+  return identity.startTime !== null && startTimeOf(identity.pid) === identity.startTime && processUid(identity.pid) === process.getuid?.() && isProcessAlive(identity.pid);
+}
+
+/** A live same-user process's actual kernel cgroup, bound before and after by its full identity. */
+export function processCgroupPath(identity: ProcessIdentity): string | undefined {
+  if (!freshOwnProcessIdentity(identity)) return undefined;
+  const scope = cgroupPathIn(procfsDocument(String(identity.pid), "cgroup"));
+  return freshOwnProcessIdentity(identity) ? scope : undefined;
+}
+
+export type CgroupFileObservation = Readonly<{ status: "ok"; value: string }> | Readonly<{ status: "unavailable"; code: string }>;
+export type OwnedCgroupObservation = Readonly<{
+  scope: string;
+  ancestorDepth: number;
+  sourceProcessIdentity: ProcessIdentity;
+  directoryIdentity: Readonly<{ device: string; inode: string }>;
+  readFile: (name: string, maximumBytes: number) => CgroupFileObservation;
+  close: () => void;
+}>;
+
+/** Bounded kernel text: a total output ceiling is not a single syscall/allocation size. */
+function boundedKernelText(path: string, maximumBytes: number, readChunkBytes = maximumBytes): CgroupFileObservation {
+  if (!Number.isSafeInteger(maximumBytes) || maximumBytes < 1 || !Number.isSafeInteger(readChunkBytes) || readChunkBytes < 1) throw new SecurityError("a kernel observation needs positive byte and chunk budgets", "cgroup_observation_budget_invalid");
+  const limit = Math.min(maximumBytes, ROOT_POLICY.receipts.immutableExecution.maximumBytes);
+  const chunkBytes = Math.min(readChunkBytes, limit + 1);
+  let descriptor: number | undefined;
+  let requestedBytes = 0;
+  let used = 0;
+  try {
+    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const chunk = Buffer.alloc(chunkBytes);
+    const chunks: Buffer[] = [];
+    while (used <= limit) {
+      requestedBytes = Math.min(chunk.length, limit + 1 - used);
+      const count = readSync(descriptor, chunk, 0, requestedBytes, null);
+      if (count === 0) break;
+      used += count;
+      if (used > limit) return Object.freeze({ status: "unavailable", code: "kernel_observation_output_exceeded" });
+      chunks.push(Buffer.from(chunk.subarray(0, count)));
+    }
+    return Object.freeze({ status: "ok", value: Buffer.concat(chunks, used).toString("utf8").trim() });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENODEV" || code === "ESTALE" || code === "EACCES" || code === "EPERM" || code === "ESRCH") return Object.freeze({ status: "unavailable", code });
+    throw error;
+  } finally { if (descriptor !== undefined) closeSync(descriptor); }
+}
+
+/**
+ * Read-only observation of a group a live owned descendant actually occupies.
+ * The held directory remains the same observation after that process migrates;
+ * it grants no write/migration descriptor and cannot preserve a collected group.
+ */
+export function openOwnedCgroupObservation(owned: OwnedProcess, ancestorDepth = 0): OwnedCgroupObservation {
+  if (!OWNED.has(owned) || !freshOwnProcessIdentity(owned) || (owned.pid !== process.pid && !ancestorsOf(owned.pid).includes(process.pid))) {
+    throw new TerminationNotOwned("a cgroup observation needs a live full-identity process owned by this run");
+  }
+  const processScope = processCgroupPath(owned);
+  if (processScope === undefined || !processScope.startsWith("/") || processScope.split("/").some((part) => part === "." || part === "..")) throw new SecurityError("the owned process's cgroup path is unavailable", "cgroup_process_unavailable");
+  const components = processScope.split("/").filter((part) => part.length > 0);
+  if (!Number.isSafeInteger(ancestorDepth) || ancestorDepth < 0 || ancestorDepth > components.length) throw new SecurityError("a cgroup observation needs an actual ancestor depth", "cgroup_ancestor_unavailable");
+  const scope = ancestorDepth === 0 ? processScope : `/${components.slice(0, components.length - ancestorDepth).join("/")}`;
+  const path = scope === "/" ? CGROUP_ROOT : `${CGROUP_ROOT}${scope}`;
+  const before = lstatSync(path, { bigint: true });
+  if (!before.isDirectory() || before.isSymbolicLink()) throw new SecurityError("the observed cgroup is not a plain directory", "cgroup_directory_changed");
+  const descriptor = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const identity = fstatSync(descriptor, { bigint: true });
+    if (!sameIdentity(before, identity) || processCgroupPath(owned) !== processScope || (owned.pid !== process.pid && !ancestorsOf(owned.pid).includes(process.pid))) throw new SecurityError("the owned process or directory changed during observation acquisition", "cgroup_directory_changed");
+    let closed = false;
+    return Object.freeze({
+      scope,
+      ancestorDepth,
+      sourceProcessIdentity: Object.freeze({ pid: owned.pid, startTime: owned.startTime }),
+      directoryIdentity: Object.freeze({ device: String(identity.dev), inode: String(identity.ino) }),
+      readFile: (name: string, maximumBytes: number): CgroupFileObservation => {
+        if (closed) throw new SecurityError("the cgroup observation is closed", "cgroup_observation_closed");
+        if (name.length === 0 || name === "." || name === ".." || name.includes("/") || name.includes("\0")) throw new SecurityError("a cgroup observation reads one interface basename", "cgroup_interface_invalid");
+        return boundedKernelText(join(procfsPath("self", "fd", String(descriptor)), name), maximumBytes);
+      },
+      close: (): void => { if (!closed) { closed = true; closeSync(descriptor); } },
+    });
+  } catch (error) { closeSync(descriptor); throw error; }
 }
 
 /**
@@ -65,7 +158,7 @@ export function ownCgroupFile(name: string): string | undefined {
   const path = ownCgroupPath();
   if (path === undefined) return undefined;
   try {
-    return readFileSync(`/sys/fs/cgroup${path}/${name}`, "utf8").trim();
+    return readFileSync(`${CGROUP_ROOT}${path}/${name}`, "utf8").trim();
   } catch (error) {
     // Absent is an answer (the caller refuses on it); any other failure is loud.
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
