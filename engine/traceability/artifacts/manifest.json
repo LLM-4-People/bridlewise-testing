@@ -362,6 +362,7 @@
   {"path":"verification/benchmarks/opencode-history/root-runner.ts"},
   {"path":"verification/benchmarks/opencode-history/scope-guard.test.ts"},
   {"path":"verification/benchmarks/opencode-history/scope-guard.ts"},
+  {"path":"verification/benchmarks/opencode-history/synthetic-fixture.ts"},
   {"path":"verification/benchmarks/opencode-history/synthetic-manifest.ts"},
   {"path":"verification/benchmarks/quality-packs/README.md"},
   {"integrity":{"byteLength":26257,"sha256":"d7bba9840b53723246b6ea5dab7be925f01be9ff9e495645d661851ba0ffbdce"},"origin":{"configuration":"exact-byte-preservation-with-explicit-exclusions","kind":"governed-scratch-intake-byte-preservation","license":"project-internal-research-no-external-redistribution-license-asserted","producingModel":"not-applicable-mechanical-byte-copy","producingTool":"repository-admission-copy","toolVersion":"artifact-admission/v1"},"path":"verification/benchmarks/quality-packs/bug-zoo.catalog.json"},

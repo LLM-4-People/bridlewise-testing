@@ -10,6 +10,12 @@ segments use a deterministic ASCII-only name policy and reject dot/dotdot,
 duplicate separators, trailing ambiguity, Unicode, and confusable spellings.
 The root-runner request is duplicate-key checked and has a closed field set.
 
+The tests allocate private, process-owned sandboxes in the user cache. Set
+`BRIDLEWISE_SYNTHETIC_FIXTURE_ROOT` to use a different private fixture home.
+The allocator checks the selected location before creating any directory and
+sweeps abandoned sandboxes from earlier test processes in that home. `TMPDIR`
+continues to control the test runner's other temporary files.
+
 The boundary deliberately cannot claim real-history readiness. Its receipt
 always reports `realHistoryReady: false` and `sec001Open: true`. A separate,
 independently reviewed privileged runner must establish the read-only mount,
