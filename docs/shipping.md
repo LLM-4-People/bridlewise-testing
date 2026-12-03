@@ -136,7 +136,7 @@ The launcher runs the TypeScript CLI with Node 24's type stripping. There is no 
 
 ## Rollback
 
-To roll back locally, check out a previously verified product tag. The published tags are protected against deletion. Maintainers can publish a correction under a new tag. Before upgrading, back up the database and its keys and verify that both can be restored.
+To restore an earlier source version, check out the tag for a release you have verified. Reinstall its dependencies and rebuild before running it. The published tags are protected against deletion. Maintainers can publish a correction under a new tag. Before upgrading, back up the database and its keys and verify that both can be restored.
 
 ```bash
 # Stop the server first.
