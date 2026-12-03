@@ -1021,9 +1021,10 @@ function toolSearchSymbols(ctx: ToolExecutionContext, args: Readonly<Record<stri
 function toolFindReuse(ctx: ToolExecutionContext, args: Readonly<Record<string, unknown>>): ToolCallResult {
   const query = requireStringArg(args, "query");
   if (query === null) return { success: false, output: "Error: 'query' is required." };
+  const signature = typeof args.signature === "string" ? args.signature : undefined;
   const limit = Math.min(typeof args.limit === "number" && Number.isInteger(args.limit) && args.limit > 0 ? args.limit : getIntelligenceSearchDefaultLimit(), getIntelligenceSearchMaxLimit());
   try {
-    const results = intel().findReuse(ctx.projectRoot, query, limit);
+    const results = intel().findReuse(ctx.projectRoot, query, limit, undefined, signature);
     return { success: true, output: JSON.stringify(results) };
   } catch (err) {
     return { success: false, output: `Error: ${err instanceof Error ? err.message : String(err)}` };

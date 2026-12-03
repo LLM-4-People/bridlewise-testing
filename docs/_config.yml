@@ -25,7 +25,13 @@ defaults:
       type: pages
     values:
       layout: default
-      image: /assets/social-preview.png
+
+  # Text endpoints need Liquid rendering without the HTML page layout.
+  - scope:
+      path: "{**/*,**/.*/**/*}.[tT][xX][tT]"
+      type: pages
+    values:
+      layout: none
 
 include:
   - .well-known
