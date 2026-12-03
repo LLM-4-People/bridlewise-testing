@@ -2,13 +2,15 @@
 layout: default
 page_class: floor
 title: "Promotion contract"
-description: "How the product branch is computed from main: the projection boundary, the overlay, deterministic gates, manual decisions, and release step."
+description: "How the private product branch is computed from main: the projection boundary, the overlay, deterministic gates, manual decisions, and release step."
 permalink: /floor/promotion/
 ---
 
 # Promotion contract
 
-This is the contract between `main` and the `product` branch of the one repository. `main` holds the source, tests, and evidence. `product` receives the projection. A change reaches the product branch through that projection, not a merge. The source tree is `main`. The target tree is built from a declared profile. The same profile and the same gate run for every promotion, and a refusal stops publication.
+The private promotion profile reads the `main` ref and builds the tree for its `product` ref. The same profile and gate run for each promotion. A refusal stops publication.
+
+The public repositories each use `main`. Submit changes and tests in [development]({{ site.repository_url }}). Clone the preview or download tagged [releases]({{ site.product_repository_url }}/releases) from the [product repository]({{ site.product_repository_url }}).
 
 <div class="callout-warning" role="note">
 <p>This contract governs a developer preview. It does not make the preview production-ready, audited, or safe for sensitive code. The product branch is still pre-admission.</p>
@@ -24,9 +26,9 @@ The profile is [`promotion/main-to-product.json`](../../promotion/main-to-produc
 |---|---|---|
 | `source.ref` | `refs/heads/main` | The commit being carried |
 | `target.ref` | `refs/heads/product` | The branch that receives the projection |
-| `remote` | `origin` | Where both refs are published: this repository |
-| `trigger` | `manual` | No local hook starts it; the trusted publish workflow will promote after each land (pending: the publisher, lane GH-5; until it lands nothing promotes) |
-| `boundary.overlay` | `{ folder: product-only/, kinds: [*.md] }` | The product-only files (its `README.md`): each ships at its path without the prefix, and only the declared kinds may |
+| `remote` | `origin` | The configured remote for both private projection refs |
+| `trigger` | `manual` | A maintainer invokes this profile explicitly |
+| `boundary.overlay` | `product-only/` with `*.md` and `*.txt` | The projection places `README.md` and `TREE-KIND.txt` at the target root. |
 | `transforms` (makefile) | `Makefile`, targets `install typecheck build guardian dev status stop clean` | The product's `Makefile` is derived from `main`'s: the kept rules verbatim, the others (tests, guards, secret checks) dropped. It has one source |
 | `safety.maxDeletedFraction` | `0.1` | The largest share of the target a projection may delete before it refuses |
 
@@ -68,7 +70,7 @@ The candidate is kept on a failed gate so the output can be read. An integrity r
 
 ## What is automated
 
-A reference-transaction hook watches the source ref. When the profile's trigger is `on-source-publish` and the source ref moves, the hook starts an unattended promotion in the background. The hook does not trigger on the promoter's own fetch or push.
+The promoter also supports a reference-transaction hook. When a profile's trigger is `on-source-publish` and the source ref moves, the hook starts an unattended promotion in the background. The hook does not trigger on the promoter's own fetch or push.
 
 The unattended run performs the projection, the gate, the commit, the atomic push, and the target checkout fast-forward. It takes no overrides. A locked or held state, or a target checkout with overlapping edits, is reported as a not-now answer; the next run resumes from the refs. A published commit is never rebuilt.
 
@@ -96,7 +98,7 @@ The product release workflow calls a reusable floor gate pinned by commit. The g
 2. **Fix the owner.** Change the module that owns the behavior. Do not add a retry, fallback, or special case that hides the failure.
 3. **Add prevention.** Add a test or guard that protects the class of failure, not only the example. A guard states its class, plant, driven behavior, and liveness check.
 4. **Run the focused checks.** Run the test file, then the domain suite, then the typechecks and secret scan that cover the change. Run the full suite when its prerequisites exist.
-5. **Commit on `testing`.** Push the source commit. The source CI runs; the reference hook may start a promotion.
+5. **Land the source change.** Submit a pull request to the development repository’s `main` branch. The source CI checks it. A maintainer starts the private projection from the selected source commit.
 6. **Project and gate.** The promoter reads the profile from the source commit, computes the candidate, and runs setup, converge, and verify. A refusal publishes nothing.
 7. **Commit and publish.** One promotion commit records the profile blob, the source commit, the receipt, and any accepted target edits. One atomic push publishes the commit and receipt. The target checkout fast-forwards.
 8. **Release.** A maintainer tags the product repository. The release workflow builds the published assets and checksums. The notes repeat the preview warning.
