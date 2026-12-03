@@ -115,12 +115,27 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - name: Check out the exact commit
+      - name: Check out the protected base or dispatched commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
           fetch-depth: 1
+
+      - name: Fetch the tested tree
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          SERVER: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          git fetch --no-tags --depth=1 "$SERVER/$REPOSITORY" "$GITHUB_SHA"
+          checker=engine/scripts/verification/writing-sources.ts
+          git cat-file -e "$GITHUB_SHA:$checker"
+          git cat-file -e "$GITHUB_SHA:shared/writing/style.json"
+          if ! git cat-file -e "HEAD:$checker" 2>/dev/null; then
+            # The initial protected base predates the checker.
+            git switch --quiet --detach "$GITHUB_SHA"
+          fi
 
       - name: Set up Node 24
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
@@ -135,6 +150,40 @@ jobs:
         run: npm ci --no-audit --no-fund
 
       - name: Set up the engine
+        uses: ./.github/actions/engine-setup
+        with:
+          ignore-scripts: "false"
+
+      - name: Check writing in changed source
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        id: writing
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          node engine/scripts/verification/writing-sources.ts --range "$BASE..$GITHUB_SHA"
+          if [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
+            if ! git diff --quiet HEAD "$GITHUB_SHA" -- .nvmrc .npmrc package.json package-lock.json engine/.npmrc engine/package.json engine/package-lock.json engine/bridlewise.config.json .github/actions/engine-setup; then
+              echo "install=true" >> "$GITHUB_OUTPUT"
+            fi
+            git switch --quiet --detach "$GITHUB_SHA"
+          fi
+
+      - name: Set up the candidate toolchain when its inputs changed
+        if: steps.writing.outputs.install == 'true'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            engine/package-lock.json
+
+      - name: Install changed candidate dependencies
+        if: steps.writing.outputs.install == 'true'
+        run: npm ci --no-audit --no-fund
+
+      - name: Set up the changed candidate engine
+        if: steps.writing.outputs.install == 'true'
         uses: ./.github/actions/engine-setup
         with:
           ignore-scripts: "false"
@@ -160,10 +209,7 @@ jobs:
         working-directory: engine
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-          SERVER: ${{ github.server_url }}
-          REPOSITORY: ${{ github.repository }}
         run: |
-          git fetch --no-tags --depth=1 "$SERVER/$REPOSITORY" "$BASE"
           node scripts/verification/ratchet-baselines.ts --check --grown-since "$BASE"
 
       # Tracked AND untracked: a generator that writes a new file nobody
