@@ -1,3 +1,4 @@
+import samples from "./markup-samples.json" with { type: "json" };
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { writingFindings } from '../../../scripts/verification/writing-sources.ts';
@@ -65,7 +66,7 @@ test('standalone SVG titles, descriptions and text runs keep their physical sour
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<svg xmlns="http://www.w3.org/2000/svg" aria-labelledby="system-title system-desc">',
     '<title id="system-title">System Overview</title>',
-    '<desc id="system-desc">Use the cockpit &#x2014; locally.</desc>',
+    samples.svg.descriptionElement,
     '<g aria-label="Start Here">',
     '<text>Open <tspan>',
     'The App</tspan></text>',

@@ -6,7 +6,7 @@ import { commitTreeReader, resolveRevision, type GitRepository } from "../../src
 import { configuredGitRepository } from "../../src/git/worktree-port.ts";
 import { InputError } from "../../src/kernel/errors.ts";
 import { ROOT_POLICY } from "../../src/kernel/root-policy.ts";
-import { isEntryPoint } from "../../src/runtime/cli-debug.ts";
+import { bootstrapProcess, isEntryPoint } from "../../src/runtime/cli-debug.ts";
 import { changedFiles, type ChangedFile } from "./added-content.ts";
 import { isSourceDirectoryReadme } from "./slice-projection-paths.ts";
 import { isOtherWritingPath, otherWritingSpans } from "./writing-other.ts";
@@ -132,6 +132,7 @@ async function main(): Promise<void> {
 }
 
 if (isEntryPoint(import.meta.url)) {
+  bootstrapProcess({ role: "cli" });
   try {
     await main();
   } catch (error) {

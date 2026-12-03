@@ -4,6 +4,12 @@ import { dataWritingSpans, yamlWritingSpans } from "../../../scripts/verificatio
 
 const compact = (spans: ReturnType<typeof dataWritingSpans>) => spans.map(({ line, text, kind }) => ({ line, text: text.trim(), kind }));
 
+test("Structured metadata preserves embedded elements and reads ordinary comparisons", () => {
+  const fields = { title: "<strong>Sample title</strong>", description: "Keep the count < 10." };
+  const spans = dataWritingSpans("docs/page.json", JSON.stringify(fields));
+  assert.deepEqual(compact(spans), [{ line: 1, text: fields.description, kind: "prose" }]);
+});
+
 test("writing data: JSON uses value positions and keeps duplicate authored occurrences", () => {
   const source = '{\n  "title":\n    "First Heading",\n  "description": "One value",\n  "title": "Second Heading"\n}';
   assert.deepEqual(compact(dataWritingSpans("docs/tool.json", source)), [

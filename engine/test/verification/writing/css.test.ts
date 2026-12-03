@@ -1,3 +1,4 @@
+import samples from "./markup-samples.json" with { type: "json" };
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -43,10 +44,10 @@ test("only generated content strings become labels, never tokens, selectors or f
 });
 
 test("CSS string decoding preserves visible escapes and literal HTML entity spellings", () => {
-  const spans = cssWritingSpans("labels.css", String.raw`.notice::before { content: "Wait\2014 proceed" "&mdash;"; }`);
+  const spans = cssWritingSpans("labels.css", samples.css.escapedContent);
   assert.deepEqual(spans.map((span) => [span.text, span.kind, span.decoded]), [
     ["Wait—proceed", "label", true],
-    ["&mdash;", "label", true],
+    [samples.css.namedDash, "label", true],
   ]);
 });
 
@@ -274,7 +275,7 @@ test("decoded HTML style-attribute newlines use the provided original-source lin
     const spans = cssWritingSpans("Example.html", sample.text, { context: "declarationList", lineAt: () => 1 });
     assert.ok(spans.every((span) => span.line === 1));
     assert.deepEqual(findingsForSpans(spans, matcher, new Set([1])), sample.expected);
-    const source = `<span style="${sample.text.replaceAll("\n", "&#10;")}"></span>`;
+    const source = `<span style="${sample.text.replaceAll("\n", samples.html.encodedLineFeed)}"></span>`;
     const embedded = htmlWritingSpans("Example.html", source);
     assert.ok(embedded.every((span) => span.line === 1));
     assert.deepEqual(findingsForSpans(embedded, matcher, new Set([1])), sample.expected);

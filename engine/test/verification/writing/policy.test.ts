@@ -1,3 +1,4 @@
+import samples from "./markup-samples.json" with { type: "json" };
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -30,16 +31,19 @@ test("Inventory descriptions preserve literal examples and check authored prose"
     return lintAuthoredText(text, "markdown").map(finding => finding.rule);
   }
   assert.deepEqual(rules("- `agent-tools.test.ts` — the `agent-tools.test` module."), ["writing_em_dash", "writing_file_description"]);
+  for (const subject of ["src/workflow/plan.ts", "src\\workflow\\plan.ts"]) {
+    assert.deepEqual(judge({ line: 1, text: "the plan module.", kind: "file-description", subject }), ["writing_file_description"]);
+  }
   assert.deepEqual(rules("- `guide.ts` outputs `—`."), []);
   assert.deepEqual(rules("- `guide.ts` records state — including reasons."), ["writing_em_dash"]);
   assert.deepEqual(rules("- `guide.ts` documents behavior. It's important to note that this exists."), ["writing_formulaic_phrase"]);
 });
 
 test("Escaped punctuation is decoded once according to its source format", () => {
-  for (const text of ["Use — here.", "Use &mdash; here.", "Use &#8212; here.", "Use &#x2014; here."]) {
+  for (const text of ["Use — here.", samples.policy.named, samples.policy.decimal, samples.policy.hexadecimal]) {
     assert.deepEqual(judge({line: 1, kind: "prose", text}), ["writing_em_dash"]);
   }
-  assert.deepEqual(judge({line: 1, kind: "prose", text: "Print &mdash; here.", decoded: true}), []);
+  assert.deepEqual(judge({line: 1, kind: "prose", text: samples.policy.decodedText, decoded: true}), []);
 });
 
 test("Configured terms reach the same evaluator used for new publisher text", () => {

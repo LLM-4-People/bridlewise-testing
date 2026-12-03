@@ -11,6 +11,7 @@ external quotations and machine fields available to its own consumer.
 - `data.test.ts` checks which structured fields contain authored text and locates multiline values.
 - `html.test.ts` checks visible HTML text and accessible names.
 - `markdown.test.ts` checks text that crosses Markdown, HTML and front matter.
+- `markup-samples.json` holds the literal parser inputs and expected text for character reference tests.
 - `markup.test.ts` checks Markdown and the dispatch from document paths to source parsers.
 - `other.test.ts` checks authored comments in maintained scripts and native source.
 - `policy.test.ts` checks the shared rules, Git inputs and the diagnostic boundary.
