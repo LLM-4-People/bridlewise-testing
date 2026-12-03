@@ -1,74 +1,37 @@
 ---
 layout: default
-title: Open it in a Codespace
-description: The one-click GitHub Codespaces workspace for the Bridlewise developer preview, what it boots, and what it deliberately does not configure.
+title: Run Bridlewise in a codespace
+description: Open the public preview in GitHub Codespaces, start the cockpit, and run the public checks. You can also explore a recorded task in your browser.
 permalink: /codespaces/
 page_class: article
 ---
 
-<p class="eyebrow">GitHub-native workspace</p>
+# Run Bridlewise in a codespace
 
-# Open the cockpit in a Codespace
+To see what Bridlewise does before you set up a workspace, [explore the demo]({{ site.data.guided_demo.path | default: '/run/' | relative_url }}). You can follow an example task in your browser without a model key.
 
-The repository ships a dev container so the first run does not begin with a
-toolchain essay. One click gives you a Linux workspace with Node 24, the
-native build tools the guardian needs, both lockfiles installed, and ports
-`5173` (cockpit) and `5174` (loopback API) forwarded.
+[Open the public preview in GitHub Codespaces](https://codespaces.new/{{ site.product_repository }}?quickstart=1). Sign in to GitHub to create a codespace for the product repository’s default branch or resume a matching one.
 
-[Open in GitHub Codespaces](https://codespaces.new/{{ site.product_repository }}?quickstart=1)
+## What the container sets up
 
-The link opens a new Codespace from `main`. Codespaces is a GitHub-hosted
-development environment, not a hosted demo of Bridlewise. The cockpit still
-runs on loopback inside that workspace. Prompts and the repository context you
-send to a model provider leave the machine by design; the local server and the
-record stay on loopback. The container does not ship a provider credential.
-
-## What the container does
-
-- Boots `mcr.microsoft.com/devcontainers/typescript-node:5-24-trixie` with
-  `build-essential` for the guardian's C build.
-- Runs `npm ci`, `npm --prefix engine ci`, and tightens
-  `engine/bridlewise.config.json` to mode `600`.
-- Forwards `5173` and `5174`. The API is loopback-bound; the forwarded API
-  port is for the cockpit in the same workspace, not a public API.
-- Installs the Svelte, ESLint, and Prettier editor extensions.
+The Linux workspace includes Node.js and the C build tools for the guardian. Setup installs the dependencies from both lockfiles, restricts the engine configuration file to its owner, and installs the Svelte, ESLint, and Prettier editor extensions. It forwards port `5173` for the cockpit and port `5174` for the loopback API. Keep both ports private.
 
 ## First commands
 
+In the codespace terminal, check which capabilities are available, start the cockpit and API, and run the public tests:
+
 ```bash
-# the honest state of the harness
 ./bin/bridlewise.mjs preflight
-
-# start the cockpit and the loopback server
 node scripts/sd.mjs start
-
-# the public smoke suite (no corpus, no model key)
 npm run test:public
 ```
 
-Open the forwarded `5173` URL. If `preflight` refuses a capability, that is
-the product working: the refusal names the missing admission gate or adapter.
-Read [Run record]({{ '/run/' | relative_url }}) for what the cockpit records,
-and [Policy lab]({{ '/policy-lab/' | relative_url }}) for the governance posture
-the demo illustrates.
+Open port `5173` in the **Ports** panel to view the cockpit. If preflight reports a refusal, read the reason it gives. The [run record]({{ '/run/' | relative_url }}) shows how Bridlewise records tool calls. The [policy lab]({{ '/policy-lab/' | relative_url }}) lets you explore when it permits or refuses one.
 
-## What it does not configure
+The public tests run without the development corpus or a model key. To send a live prompt, follow the [local quickstart]({{ '/quickstart/' | relative_url }}) and connect your own model provider. The provider receives your prompt and the project context you send. Use a disposable copy of code you can share with that provider.
 
-- **No model credential.** A Codespace has no provider key. Use the fixture
-  path for a UI walkthrough, or configure a provider you are willing to use.
-- **No corpus.** The 4.1 GB development-floor corpus is not in this
-  repository. The public smoke suite does not need it; the full suite does.
-- **No production claim.** The container is a developer workspace for an
-  experimental preview, not a hardened deployment target. Do not point it at
-  sensitive, proprietary, or regulated code.
+## Stop or delete the workspace
 
-## Cost and lifecycle
+Run `node scripts/sd.mjs stop` to stop the cockpit and API. To stop using compute, stop the codespace from [your codespaces](https://github.com/codespaces). GitHub counts storage while the codespace exists, including when it is stopped. Save any files or run records you want to keep before deleting it. Usage counts toward the account that pays for the codespace. See [GitHub Codespaces billing](https://docs.github.com/en/billing/concepts/product-billing/github-codespaces).
 
-Codespaces consumes the included quota on your GitHub plan and stops when it
-is idle. A public repository does not make compute free. Delete the Codespace
-when you are done; the repository does not need a long-lived workspace.
-
-If the container cannot build the guardian on your architecture, use the
-[quickstart]({{ '/quickstart/' | relative_url }}) on a Linux host and open an
-issue with the exact failure. A dev container that hides a broken native build
-would be worse than no dev container.
+If the guardian fails to build, follow the [quickstart on a Linux host]({{ '/quickstart/' | relative_url }}) and include the exact error when reporting the issue.
