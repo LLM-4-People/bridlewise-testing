@@ -19,10 +19,12 @@ export type Words = Messaging & Readonly<{
   repositoryUrl: string;
   /** The site's root, with a trailing slash. */
   siteUrl: string;
+  /** The configured Pages URL for the preview site, when available. */
+  previewPagesUrl?: string;
 }>;
 
 /** The messaging source of the repository at `root`, with its addresses from the repository identity. */
 export function readWords(root: string): Words {
-  const coordinates = COORDINATES as Readonly<{ repositoryUrl: string; siteUrl: string }>;
-  return Object.freeze({ ...readMessaging(root), repositoryUrl: coordinates.repositoryUrl, siteUrl: coordinates.siteUrl });
+  const { repositoryUrl, siteUrl, previewPagesUrl } = COORDINATES as Readonly<{ repositoryUrl: string; siteUrl: string; previewPagesUrl: string }>;
+  return Object.freeze({ ...readMessaging(root), repositoryUrl, siteUrl, previewPagesUrl });
 }

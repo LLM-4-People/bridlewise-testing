@@ -1,8 +1,8 @@
 ---
 layout: default
 # BEGIN GENERATED: the site's title and description, from docs/brand/messaging.json (harness sync)
-title: "Bridlewise: Every claim comes with a receipt."
-description: "Where Bridlewise, a free, local-first cockpit for AI coding runs, is built and verified. Every public claim links to the check that backs it, and a claim whose check fails is retracted automatically. Developer preview: not production-ready, not for sensitive code."
+title: "Every claim comes with a receipt."
+description: "Where Bridlewise, a free, local-first cockpit for AI coding runs, is built and verified. Every public claim links to the check that backs it, and a claim whose check fails is retracted automatically. Developer preview: not production-ready, not for sensitive code. Follow a fix from its failing test to its passing check in the guided demo."
 # END GENERATED: the site's title and description
 permalink: /
 page_class: home
