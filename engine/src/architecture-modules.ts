@@ -164,6 +164,7 @@ export const ARCHITECTURE_MODULES: readonly ArchitectureModuleEntry[] = [
   { path: "scripts/verification/test-deletions.ts", executionBoundary: "composition-root", compositionRoot: true },
   { path: "scripts/verification/test-surface.ts", id: "test-surface-verification", owner: "verification", executionBoundary: "verification", responsibilities: ["canonical-qualified-test-surface-scope-and-disposition"] },
   { path: "scripts/verification/tsconfig-include-liveness.ts", executionBoundary: "composition-root", compositionRoot: true },
+  { path: "scripts/verification/writing-sources.ts", executionBoundary: "composition-root", compositionRoot: true },
   { path: "src/agents/agent-config.ts", id: "agents-agent-config", ports: {"requires":[],"provides":["agent-config"]} },
   { path: "src/agents/agent-runtime.ts", id: "agents-agent-runtime", executionBoundary: "effect-adapter", ports: {"requires":[],"provides":["agent-runtime"]}, effects: ["cryptography","process-control"] },
   { path: "src/agents/agent-state.ts", id: "agents-agent-state", ports: {"requires":[],"provides":["agent-state"]}, effects: ["cryptography"] },
