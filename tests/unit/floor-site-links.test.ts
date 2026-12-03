@@ -458,6 +458,35 @@ function snapshots(entries: Readonly<Record<string, Readonly<Record<string, stri
 }
 
 describe("E. the finish step: released snapshots merge whole, then the whole site is judged", () => {
+  test("published contributor, crawler and security text stays plain at the current site root", () => {
+    const pages = ["humans.txt", "robots.txt", "llms.txt", ".well-known/security.txt"];
+    const wrapped = Object.fromEntries(pages.map(name => [name, "<!doctype html>\n<html><body>Metadata</body></html>"]));
+    const wrappedSite = builtSite([], wrapped);
+    expect(() => finishSite({ site: wrappedSite, baseurl: "/bridlewise" })).toThrow(
+      pages.map(name => `text: ${name} was rendered as an HTML document`).join("\n  "),
+    );
+
+    const unresolved = builtSite([], {
+      "humans.txt": "Contact: {{ site.repository_url }}/support",
+      "robots.txt": "Sitemap: {{ site.url }}{{ site.baseurl }}/sitemap.xml",
+      ".well-known/security.txt": "Policy: https://example.invalid/{{ site.repository }}",
+    });
+    expect(() => finishSite({ site: unresolved, baseurl: "/bridlewise" })).toThrow([
+      "text: humans.txt has an unresolved site value in Contact",
+      "text: robots.txt has an unresolved site value in Sitemap",
+      "text: .well-known/security.txt has an unresolved site value in Policy",
+    ].join("\n  "));
+
+    const plain = builtSite([], {
+      "humans.txt": "Contact: https://example.invalid/support\nContact: `{{ site.repository_url }}` is a literal example.",
+      "robots.txt": "Sitemap: https://example.invalid/sitemap.xml",
+      "llms.txt": "<!doctype html>\n\nA literal declaration in a reading guide\n\n```html\n<!doctype html>\n```\n",
+      ".well-known/security.txt": "Contact: mailto:reports@example.invalid",
+      "v/0.1.0/robots.txt": "<html>A preserved release</html>",
+    });
+    expect(() => finishSite({ site: plain, baseurl: "/bridlewise" })).not.toThrow();
+  });
+
   test("every HTML file the built site serves carries the two policies first; any other output is refused", () => {
     const [origin, scoped] = sitePolicies("/bridlewise");
     const meta = (content: string): string => `<meta http-equiv="Content-Security-Policy" content="${content}">`;
