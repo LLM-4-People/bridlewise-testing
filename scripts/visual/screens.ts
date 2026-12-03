@@ -106,9 +106,17 @@ export async function settle(page: Page, origin: string, base: string, path: str
   await page.evaluate(async () => { await document.fonts.ready; });
 }
 
-async function picture(page: Page): Promise<Buffer> {
+async function picture(page: Page, shot: Shot, observation: "first head" | "second head" | "base", completedComparisons: number): Promise<Buffer> {
   const masks = page.locator(VOLATILE_SELECTORS.join(", "));
-  return page.screenshot({ fullPage: true, animations: "disabled", mask: [masks], maskColor: "#808080" });
+  try {
+    return await page.screenshot({ fullPage: true, animations: "disabled", mask: [masks], maskColor: "#808080" });
+  } catch (error) {
+    const { width, height } = shot.viewport;
+    console.error("Screenshot capture failed", JSON.stringify({
+      shot: shotName(shot), observation, viewport: { width, height }, completedComparisons,
+    }));
+    throw error;
+  }
 }
 
 /** Changed pixels between two PNGs, counted (and a diff painted) in the browser's canvas. */
@@ -175,13 +183,13 @@ export async function run(options: RunOptions): Promise<Readonly<{ comparisons: 
       const ctx = await context(browser, shot);
       const page = await ctx.newPage();
       await settle(page, head.origin, prefix, shot.page);
-      const first = await picture(page);
+      const first = await picture(page, shot, "first head", comparisons.length);
       await settle(page, head.origin, prefix, shot.page);
-      const second = await picture(page);
+      const second = await picture(page, shot, "second head", comparisons.length);
       let before: Buffer | null = null;
       try {
         await settle(page, base.origin, prefix, shot.page);
-        before = await picture(page);
+        before = await picture(page, shot, "base", comparisons.length);
       } catch (error) {
         if (!(error instanceof VisualRefusal && error.code === "visual_page_missing")) throw error;
       }
