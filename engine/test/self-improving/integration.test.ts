@@ -45,12 +45,14 @@ function buildLogForTask(taskId: number, numMistakes: number) {
 }
 
 const cleanSet: CleanOperation[] = [
+  // The first search for each distinct q<i> in a run succeeds and has no prior call.
+  { type: "redundant_call", cause: "first_query", wouldFail: false },
   { type: "command_failed", cause: "invalid_regex-clean", wouldFail: false },
   { type: "command_failed", cause: "missing_preimage-clean", wouldFail: false },
   { type: "command_failed", cause: "syntax_error-clean", wouldFail: false },
 ];
 
-test("integration: self-improving workflow — full loop, 5 tasks, decreasing mistakes", () => {
+test("integration: training replay covers failed and repeated calls across five simulated tasks", () => {
   const wf = new SelfImprovingWorkflow({
     minPatternFrequency: 2,
     minConfidence: 0.05,
@@ -58,9 +60,8 @@ test("integration: self-improving workflow — full loop, 5 tasks, decreasing mi
     maxRules: 500,
   });
 
-  // Simulate 5 tasks. Each task starts with N mistakes, but after the
-  // first task, the rule for "invalid_regex" is admitted and SUBSEQUENT
-  // tasks have fewer real mistakes (we simulate by reducing numMistakes).
+  // The fixture supplies decreasing mistake counts. Post-error rate measures
+  // coverage of those observations after each training replay.
   const mistakeCounts = [10, 8, 6, 4, 2];
   const postErrorRates: number[] = [];
   for (let t = 1; t <= 5; t++) {
@@ -71,12 +72,10 @@ test("integration: self-improving workflow — full loop, 5 tasks, decreasing mi
     postErrorRates.push(result.roundResult.postErrorRate);
   }
 
-  // After 5 tasks, at least one rule should be admitted.
-  assert.ok(wf.ruleCount() >= 1, `expected ≥1 rule, got ${wf.ruleCount()}`);
-  // The post-error rate should be 0 by the last task (the rule covers invalid_regex).
+  assert.deepEqual(wf.rules.all().map(rule => rule.type).sort(), ["command_failed", "redundant_call"]);
+  // The two simulated rules cover every mistake in the final replay.
   assert.equal(postErrorRates[postErrorRates.length - 1], 0,
     `final rate should be 0, got ${postErrorRates[postErrorRates.length - 1]}`);
-  // 0 FPs throughout.
   assert.ok(postErrorRates.every((r) => r >= 0 && r <= 1));
 });
 
@@ -153,7 +152,7 @@ test("integration: self-improving workflow — interceptRequest + buildFailureSi
   assert.ok(signal.includes("regex error"));
 });
 
-test("integration: 10× harder — 50 tasks, no FP, decreasing mistakes", () => {
+test("integration: 50 simulated tasks retain training coverage", () => {
   const wf = new SelfImprovingWorkflow({
     minPatternFrequency: 2,
     minConfidence: 0.05,
@@ -169,7 +168,7 @@ test("integration: 10× harder — 50 tasks, no FP, decreasing mistakes", () => 
     const result = wf.runRound({ cleanSet, source: `task-${t}` });
     postRates.push(result.roundResult.postErrorRate);
   }
-  // By task 5, the rule is admitted → subsequent tasks should have post=0.
+  // By task five the catalog covers the failed and repeated calls in the log.
   for (let i = 5; i < 50; i++) {
     assert.ok(postRates[i]! <= 0.05,
       `task ${i + 1} post rate ${postRates[i]} should be ≤ 0.05`);

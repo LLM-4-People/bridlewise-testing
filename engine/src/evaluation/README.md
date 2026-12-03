@@ -38,3 +38,13 @@ and individual check outcomes for the pair. The
 [Python fixture comparison](../../test/evaluation/scenario-runner.test.ts)
 exercises two existing edge cases and a working control with the original
 unittest file.
+
+A learning round without an offline trial can simulate rules against its
+training mistakes and supplied clean operations. Each proposed rule needs a
+clean control of its own mistake type. The incumbent stays in place for
+proposals lacking that control. The round lists these in `rulesInconclusive`
+and reports control counts by type. The `ruleAdmissionBasis` distinguishes
+`insufficient-evidence`, `training-simulation` and `held-out-trial`. The
+simulation's false-positive rate covers all supplied clean operations and is
+`null` for an empty sample. A held-out trial uses its own target and control
+checks on both artifacts. Its verdict applies to that task and rule bundle.

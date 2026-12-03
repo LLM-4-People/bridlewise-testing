@@ -9,12 +9,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createScenarioRunner, type OfflineTrial } from "../../src/evaluation/scenario-runner.ts";
+import { detectAllMistakes } from "../../src/self-improving/mistake-detector.ts";
 import { buildCommandRecord, CommandLog } from "../../src/self-improving/command-log.ts";
 import { LearnedRulesStore, BestPracticesStore, escapeRegex, loadSelfImprovingConfig } from "../../src/self-improving/config.ts";
 import {
   applyRulesToOperations,
   type CleanOperation,
   LlmCallCounter,
+  validateRule,
+  applyProposedRules,
   runLearningRound,
 } from "../../src/self-improving/learner.ts";
 
@@ -261,11 +264,72 @@ test("learner: config overrides drive behavior", () => {
   assert.equal(rules.size(), 0);
 });
 
+test("unassessed learning keeps the incumbent and reports missing clean observations", () => {
+  const log = buildLogWithMistakes("unassessed", [
+    { commandType: "search", cause: "invalid_regex", count: 2, failOutput: "regex error" },
+  ]);
+  const incumbent = {
+    id: "prior", type: "command_failed" as const, causeMatch: "^prior$", action: "prior",
+    admittedAt: 0, source: "prior", provenanceHash: "a".repeat(64),
+  };
+  for (const options of [undefined, { cleanSet: [] }]) {
+    const rules = new LearnedRulesStore([incumbent]);
+    const round = runLearningRound(log, rules, new BestPracticesStore(), config, 1, "test", options);
+    assert.equal(round.rulesProposed.length, 1);
+    assert.equal(round.rulesAdmitted.length, 0);
+    assert.deepEqual(round.rulesRejected, round.rulesProposed);
+    assert.deepEqual(round.rulesInconclusive, round.rulesProposed);
+    assert.deepEqual(rules.all(), [incumbent]);
+    assert.equal(round.ruleAdmissionBasis, "insufficient-evidence");
+    assert.equal(round.offlineTrial, null);
+    assert.equal(round.falsePositiveRate, null);
+    assert.equal(round.cleanControlsByType.command_failed, 0);
+    const mistakes = detectAllMistakes(log);
+    assert.deepEqual(validateRule(round.rulesProposed[0]!, mistakes, []), { admitted: false, reason: "missing_clean_controls" });
+    assert.deepEqual(applyProposedRules(round.rulesProposed, rules, config, mistakes, []).admitted, []);
+    assert.deepEqual(rules.all(), [incumbent]);
+  }
+});
+
+test("unrelated clean controls leave the proposal inconclusive", () => {
+  const log = buildLogWithMistakes("simulation", [
+    { commandType: "search", cause: "invalid_regex", count: 2, failOutput: "regex error" },
+  ]);
+  const round = runLearningRound(log, new LearnedRulesStore(), new BestPracticesStore(), config, 1, "test", {
+    cleanSet: [{ type: "deviation", cause: "usual task", wouldFail: false }],
+  });
+  assert.equal(round.ruleAdmissionBasis, "insufficient-evidence");
+  assert.deepEqual(round.cleanControlsByType, { command_failed: 0, deviation: 1 });
+  assert.equal(round.rulesProposed.length, 1);
+  assert.deepEqual(round.rulesAdmitted, []);
+  assert.deepEqual(round.rulesInconclusive, round.rulesProposed);
+  assert.equal(round.totalRules, 0);
+  assert.equal(round.offlineTrial, null);
+});
+
+test("a mixed simulation admits only rules with a same-type control", () => {
+  const log = buildLogWithMistakes("mixed", [
+    { commandType: "search", cause: "invalid_regex", count: 3, failOutput: "regex error" },
+    { commandType: "search", cause: "invalid_regex", count: 3, failOutput: "regex error" },
+  ]);
+  const rules = new LearnedRulesStore();
+  const round = runLearningRound(log, rules, new BestPracticesStore(), config, 1, "test", {
+    cleanSet: [{ type: "command_failed", cause: "valid_regex", wouldFail: false }],
+  });
+  assert.equal(round.ruleAdmissionBasis, "training-simulation");
+  assert.deepEqual(round.cleanControlsByType, { command_failed: 1, redundant_call: 0 });
+  assert.deepEqual(round.rulesAdmitted.map(rule => rule.spec.type), ["command_failed"]);
+  assert.deepEqual(round.rulesInconclusive.map(rule => rule.spec.type), ["redundant_call"]);
+  assert.deepEqual(round.rulesRejected, round.rulesInconclusive);
+  assert.deepEqual(rules.all().map(rule => rule.type), ["command_failed"]);
+});
+
 function tryLiteralSearchRule(action: string, {
-  taskId = "count-literal-matches", verifierAvailable = true, ...constraints
+  taskId = "count-literal-matches", verifierAvailable = true, cleanSet = buildCleanSet(), ...constraints
 }: {
   taskId?: string;
   verifierAvailable?: boolean;
+  cleanSet?: readonly CleanOperation[];
   trainingTaskIds?: readonly string[];
   budget?: { maxRuns: number };
 } = {}) {
@@ -303,14 +367,16 @@ function tryLiteralSearchRule(action: string, {
     },
   };
   const result = runLearningRound(training, rules, new BestPracticesStore(), { ...config, policy }, 1, "search-training", {
-    cleanSet: buildCleanSet(),
+    cleanSet,
     offlineTrial: trial,
   });
   return { result, newlyLearnedRules: rules.all(), inputs, artifacts };
 }
 
 test("learner admits a rule whose action improves a held-out literal search and preserves its clean control", () => {
-  const { result, newlyLearnedRules, inputs, artifacts } = tryLiteralSearchRule("escape_literal");
+  const { result, newlyLearnedRules, inputs, artifacts } = tryLiteralSearchRule("escape_literal", { cleanSet: [] });
+  assert.equal(result.ruleAdmissionBasis, "held-out-trial");
+  assert.equal(result.falsePositiveRate, null);
   assert.deepEqual(artifacts.toSorted(), ["[1,2]", "[10,2]"].toSorted());
   assert.equal(inputs.length, 2);
   assert.equal(inputs[0], inputs[1]);

@@ -65,20 +65,26 @@ export interface RoundResult {
   rulesProposed: ProposedRule[];
   rulesAdmitted: ProposedRule[];
   rulesRejected: ProposedRule[];
+  /** Rejected additions for which the round lacked applicable evidence. */
+  rulesInconclusive: ProposedRule[];
   patternsUnmatched: { type: MistakeRecord["type"]; cause: string; count: number; confidence: number }[];
   unknownTypes: string[];
   totalRules: number;
   patternsSuccess: SuccessPattern[];
   practicesAdmitted: BestPractice[];
   totalPractices: number;
+  /** How the round assessed rule additions. Only a held-out trial compares task artifacts. */
+  ruleAdmissionBasis: "insufficient-evidence" | "training-simulation" | "held-out-trial";
+  /** Counts of supplied simulation controls, including zero for unrepresented proposal types. */
+  cleanControlsByType: Partial<Record<MistakeRecord["type"], number>>;
   /** The held-out comparison, when requested. The rates below describe the observation log. */
   offlineTrial: OfflineComparison | null;
   /** Fraction of training mistakes uncovered before proposing rules. */
   preErrorRate: number;
   /** Fraction of those same training mistakes uncovered after the round. */
   postErrorRate: number;
-  /** FP rate after applying rules (must be 0). */
-  falsePositiveRate: number;
+  /** Observed FP rate over all supplied simulation controls, or null for an empty sample. */
+  falsePositiveRate: number | null;
 }
 
 /**
@@ -204,6 +210,19 @@ export function validateRule(
   mistakes: readonly MistakeRecord[],
   cleanSet: readonly CleanOperation[],
 ): { admitted: boolean; reason: string; learnedRule?: LearnedRule } {
+  if (!cleanSet.some(control => control.type === rule.spec.type)) {
+    return { admitted: false, reason: "missing_clean_controls" };
+  }
+  return screenTrainingRule(rule, mistakes, cleanSet);
+}
+
+/** Check training coverage and all supplied clean observations before either
+ * simulation admission or an independent target/control trial. */
+function screenTrainingRule(
+  rule: ProposedRule,
+  mistakes: readonly MistakeRecord[],
+  cleanSet: readonly CleanOperation[],
+): { admitted: boolean; reason: string; learnedRule?: LearnedRule } {
   // (a) coverage: at least one mistake must match.
   let coverage = 0;
   for (const m of mistakes) {
@@ -258,29 +277,35 @@ function admitRuleBatch(
   mistakes: readonly MistakeRecord[],
   cleanSet: readonly CleanOperation[],
   compare?: (additions: readonly LearnedRule[]) => OfflineComparison,
-): { admitted: ProposedRule[]; rejected: ProposedRule[]; offlineTrial: OfflineComparison | null } {
+): { admitted: ProposedRule[]; rejected: ProposedRule[]; inconclusive: ProposedRule[]; offlineTrial: OfflineComparison | null } {
   const admitted: ProposedRule[] = [];
   const rejected: ProposedRule[] = [];
+  const inconclusive: ProposedRule[] = [];
   const additions = new Map<string, LearnedRule>();
+  const screen = compare === undefined ? validateRule : screenTrainingRule;
   for (const rule of proposed) {
     if (store.size() + additions.size >= config.maxRules || store.has(rule.spec.id) || additions.has(rule.spec.id)) {
       rejected.push(rule);
       continue;
     }
-    const validation = validateRule(rule, mistakes, cleanSet);
+    const validation = screen(rule, mistakes, cleanSet);
     if (validation.admitted && validation.learnedRule) {
       additions.set(rule.spec.id, validation.learnedRule);
       admitted.push(rule);
     } else {
       rejected.push(rule);
+      if (validation.reason === "missing_clean_controls") inconclusive.push(rule);
     }
   }
   const offlineTrial = compare?.([...additions.values()]) ?? null;
   if (offlineTrial !== null && offlineTrial.decision !== "candidate") {
-    return { admitted: [], rejected: [...rejected, ...admitted], offlineTrial };
+    return {
+      admitted: [], rejected: [...rejected, ...admitted],
+      inconclusive: offlineTrial.decision === "inconclusive" ? admitted : [], offlineTrial,
+    };
   }
   for (const rule of additions.values()) store.add(rule);
-  return { admitted, rejected, offlineTrial };
+  return { admitted, rejected, inconclusive, offlineTrial };
 }
 
 /**
@@ -363,7 +388,7 @@ export function runLearningRound(
     const observed = compareOfflineStrategies(trial, { baseline, candidate }, trial.budget, trainingTaskIds);
     return baseline === ruleStrategy(rulesStore.all()) ? observed : { ...observed, decision: "inconclusive", reason: "baseline-changed" };
   };
-  const { admitted, rejected, offlineTrial } = admitRuleBatch(proposed, rulesStore, config, mistakes, cleanSet, compare);
+  const { admitted, rejected, inconclusive, offlineTrial } = admitRuleBatch(proposed, rulesStore, config, mistakes, cleanSet, compare);
   // (7) Detect success patterns + admit best practices.
   const successPatterns = detectSuccessPatterns(log, config);
   const practicesAdmitted: BestPractice[] = [];
@@ -377,8 +402,15 @@ export function runLearningRound(
   }
   // (8) Compute post-rule error rate (after applying the updated rule set).
   const post = computeErrorRate(mistakes, rulesStore);
-  // (9) Compute FP rate (should be 0 — the validator guarantees it).
-  const fpRate = computeFalsePositiveRate(rulesStore, cleanSet);
+  const cleanControlsByType: RoundResult["cleanControlsByType"] = {};
+  for (const rule of proposed) cleanControlsByType[rule.spec.type] = 0;
+  for (const control of cleanSet) {
+    cleanControlsByType[control.type] = (cleanControlsByType[control.type] ?? 0) + 1;
+  }
+  const hasApplicableControls = proposed.length === 0
+    ? cleanSet.length > 0
+    : proposed.some(rule => cleanControlsByType[rule.spec.type]! > 0);
+  const trainingBasis = hasApplicableControls ? "training-simulation" : "insufficient-evidence";
   return {
     round,
     mistakesObserved: mistakes.length,
@@ -387,16 +419,19 @@ export function runLearningRound(
     rulesProposed: proposed,
     rulesAdmitted: admitted,
     rulesRejected: rejected,
+    rulesInconclusive: inconclusive,
     patternsUnmatched: unmatched,
     unknownTypes,
     totalRules: rulesStore.size(),
     patternsSuccess: successPatterns,
     practicesAdmitted,
     totalPractices: practicesStore.size(),
+    ruleAdmissionBasis: offlineTrial === null ? trainingBasis : "held-out-trial",
+    cleanControlsByType,
     offlineTrial,
     preErrorRate: pre,
     postErrorRate: post,
-    falsePositiveRate: fpRate,
+    falsePositiveRate: computeFalsePositiveRate(rulesStore, cleanSet),
   };
 }
 
@@ -425,8 +460,8 @@ export function computeErrorRate(
 export function computeFalsePositiveRate(
   store: LearnedRulesStore,
   cleanSet: readonly CleanOperation[],
-): number {
-  if (cleanSet.length === 0) return 0;
+): number | null {
+  if (cleanSet.length === 0) return null;
   let falsePositives = 0;
   for (const op of cleanSet) {
     for (const r of store.all()) {
