@@ -36,9 +36,8 @@
  *   3. The general subset door (`test:unit`) stays routed through the same
  *      lock wrapper.
  *
- * The runner convention itself (one `node --test` wrapper holding the
- * one-instrument lock) is owned by `test-run-lock.test.ts`; this guard owns
- * the WRONG-RUNNER dead-end and the editor door's coverage.
+ * The shared runner-admission contract is owned by `test-run-lock.test.ts`.
+ * This guard owns the wrong-runner dead-end and the editor door's coverage.
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
