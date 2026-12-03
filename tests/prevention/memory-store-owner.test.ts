@@ -38,7 +38,7 @@
  * FAIL; reintroducing `saveToMemoryTools` in run.ts makes A FAIL;
  * reverting `storeProvenance` for tool results makes A FAIL.
  */
-import { describe, test, expect } from "vitest";
+import { describe, test, expect, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { join, resolve, dirname, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -483,6 +483,51 @@ describe("memory store owner", () => {
       const { retrieveRelevantMemories } = await import("../../server/context/memory-bridge.ts");
       expect(() => retrieveRelevantMemories("prompt", 5, "")).toThrow(ForbiddenError);
       expect(() => retrieveRelevantMemories("prompt", 5, "")).toThrow(expect.objectContaining({ code: "memory_user_required" }));
+    });
+
+    test("prompt recall uses configured native search on decrypted own entries before limiting", async () => {
+      const { storeProvenance, retrieveRelevantMemories } = await import("../../server/context/memory-bridge.ts");
+      const nativeSearch = await import("../../engine/src/memory/memory-search.ts");
+      const { getResolvedMemoryConfig } = await import("../../server/context/context-bridge.ts");
+      const userId = "user-native-prompt-recall";
+      const decoy = storeProvenance("cobalt willow", { source: "user", how: "manual", userId }, "short-term");
+      const target = storeProvenance("cobalt-willow harbor lantern", { source: "user", how: "manual", userId }, "long-term");
+      const foreign = storeProvenance("cobalt willow harbor", { source: "user", how: "manual", userId: "other-native-prompt-recall" }, "short-term");
+      // Observe the real configured engine, without replacing its ranking.
+      // Seed first: store construction also resolves an engine, which alone
+      // does not prove that prompt recall actually searches through it.
+      const resolveEngine = nativeSearch.resolveMemorySearchEngine;
+      const searches: { kind: string; ids: readonly string[]; contents: readonly string[]; users: readonly (string | undefined)[]; limit: number }[] = [];
+      const resolver = vi.spyOn(nativeSearch, "resolveMemorySearchEngine").mockImplementation((kind) => {
+        const engine = resolveEngine(kind);
+        return {
+          search(entries, query) {
+            searches.push({ kind, ids: entries.map((entry) => entry.id), contents: entries.map((entry) => entry.content), users: entries.map((entry) => entry.metadata["userId"]), limit: query.limit });
+            return engine.search(entries, query);
+          },
+        };
+      });
+      try {
+        const recalled = retrieveRelevantMemories("cobalt willow harbor", 1, userId);
+        expect(recalled).toHaveLength(1);
+        expect(recalled[0]).toMatchObject({ id: target, content: "cobalt-willow harbor lantern", tier: "long-term" });
+        expect(recalled[0]!.score).toBeGreaterThan(0);
+        expect(searches).toHaveLength(1);
+        expect(searches[0]!.kind).toBe(getResolvedMemoryConfig().searchEngine);
+        expect(searches[0]!.limit).toBe(1);
+        expect(searches[0]!.ids).toEqual(expect.arrayContaining([decoy, target]));
+        expect(searches[0]!.ids).not.toContain(foreign);
+        expect(searches[0]!.contents).toContain("cobalt-willow harbor lantern");
+        expect(searches[0]!.users.every((owner) => owner === userId)).toBe(true);
+        expect(retrieveRelevantMemories("cobalt willow harbor", 2, userId).map((entry) => entry.id)).toEqual([target, decoy]);
+        expect(retrieveRelevantMemories("unmatched", 2, userId)).toEqual([]);
+        expect(retrieveRelevantMemories("...", 2, userId)).toEqual([]);
+        expect(retrieveRelevantMemories("", 2, userId)).toEqual([]);
+        expect(retrieveRelevantMemories("cobalt", 0, userId)).toEqual([]);
+        expect(() => retrieveRelevantMemories("", 1, "")).toThrow(ForbiddenError);
+      } finally {
+        resolver.mockRestore();
+      }
     });
 
     test("storeProvenance throws ForbiddenError when provenance.userId is missing", async () => {

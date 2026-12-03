@@ -1,4 +1,4 @@
-# RUN-STREAM DIAGNOSIS — the run stream endpoint, and the large conversation
+# Run stream diagnosis for the endpoint and the large conversation
 
 Read-only diagnosis. Nothing in either repository was modified. Every number below was
 **driven**, not read, unless the line says otherwise; every claim is marked PROVEN,
@@ -21,7 +21,8 @@ apply here. Per-file mtimes and last-commit shas are in **§7**.
 
 The brief said "then the two task entries in `TASKS.md`". They are not there. Counted from
 bytes (`readFileSync` + `indexOf`, never `grep` — §8b.7), over the whole of
-`/home/example/code-harness-workspaces/harness-main-v1/TASKS.md` (357,293 bytes):
+`TASKS.md` in the historical `harness-main-v1` repository identified above
+(357,293 bytes):
 
 | phrase | occurrences in `TASKS.md` | in `ALL-BUGS-AND-ISSUES.md` (1,469,211 B) |
 |---|---|---|
@@ -111,7 +112,8 @@ t=300ms, B's client closed at t=1,200ms:
 
 ### A2. The mechanism, with `file:line`
 
-All in `/home/example/code-harness-workspaces/web-interface-foundation-v1/server/routes/run.ts`.
+All in `server/routes/run.ts` in the historical `web-interface-foundation-v1`
+repository identified above.
 
 | what | where |
 |---|---|
@@ -567,7 +569,7 @@ disconnect, is three mechanisms pointing in three directions.
 
 ---
 
-## §4. SEVERITY, restated as data
+## §4. Severity by finding
 
 | # | finding | verdict | severity | class |
 |---|---|---|---|---|
@@ -584,7 +586,7 @@ disconnect, is three mechanisms pointing in three directions.
 
 ---
 
-## §5. COVERAGE
+## §5. Coverage
 
 **What I DROVE** (real router, real SQLite, real `executeToolCall`, ephemeral ports, temp DBs):
 
@@ -640,7 +642,7 @@ disconnect, is three mechanisms pointing in three directions.
 
 ---
 
-## §6. WORKFLOW FINDING (owed by every agent, §20)
+## §6. Workflow finding (§20)
 
 **A brief that cites a tracker entry must carry the entry's anchor, not its title.** This brief
 pointed at "the two task entries in `TASKS.md`". Neither exists there — established by bytes over
@@ -663,7 +665,7 @@ arriving through the brief instead of through the code.
 
 ---
 
-## §7. THE FILES EVERY CLAIM RESTS ON — mtime and last-commit sha (§8b)
+## §7. Source files, modification times and commit hashes (§8b)
 
 Web repo `HEAD = 32dc29f64e9dda245741a00bcd2b1b1ee0131ee7`, working tree **clean**
 (`git status --porcelain` produced no output). Every file below is committed and unmodified, so

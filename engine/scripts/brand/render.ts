@@ -165,23 +165,93 @@ export function releaseHeader(m: Words): string {
 }
 
 
+/** The artboard and the published files, shared by the page metadata and its browser capture. */
+export const SOCIAL_CARD = Object.freeze({
+  page: "/social/card/",
+  width: 1280,
+  height: 640,
+  files: Object.freeze({ logbook: "assets/social.png", carbon: "assets/social-dark.png" }),
+});
+
+export function verdictCounts(judged: readonly JudgedClaim[]): Record<JudgedClaim["verdict"], number> {
+  const counts = { holds: 0, retracted: 0, unchecked: 0, designed: 0, "not-claimed": 0 };
+  for (const entry of judged) counts[entry.verdict] += 1;
+  return counts;
+}
+
+/** The labels people see; machine-readable verdicts keep their original spelling. */
+const VERDICT_LABELS: Readonly<Record<JudgedClaim["verdict"], string>> = Object.freeze({
+  holds: "Holds", retracted: "Retracted", unchecked: "Not checked in this build",
+  designed: "Designed, not built", "not-claimed": "Not claimed",
+});
+
+/** The labels and counts visible in the image and in its text alternative. */
+function cardRows(counts: ReturnType<typeof verdictCounts>) {
+  const row = (verdict: JudgedClaim["verdict"], label = VERDICT_LABELS[verdict]) => ({ verdict, label, count: counts[verdict] });
+  return [
+    row("holds", "Claims that hold"), row("retracted", "Retracted until their checks pass"),
+    ...(counts.unchecked > 0 ? [row("unchecked")] : []), row("designed"), row("not-claimed"),
+  ];
+}
+
+/** The same verdicts as the claims page, with the original DESIGN card's receipt. */
+export function socialCard(m: Words, counts: ReturnType<typeof verdictCounts>, commit: string): string {
+  return [
+    `<main id="main" class="social-card" data-commit="${h(commit)}">`,
+    `<p class="social-brand">{% include brand-mark.svg %}<span>${h(m.name)}</span></p>`,
+    `<h1>${h(m.promise)}</h1>`,
+    '<dl class="social-receipt">',
+    ...cardRows(counts).map(({ verdict, label, count }) =>
+      `<div><dt>${h(label)}</dt><dd data-verdict="${verdict}">${String(count)}</dd></div>`),
+    "</dl>",
+    `<p class="social-status">${h(m.status)} Free and open source, ${h(m.license)}.</p>`,
+    "</main>",
+  ].join("\n");
+}
+
+/** The social image metadata for the shared layouts, with an explicit page image taking precedence. */
+export function socialPreview(m: Words, counts: ReturnType<typeof verdictCounts>): string {
+  const totals = cardRows(counts).map(({ label, count }) => `${label}: ${String(count)}.`).join(" ");
+  const alt = h(`${m.name}. ${m.promise} ${totals} ${m.status} ${m.license}.`);
+  return [
+    "{% if page.image %}",
+    "{% assign share_image = page.image %}{% assign share_alt = page.image_alt | default: page.title | escape %}",
+    "{% elsif site.release_version and site.release_version != empty %}",
+    "{% assign share_image = '/assets/social-preview.png' %}{% assign share_alt = site.title | escape %}",
+    "{% else %}",
+    `{% assign share_image = '/${SOCIAL_CARD.files.logbook}' %}{% capture share_alt %}${alt}{% endcapture %}`,
+    "{% endif %}",
+    '<meta property="og:image" content="{{ share_image | absolute_url | escape }}">',
+    '<meta property="og:image:alt" content="{{ share_alt }}">',
+    '<meta name="twitter:card" content="summary_large_image">',
+    '<meta name="twitter:image" content="{{ share_image | absolute_url | escape }}">',
+    '<meta name="twitter:image:alt" content="{{ share_alt }}">',
+    "",
+  ].join("\n");
+}
+
+/** The card shell in the assembled site. Its source carries the markers even before a snapshot exists. */
+export const SOCIAL_CARD_BLOCK = Object.freeze({
+  path: "social/card.html",
+  begin: "<!-- BEGIN GENERATED AT PUBLISH: the social card -->",
+  end: "<!-- END GENERATED AT PUBLISH: the social card -->",
+});
+
 /** The claims page body (HTML for the one site layout): every claim judged at the published commit. */
-export function claimsPage(m: Words, judged: readonly JudgedClaim[], commit: string, decisions: ReadonlyMap<string, DecisionState>): string {
-  const words: Readonly<Record<JudgedClaim["verdict"], string>> = { holds: "holds", retracted: "retracted", unchecked: "not checked in this build", designed: "designed, not built", "not-claimed": "not claimed" };
+export function claimsPage(m: Words, judged: readonly JudgedClaim[], commit: string, decisions: ReadonlyMap<string, DecisionState>, counts = verdictCounts(judged)): string {
   const row = (j: JudgedClaim): string => {
     const c = j.claim;
     const proof = c.kind === "holds-when-green"
       ? `${j.checks.map((k) => `${k.runUrl === null ? h(k.id) : `<a href="${h(k.runUrl)}">${h(k.id)}</a>`} <span class="floor-state" data-status="${h(k.status)}">${h(k.status)}</span>`).join(" · ")}${c.evidence === null ? "" : ` · <a href="${h(siteBlob(c.evidence))}">${h(c.evidence)}</a>`}`
       : c.kind === "designed"
-        ? `decision <a href="${h(siteBlob(decisions.get(c.decision)?.path ?? "docs/decisions/README.md"))}">${h(c.decision)}</a>: ${h(decisions.get(c.decision)?.implementation ?? "unknown")}`
+        ? `Decision <a href="${h(siteBlob(decisions.get(c.decision)?.path ?? "docs/decisions/README.md"))}">${h(c.decision)}</a>: ${h(decisions.get(c.decision)?.implementation ?? "unknown")}`
         : `${h(c.reason)}${c.evidence === null ? "" : ` <a href="${h(siteBlob(c.evidence))}">Evidence</a>`}`;
-    return `<tr data-verdict="${j.verdict}"><td class="floor-claim">${h(c.text)}</td><td>${proof}</td><td><span class="floor-state" data-status="${j.verdict}">${h(words[j.verdict])}</span></td></tr>`;
+    return `<tr data-verdict="${j.verdict}"><td class="floor-claim">${h(c.text)}</td><td>${proof}</td><td><span class="floor-state" data-status="${j.verdict}">${h(VERDICT_LABELS[j.verdict])}</span></td></tr>`;
   };
-  const count = (v: JudgedClaim["verdict"]): number => judged.filter((j) => j.verdict === v).length;
   return [
     `<div class="floor-claims" data-commit="${h(commit)}">`,
     `<p class="floor-lede">${h(m.promise)} Each claim below is judged at <a href="${h(`{{ site.repository_url }}/commit/${commit}`)}">main@${h(commit.slice(0, 8))}</a> from the checks that ran on that commit. A claim whose check is red, or did not run there, is struck out until it passes again. Claims we do not make are listed too.</p>`,
-    `<p class="floor-facts">${count("holds")} hold · ${count("retracted")} retracted · ${count("unchecked")} not checked · ${count("designed")} designed, not built · ${count("not-claimed")} not claimed</p>`,
+    `<p class="floor-facts">${counts["holds"]} hold · ${counts["retracted"]} retracted · ${counts["unchecked"]} not checked · ${counts["designed"]} designed, not built · ${counts["not-claimed"]} not claimed</p>`,
     `<p class="floor-gap">${h(m.status)}</p>`,
     `<table class="floor-claims-table"><thead><tr><th scope="col">Claim</th><th scope="col">Proof you can rerun</th><th scope="col">Verdict</th></tr></thead><tbody>${judged.map(row).join("")}</tbody></table>`,
     `</div>`,
