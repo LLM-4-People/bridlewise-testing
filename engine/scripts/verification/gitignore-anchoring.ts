@@ -134,35 +134,64 @@ export type IgnorePattern = Readonly<{
 /** How git will resolve a pattern's position in the tree. */
 export type Anchoring = "anchored" | "every-depth" | "implicit";
 
+export type GitignoreLine = Readonly<
+  | { kind: "blank"; line: number }
+  | { kind: "comment"; line: number; text: string }
+  | { kind: "pattern"; value: IgnorePattern }
+>;
+
+/** Remove only the trailing ASCII spaces that Git does not treat as escaped. */
+function withoutTrailingGitSpaces(line: string): string {
+  let end = line.length;
+  while (end > 0 && line[end - 1] === " ") {
+    let escapes = 0;
+    for (let before = end - 2; before >= 0 && line[before] === "\\"; before -= 1) escapes += 1;
+    if (escapes % 2 !== 0) break;
+    end -= 1;
+  }
+  return line.slice(0, end);
+}
+
 /**
- * Parse a `.gitignore` the way git reads it: blank lines and `#` comments are
- * not patterns, a leading `!` negates, and trailing whitespace is stripped
- * unless escaped.
+ * Interpret physical Gitignore lines for pattern and authored-comment readers.
+ * Only the first-file UTF-8 BOM is removed. Blank lines and first-column `#`
+ * comments are not patterns; a leading `!` negates a pattern. Comment payloads
+ * preserve indentation and trailing spaces, excluding the CRLF terminator.
+ * Only unescaped trailing ASCII spaces are stripped from patterns.
  *
- * Deliberately NOT a full matcher. This answers one question — where in the
- * tree will git look for this name — and a matcher would be a second
- * implementation of git's globbing that could disagree with the real one. The
- * callers ask git itself whether a path is ignored.
+ * This is not a full matcher. Anchoring callers ask the real Git matcher
+ * whether a path is ignored instead of implementing its globbing here.
  */
-export function parseGitignore(source: string, file: string): readonly IgnorePattern[] {
-  const out: IgnorePattern[] = [];
-  const lines = source.split("\n");
+export function parseGitignoreLines(source: string, file: string): readonly GitignoreLine[] {
+  const out: GitignoreLine[] = [];
+  // Git removes a UTF-8 BOM only at the start of the file.
+  const lines = (source.startsWith("\uFEFF") ? source.slice(1) : source).split("\n");
   for (let index = 0; index < lines.length; index += 1) {
     const original = lines[index] ?? "";
-    // Trailing whitespace is not part of the pattern unless backslash-escaped.
-    const trimmed = original.replace(/(?<!\\)\s+$/u, "");
-    if (trimmed.length === 0) continue;
-    if (trimmed.startsWith("#")) continue;
+    const line = index + 1;
+    const content = original.endsWith("\r") ? original.slice(0, -1) : original;
+    if (content.startsWith("#")) {
+      // The marker is syntax; all payload indentation and trailing spaces stay intact.
+      out.push({ kind: "comment", line, text: content.slice(1) });
+      continue;
+    }
+    const trimmed = withoutTrailingGitSpaces(content);
+    if (trimmed.length === 0) { out.push({ kind: "blank", line }); continue; }
     const negated = trimmed.startsWith("!");
-    out.push({
+    out.push({ kind: "pattern", value: {
       file,
-      line: index + 1,
+      line,
       raw: trimmed,
       pattern: negated ? trimmed.slice(1) : trimmed,
       negated,
-    });
+    } });
   }
   return out;
+}
+
+/** Project patterns for existing anchoring callers without reinterpreting lines. */
+export function parseGitignore(source: string, file: string): readonly IgnorePattern[] {
+  return parseGitignoreLines(source, file).flatMap(line => line.kind === "pattern" ? [line.value] : []);
 }
 
 /**

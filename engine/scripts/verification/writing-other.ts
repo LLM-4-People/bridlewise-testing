@@ -1,5 +1,6 @@
 import { extractMarkdownWriting } from "../../../shared/markdown.ts";
 import { isExternalWritingQuote, type WritingSpan } from "../../../shared/writing/policy.ts";
+import { parseGitignoreLines } from "./gitignore-anchoring.ts";
 import type { TreeSitterNode } from "../../src/intelligence/tree-sitter-backend.ts";
 
 type Language = "python" | "bash" | "c" | "cpp";
@@ -15,8 +16,12 @@ function languageOf(path: string): Language | undefined {
   return undefined;
 }
 
+function isGitignorePath(path: string): boolean {
+  return path === ".gitignore" || path.endsWith("/.gitignore");
+}
+
 export function isOtherWritingPath(path: string): boolean {
-  return languageOf(path) !== undefined;
+  return isGitignorePath(path) || languageOf(path) !== undefined;
 }
 
 function comments(root: TreeSitterNode, source: string): Passage[] {
@@ -148,8 +153,51 @@ function diagnostics(root: TreeSitterNode, language: Language): Passage[] {
   return found;
 }
 
-/** Only grammar-selected comments, docstrings and authored diagnostic/help arguments. */
+/** Retain blank Markdown lines while every real pattern ends the comment passage. */
+function gitignorePassages(path: string, source: string): Passage[] {
+  const passages: Passage[] = [];
+  let current: Passage | undefined;
+  for (const line of parseGitignoreLines(source, path)) {
+    if (line.kind === "pattern") { current = undefined; continue; }
+    if (line.kind === "blank") {
+      if (current) current.text += "\n";
+      continue;
+    }
+    if (current) current.text += "\n" + line.text;
+    else {
+      current = { firstRow: line.line - 1, text: line.text };
+      passages.push(current);
+    }
+  }
+  return passages;
+}
+
+function writingPassages(passages: readonly Passage[]): readonly WritingSpan[] {
+  return passages.flatMap((part, index) => extractMarkdownWriting(part.text).flatMap((span, row) => {
+    const line = part.firstRow + span.line;
+    const unit = "passage:" + index + ":" + (span.unit ?? row);
+    const located = { ...span, line, unit, decoded: true as const };
+    if (span.opaque || span.kind === "file-description") return [located];
+    const opaqueText = /\u0000|"[^"\n]*"|“[^”\n]*”|‘[^’\n]*’|(?<![\p{L}\p{N}])'[^'\n]*'(?![\p{L}\p{N}])/gu;
+    const parts: WritingSpan[] = [];
+    let start = 0;
+    let previousQuoteEnd = 0;
+    for (const hidden of span.text.matchAll(opaqueText)) {
+      const attributed = hidden[0] === SUBSTITUTION || isExternalWritingQuote(span.text.slice(previousQuoteEnd, hidden.index));
+      previousQuoteEnd = hidden.index + hidden[0].length;
+      if (!attributed) continue;
+      if (hidden.index > start) parts.push({ ...located, text: span.text.slice(start, hidden.index) });
+      parts.push({ ...located, text: "", opaque: true });
+      start = hidden.index + hidden[0].length;
+    }
+    if (start < span.text.length) parts.push({ ...located, text: span.text.slice(start) });
+    return parts;
+  })).sort((a, b) => a.line - b.line);
+}
+
+/** Only parser-selected comments, docstrings and authored diagnostic/help arguments. */
 export async function otherWritingSpans(path: string, source: string): Promise<readonly WritingSpan[]> {
+  if (isGitignorePath(path)) return writingPassages(gitignorePassages(path, source));
   const language = languageOf(path);
   if (!language) return [];
   const {initTreeSitterBackend, isLanguageReady, parseSync} = await import("../../src/intelligence/tree-sitter-backend.ts");
@@ -159,26 +207,7 @@ export async function otherWritingSpans(path: string, source: string): Promise<r
   try {
     if (tree.root.hasError) throw new SyntaxError("Writing source could not be parsed");
     const passages = [...comments(tree.root, source), ...(language === "python" ? pythonParts(tree.root) : diagnostics(tree.root, language))];
-    return passages.flatMap((part, index) => extractMarkdownWriting(part.text).flatMap((span, row) => {
-      const line = part.firstRow + span.line;
-      const unit = "passage:" + index + ":" + (span.unit ?? row);
-      const located = { ...span, line, unit, decoded: true as const };
-      if (span.opaque || span.kind === "file-description") return [located];
-      const opaqueText = /\u0000|"[^"\n]*"|“[^”\n]*”|‘[^’\n]*’|(?<![\p{L}\p{N}])'[^'\n]*'(?![\p{L}\p{N}])/gu;
-      const parts: WritingSpan[] = [];
-      let start = 0;
-      let previousQuoteEnd = 0;
-      for (const hidden of span.text.matchAll(opaqueText)) {
-        const attributed = hidden[0] === SUBSTITUTION || isExternalWritingQuote(span.text.slice(previousQuoteEnd, hidden.index));
-        previousQuoteEnd = hidden.index + hidden[0].length;
-        if (!attributed) continue;
-        if (hidden.index > start) parts.push({ ...located, text: span.text.slice(start, hidden.index) });
-        parts.push({ ...located, text: "", opaque: true });
-        start = hidden.index + hidden[0].length;
-      }
-      if (start < span.text.length) parts.push({ ...located, text: span.text.slice(start) });
-      return parts;
-    })).sort((a, b) => a.line - b.line);
+    return writingPassages(passages);
   } finally {
     tree.done();
   }
