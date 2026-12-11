@@ -4,11 +4,12 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
 import { commitRecordProblems, committerIdentity, isAgentAccount, isAgentCheckout, messageSignOffProblem, signedByGitHubCommits, unsignedCommits } from "../../scripts/verification/sign-off.ts";
+import { messageTrailers } from "../../scripts/verification/commit-trailers.ts";
 import { ROOT_POLICY } from "../../src/kernel/root-policy.ts";
 import { createTempDir } from "../support/temp-dir.ts";
 import { TEST_GIT_IDENTITY, testGitIdentityEnvironment } from "../support/test-git-identity.ts";
@@ -17,6 +18,7 @@ import { TEST_GIT_IDENTITY, testGitIdentityEnvironment } from "../support/test-g
 const AGENT_CHECKOUT_KEY = ROOT_POLICY.workflow.commitIdentity.agentCheckoutKey;
 
 const SIGNED = `Signed-off-by: ${TEST_GIT_IDENTITY.name} <${TEST_GIT_IDENTITY.email}>`;
+const PROJECT_ATTRIBUTION = `Signed-off-by: ${ROOT_POLICY.workflow.commitIdentity.agent.name} <${ROOT_POLICY.workflow.commitIdentity.agent.email}>\nCo-authored-by: ${ROOT_POLICY.workflow.commitIdentity.agent.name} <${ROOT_POLICY.workflow.commitIdentity.agent.email}>`;
 
 type Who = Readonly<{ name: string; email: string }>;
 /** The commit-msg question with explicit idents (the hook reads them from git). */
@@ -40,6 +42,84 @@ function commit(git: (args: readonly string[]) => string, root: string, file: st
   git(["commit", "-q", "-m", message]);
   return git(["rev-parse", "HEAD"]).trim();
 }
+
+/** Real Git trailer parsing with main's existing verified project-author publication shape. */
+function projectPublication(root: string, message: string) {
+  return {
+    author: ROOT_POLICY.workflow.commitIdentity.agent,
+    committer: ROOT_POLICY.workflow.commitIdentity.webFlowCommitter,
+    trailers: messageTrailers(root, message), message, signedByGitHub: true,
+  };
+}
+
+/** Real Git resolves each configured role; custody remains an independent local mark. */
+function configuredNativeRepository(author: Who, committer: Who): Readonly<{ root: string; git: (args: readonly string[]) => string }> {
+  const { root } = repository();
+  assert.ok(lstatSync(join(root, ".git")).isDirectory(), "hook controls belong only to this isolated fixture");
+  const environment = { ...process.env };
+  for (const key of ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"]) delete environment[key];
+  const git = (args: readonly string[]): string => execFileSync("git", ["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args], { cwd: root, encoding: "utf8", env: environment });
+  git(["config", "user.useConfigOnly", "true"]);
+  for (const [role, identity] of [["author", author], ["committer", committer]] as const) {
+    git(["config", `${role}.name`, identity.name]);
+    git(["config", `${role}.email`, identity.email]);
+  }
+  git(["config", AGENT_CHECKOUT_KEY, "true"]);
+  return { root, git };
+}
+
+function assertNativeConfiguredAttribution(author: Who, committer: Who): void {
+  const { root, git } = configuredNativeRepository(author, committer);
+  const signed = `fix: configured attribution\n\nSigned-off-by: ${committer.name} <${committer.email}>\n`;
+  const base = commit(git, root, "base.txt", signed);
+  const head = commit(git, root, "native.txt", signed);
+  assert.equal(isAgentCheckout(root), true, "the custody mark remains present");
+  assert.deepEqual(git(["log", "-1", "--format=%an%x00%ae%x00%cn%x00%ce"]).replace(/\r?\n$/u, "").split("\0"), [author.name, author.email, committer.name, committer.email], "only the output protocol newline is removed; identity bytes are preserved");
+  assert.equal(messageSignOffProblem(root, signed), null, "the pending hook reads Git's configured roles, without a supplied identity");
+  assert.deepEqual(unsignedCommits(root, `${base}..${head}`, { agentPullRequest: true }), [], "the range door preserves the same actual roles even in agent custody");
+  assert.equal(git(["config", "--get", "author.name"]).replace(/\r?\n$/u, ""), author.name);
+  assert.equal(git(["config", "--get", "committer.name"]).replace(/\r?\n$/u, ""), committer.name);
+}
+
+test("native configured attribution: custody preserves actual author and committer DCO at both doors", () => {
+  assertNativeConfiguredAttribution({ name: "Configured Author", email: "author@example.invalid" }, { name: "Configured Integrator", email: "integrator@example.invalid" });
+});
+
+test("native configured attribution: Git display names can contain @", () => {
+  assertNativeConfiguredAttribution({ name: "Configured@Author", email: "author@example.invalid" }, { name: "Configured@Integrator", email: "integrator@example.invalid" });
+});
+
+test("native configured attribution: Git display names preserve edge Unicode whitespace", () => {
+  assertNativeConfiguredAttribution({ name: "\u3000Configured Author\u00a0", email: "author@example.invalid" }, { name: "\u3000Configured Integrator\u00a0", email: "integrator@example.invalid" });
+});
+
+test("native configured attribution: mixed project and configured roles do not substitute either identity", () => {
+  const personal = { name: "Configured Contributor", email: "contributor@example.invalid" };
+  const project = ROOT_POLICY.workflow.commitIdentity.agent;
+  const sameDomain = { name: "Configured Project Contributor", email: `contributor@${project.email.split("@")[1]!}` };
+  for (const [author, committer] of [[personal, project], [project, personal], [sameDomain, personal]] as const) {
+    assertNativeConfiguredAttribution(author, committer);
+  }
+});
+
+test("native configured attribution: custody never excuses missing, author-only or body-paragraph committer DCO", () => {
+  const author = { name: "Configured Author", email: "author@example.invalid" };
+  const committer = { name: "Configured Integrator", email: "integrator@example.invalid" };
+  const { root, git } = configuredNativeRepository(author, committer);
+  const good = `fix: valid base\n\nSigned-off-by: ${committer.name} <${committer.email}>\n`;
+  const base = commit(git, root, "base.txt", good);
+  for (const [index, message] of [
+    "fix: no DCO\n",
+    `fix: author's DCO only\n\nSigned-off-by: ${author.name} <${author.email}>\n`,
+    `fix: a body line\n\nSigned-off-by: ${committer.name} <${committer.email}>\n\nThis closing paragraph makes that line prose.\n`,
+  ].entries()) {
+    const head = commit(git, root, `bad-${index}.txt`, message);
+    assert.match(messageSignOffProblem(root, message) ?? "", /has no "Signed-off-by" trailer naming its committer/u);
+    const refusals = unsignedCommits(root, `${base}..${head}`, { agentPullRequest: true });
+    assert.ok(refusals.some((line) => line.startsWith(head.slice(0, 12)) && line.includes('has no "Signed-off-by" trailer naming its committer')));
+    assert.doesNotMatch(refusals.join("\n"), /Configured Author|Configured Integrator|author@example|integrator@example/u, "a failed DCO never publishes configured identities");
+  }
+});
 
 test("commit-msg: a message signed off by the committer passes; none, another's or a body line is refused", () => {
   const { root } = repository();
@@ -187,9 +267,9 @@ test("identity trailers are judged by KEY (any -by key, any case): one carrying 
   assert.equal(judge(root, `feat: a change\n\nsigned-off-by: ${committer.name} <${committer.email}>\n`, committer), null);
 });
 
-test("agent commit: every -by key in any case, and any address anywhere in the NFKC-normalised message, must be the agent's — refused without echoing the person", () => {
+test("verified App publication: every -by key and NFKC-normalised message address keeps project attribution without echoing a person", () => {
   const { root } = repository();
-  const agent = `Signed-off-by: ${AGENT.name} <${AGENT.email}>`;
+  const agent = PROJECT_ATTRIBUTION;
   const person = `${PERSONAL.name} <${PERSONAL.email}>`;
   const plants: ReadonlyArray<readonly [string, string, RegExp]> = [
     ["a lower-case sign-off", `feat: a change\n\n${agent}\nsigned-off-by: ${person}\n`, /signed-off-by trailer is <redacted [0-9a-f]{12}>/u],
@@ -210,44 +290,47 @@ test("agent commit: every -by key in any case, and any address anywhere in the N
     ["an address in a comment line, kept by --cleanup=verbatim", `feat: a change\n\n${agent}\n# ------------------------ >8 ------------------------\n# person@example.invalid\n`, /message names <redacted [0-9a-f]{12}>/u],
   ];
   for (const [name, message, expected] of plants) {
-    const refusal = judge(root, message, AGENT) ?? "";
+    const refusal = commitRecordProblems(projectPublication(root, message)).join("; ");
     assert.match(refusal, expected, `${name} was accepted`);
     assert.doesNotMatch(refusal, /A Person|person|example\.invalid|mia|keller|bücher/iu, `${name}: a refusal never echoes the person, their mailbox or their domain`);
   }
-  assert.equal(judge(root, `feat: a change\n\n${agent}\n`, AGENT), null, "the agent identity alone passes (liveness)");
+  assert.deepEqual(commitRecordProblems(projectPublication(root, `feat: a change\n\n${agent}\n`)), [], "a valid verified publication passes (liveness)");
 });
 
-test("agent identity: a lower-case sign-off or a Co-authored-by trailer carrying a person's address is refused on an agent commit", () => {
+test("verified App publication: foreign lower-case signoff and co-author attribution are refused; native co-authors are retained", () => {
   const { root } = repository();
-  const agent = `Signed-off-by: ${AGENT.name} <${AGENT.email}>`;
-  assert.match(judge(root, `feat: a change\n\n${agent}\nsigned-off-by: ${PERSONAL.name} <${PERSONAL.email}>\n`, AGENT) ?? "", /signed-off-by trailer is <redacted [0-9a-f]{12}>/u);
-  assert.match(judge(root, `feat: a change\n\n${agent}\nCo-authored-by: ${PERSONAL.name} <${PERSONAL.email}>\n`, AGENT) ?? "", /Co-authored-by trailer is <redacted [0-9a-f]{12}>/u);
-  // On a human's commit, a co-author is theirs to name.
+  const agent = PROJECT_ATTRIBUTION;
+  assert.match(commitRecordProblems(projectPublication(root, `feat: a change\n\n${agent}\nsigned-off-by: ${PERSONAL.name} <${PERSONAL.email}>\n`)).join("; "), /signed-off-by trailer is <redacted [0-9a-f]{12}>/u);
+  assert.match(commitRecordProblems(projectPublication(root, `feat: a change\n\n${agent}\nCo-authored-by: ${PERSONAL.name} <${PERSONAL.email}>\n`)).join("; "), /Co-authored-by trailer is <redacted [0-9a-f]{12}>/u);
+  // On a native commit, a co-author is the contributor's to name.
   assert.equal(judge(root, `feat: a change\n\n${SIGNED}\nCo-authored-by: ${PERSONAL.name} <${PERSONAL.email}>\n`, TEST_GIT_IDENTITY), null);
 });
 
 test("redaction: a refusal prints only this run's keyed token of an address — the same address the same token, another address another, never its domain", () => {
   const { root } = repository();
-  const agent = `Signed-off-by: ${AGENT.name} <${AGENT.email}>`;
+  const agent = PROJECT_ATTRIBUTION;
   const tokens = (text: string): readonly string[] => [...text.matchAll(/<redacted ([0-9a-f]{12})>/gu)].map((match) => match[1]!);
-  const twice = judge(root, `feat: a\n\nperson@vanity-name.example and person@vanity-name.example\n\n${agent}\n`, AGENT) ?? "";
-  const other = judge(root, `feat: a\n\nsomeone@vanity-name.example\n\n${agent}\n`, AGENT) ?? "";
-  const first = judge(root, `feat: a\n\nperson@vanity-name.example\n\n${agent}\n`, AGENT) ?? "";
+  const twice = commitRecordProblems(projectPublication(root, `feat: a\n\nperson@vanity-name.example and person@vanity-name.example\n\n${agent}\n`)).join("; ");
+  const other = commitRecordProblems(projectPublication(root, `feat: a\n\nsomeone@vanity-name.example\n\n${agent}\n`)).join("; ");
+  const first = commitRecordProblems(projectPublication(root, `feat: a\n\nperson@vanity-name.example\n\n${agent}\n`)).join("; ");
   assert.equal(tokens(twice).length, 1, "one address, one refusal");
   assert.deepEqual(tokens(first), tokens(twice), "the same address, the same token within a run");
   assert.notDeepEqual(tokens(other), tokens(first), "another address, another token");
   assert.doesNotMatch(`${twice}${other}`, /vanity|person|someone/u, "nothing of the address, its mailbox or its domain");
 });
 
-test("the range reader reads each message whole: a unit or record separator inside a message neither hides the rest nor leaks into the log", () => {
+test("the verified publication range reader reads each message whole: separators neither hide the rest nor leak into the log", async () => {
   const { root, git } = repository();
-  const agentEnvironment = { GIT_AUTHOR_NAME: AGENT.name, GIT_AUTHOR_EMAIL: AGENT.email, GIT_COMMITTER_NAME: AGENT.name, GIT_COMMITTER_EMAIL: AGENT.email };
+  const message = `feat: a change\n\nhidden\x1f person@example.invalid then perso\x1en@example.invalid\n\n${PROJECT_ATTRIBUTION}\n`;
+  const publication = projectPublication(root, message);
+  const publicationEnvironment = { GIT_AUTHOR_NAME: publication.author.name, GIT_AUTHOR_EMAIL: publication.author.email, GIT_COMMITTER_NAME: publication.committer.name, GIT_COMMITTER_EMAIL: publication.committer.email };
   const base = commit(git, root, "base.txt", `base\n\n${SIGNED}`);
   writeFileSync(join(root, "agent.txt"), "agent\n");
   git(["add", "--", "agent.txt"]);
   // A \x1f before the address (it used to end the field and hide the rest), a \x1e inside it (it used to start a "record").
-  git(["commit", "-q", "--cleanup=verbatim", "-m", `feat: a change\n\nhidden\x1f person@example.invalid then perso\x1en@example.invalid\n\nSigned-off-by: ${AGENT.name} <${AGENT.email}>\n`], agentEnvironment);
-  const refused = unsignedCommits(root, `${base}..HEAD`, { agentPullRequest: true });
+  git(["commit", "-q", "--cleanup=verbatim", "-m", message], publicationEnvironment);
+  const signedByGitHub = await signedByGitHubCommits(root, `${base}..HEAD`, async () => true);
+  const refused = unsignedCommits(root, `${base}..HEAD`, { agentPullRequest: true, signedByGitHub });
   assert.ok(refused.some((line) => /message names <redacted [0-9a-f]{12}>/u.test(line)), refused.join("\n"));
   assert.doesNotMatch(refused.join("\n"), /person|example\.invalid/u, "nothing of the address reaches the log");
   assert.ok(refused.every((line) => /^[0-9a-f]{12}: /u.test(line)), "every line names a real commit");
@@ -285,22 +368,22 @@ test("a hook run where git resolves no author refuses typed and clear (commit_id
   }
 });
 
-test("the hook judges what git records: the -v diff below git's own scissors block is never recorded and not judged; any other text below a scissors line is", () => {
+test("the native hook cuts Git's actual verbose diff; a verified publication judges recorded text below a forged scissors line", () => {
   const { root } = repository();
   const agent = `Signed-off-by: ${AGENT.name} <${AGENT.email}>`;
   const verbose = `feat: a change\n\n${agent}\n# ------------------------ >8 ------------------------\n# Do not modify or remove the line above.\n# Everything below it will be ignored.\ndiff --git a/x b/x\n+contact person@example.invalid\n`;
   assert.equal(judge(root, verbose, AGENT), null, "the -v diff is cut by git: an address in it is never published");
-  const forged = `feat: a change\n\n${agent}\n# ------------------------ >8 ------------------------\n# person@example.invalid\n`;
-  assert.match(judge(root, forged, AGENT) ?? "", /message names <redacted [0-9a-f]{12}>/u, "a comment below a bare scissors line is recorded under verbatim");
+  const forged = `feat: a change\n\n${PROJECT_ATTRIBUTION}\n# ------------------------ >8 ------------------------\n# person@example.invalid\n`;
+  assert.match(commitRecordProblems(projectPublication(root, forged)).join("; "), /message names <redacted [0-9a-f]{12}>/u, "a comment below a bare scissors line is recorded under verbatim");
 });
 
 test("the redaction key is per run: two runs print different tokens for the same address", () => {
   const { root, git } = repository();
-  const agentEnvironment = { GIT_AUTHOR_NAME: AGENT.name, GIT_AUTHOR_EMAIL: AGENT.email, GIT_COMMITTER_NAME: AGENT.name, GIT_COMMITTER_EMAIL: AGENT.email };
+  const nativeEnvironment = { GIT_AUTHOR_NAME: PERSONAL.name, GIT_AUTHOR_EMAIL: PERSONAL.email, GIT_COMMITTER_NAME: PERSONAL.name, GIT_COMMITTER_EMAIL: PERSONAL.email };
   const base = commit(git, root, "base.txt", `base\n\n${SIGNED}`);
   writeFileSync(join(root, "agent.txt"), "agent\n");
   git(["add", "--", "agent.txt"]);
-  git(["commit", "-q", "-m", `feat: thanks person@example.invalid\n\nSigned-off-by: ${AGENT.name} <${AGENT.email}>\n`], agentEnvironment);
+  git(["commit", "-q", "-m", `feat: a change\n\nSigned-off-by: ${AGENT.name} <${AGENT.email}>\n`], nativeEnvironment);
   const script = join(import.meta.dirname, "..", "..", "scripts", "verification", "sign-off.ts");
   const tokenOfRun = (): string => {
     const run = spawnSync(process.execPath, [script, "--range", `${base}..HEAD`], { cwd: root, encoding: "utf8" });
@@ -311,22 +394,21 @@ test("the redaction key is per run: two runs print different tokens for the same
   assert.notEqual(tokenOfRun(), tokenOfRun(), "a constant key would make a token a stable public handle of the address");
 });
 
-test("agent checkout: a commit made in a checkout the harness made for an agent must be the agent identity, whatever its marks", () => {
+test("agent checkout: custody classification remains independent of the configured native identity", () => {
   const { root, git } = repository();
   assert.equal(isAgentCheckout(root), false, "a plain repository is no agent checkout");
   git(["config", AGENT_CHECKOUT_KEY, "true"]);
   assert.equal(isAgentCheckout(root), true);
-  // The review's plant: committer, author and sign-off all a person's own — no agent mark at all.
-  const refusal = judge(root, signedBy(PERSONAL), PERSONAL, PERSONAL, true) ?? "";
-  assert.match(refusal, /agent commit and its author is <redacted [0-9a-f]{12}>/u);
-  assert.ok(refusal.endsWith(`(this checkout is an agent's: its ${AGENT_CHECKOUT_KEY} is set, so user.name and user.email are ${AGENT.name} <${AGENT.email}>)`), refusal);
+  assert.equal(judge(root, signedBy(PERSONAL), PERSONAL, PERSONAL, true), null);
+  const refusal = judge(root, "fix: no DCO\n", PERSONAL, PERSONAL, true) ?? "";
+  assert.match(refusal, /custody-marked commit has no "Signed-off-by" trailer naming its committer/u);
+  assert.ok(refusal.endsWith(`(${AGENT_CHECKOUT_KEY} records custody; sign off with Git's configured committer identity)`), refusal);
   assert.equal(judge(root, signedBy(AGENT), AGENT, AGENT, true), null);
 });
 
 // ---------------------------------------------------------------------------
-// THE AGENT IDENTITY: an agent commit is the project's identity throughout —
-// author, committer and every sign-off — read from ONE declared source; a
-// human outside contributor keeps the ordinary DCO.
+// THE PROJECT PUBLICATION IDENTITY has one declared source. Native author,
+// committer and contributor attribution remain Git's own recorded identities.
 // ---------------------------------------------------------------------------
 
 const AGENT = ROOT_POLICY.workflow.commitIdentity.agent;
@@ -342,17 +424,15 @@ test("agent identity: declared once — the root policy is its one source, and n
   assert.deepEqual(spelled, ["src/kernel/root-policy.ts"], "the identity is read from the policy, never restated");
 });
 
-test("commit-msg: an agent commit whose sign-off, author or committer is a person's own is refused, each named", () => {
+test("commit-msg: configured native roles and additional sign-offs are preserved, with the actual committer's DCO", () => {
   const { root } = repository();
   assert.equal(judge(root, signedBy(AGENT), AGENT, AGENT), null, "the project identity throughout passes (liveness)");
-  // The incident: an extra sign-off with the person's own address beside the agent's.
-  assert.match(judge(root, signedBy(AGENT, PERSONAL), AGENT, AGENT) ?? "", /Signed-off-by trailer is <redacted [0-9a-f]{12}>, not the project's agent identity/u);
-  assert.match(judge(root, signedBy(AGENT), AGENT, PERSONAL) ?? "", /author is <redacted [0-9a-f]{12}>/u);
-  // A person's committer signing off as themselves, on a commit authored by the agent identity.
-  assert.match(judge(root, signedBy(PERSONAL), PERSONAL, AGENT) ?? "", /committer is <redacted [0-9a-f]{12}>/u);
-  // The agent's domain is an agent mark too: a different name or mailbox in it is not the identity.
+  assert.equal(judge(root, signedBy(AGENT, PERSONAL), AGENT, AGENT), null);
+  assert.equal(judge(root, signedBy(AGENT), AGENT, PERSONAL), null);
+  assert.equal(judge(root, signedBy(PERSONAL), PERSONAL, AGENT), null);
+  assert.match(judge(root, signedBy(AGENT), PERSONAL, AGENT) ?? "", /has no "Signed-off-by" trailer naming its committer/u);
   const sameDomain = { name: "someone", email: `someone@${AGENT.email.split("@")[1]!}` };
-  assert.match(judge(root, signedBy(sameDomain), sameDomain, sameDomain) ?? "", /not the project's agent identity/u);
+  assert.equal(judge(root, signedBy(sameDomain), sameDomain, sameDomain), null);
 });
 
 test("commit-msg: a human outside contributor keeps the ordinary DCO — their own name and address, signed off as committer", () => {
@@ -361,27 +441,22 @@ test("commit-msg: a human outside contributor keeps the ordinary DCO — their o
   assert.equal(judge(root, signedBy(PERSONAL, { name: "Co Author", email: "co@example.invalid" }), PERSONAL, PERSONAL), null, "a human's chain of sign-offs is theirs");
 });
 
-test("CI: a pull request a declared agent account opened brings agent commits only; a human's pull request keeps the DCO", () => {
+test("CI: declared agent account custody and a native project's domain keep the actual committer DCO", () => {
   const { root, git } = repository();
   const base = commit(git, root, "base.txt", `base\n\n${SIGNED}`);
   // A commit that looks human (the test identity, properly signed off).
   commit(git, root, "human.txt", `human\n\n${SIGNED}`);
   assert.deepEqual(unsignedCommits(root, `${base}..HEAD`), [], "in a human's pull request, the ordinary DCO holds");
-  const refused = unsignedCommits(root, `${base}..HEAD`, { agentPullRequest: true });
-  assert.deepEqual(refused.map((line) => /its (\S+)(?: trailer)? is|its (message) names/u.exec(line)?.slice(1).find((role) => role !== undefined)), ["author", "committer", "Signed-off-by", "message"], "in an agent's pull request, a person's identity is refused, each role named");
+  assert.deepEqual(unsignedCommits(root, `${base}..HEAD`, { agentPullRequest: true }), [], "declared account custody does not substitute native identity");
   assert.equal(isAgentAccount(ROOT_POLICY.workflow.commitIdentity.agentAccounts[0]!), true);
   assert.equal(isAgentAccount("an-outside-contributor"), false);
 
-  // An agent-identity commit carrying a person's extra sign-off is refused by its marks alone.
+  // A project's native commit keeps contributor-supplied additional sign-offs.
   const agentEnvironment = { GIT_AUTHOR_NAME: AGENT.name, GIT_AUTHOR_EMAIL: AGENT.email, GIT_COMMITTER_NAME: AGENT.name, GIT_COMMITTER_EMAIL: AGENT.email };
   writeFileSync(join(root, "agent.txt"), "agent\n");
   git(["add", "--", "agent.txt"]);
   git(["commit", "-q", "-m", signedBy(AGENT, PERSONAL)], agentEnvironment);
-  const agentLines = unsignedCommits(root, "HEAD~1..HEAD");
-  assert.equal(agentLines.length, 2, "the trailer, and the address its message names");
-  assert.match(agentLines[0]!, /Signed-off-by trailer is <redacted [0-9a-f]{12}>/u);
-  assert.match(agentLines[1]!, /its message names <redacted [0-9a-f]{12}>/u);
-  assert.doesNotMatch(agentLines.join("\n"), /A Person|person@/u, "the range refusals never echo the person");
+  assert.deepEqual(unsignedCommits(root, "HEAD~1..HEAD", { agentPullRequest: true }), []);
 });
 
 test("the commit-records workflow checks out the base and only fetches the branch's commits — a spelling pin, not a boundary (a pull_request run uses the branch's copy; the boundary is the door App, #67)", () => {
