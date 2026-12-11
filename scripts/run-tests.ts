@@ -171,7 +171,7 @@ export type SupervisedRun = Readonly<{
    * (the `npm test` wrapper) exiting — the run is stopped with everything it
    * started, never left running as an orphan.
    */
-  ending: "exited" | "stalled" | "ceiling" | "signal" | "unverified" | "launcher-exited";
+  ending: SupervisedCommand["ending"] | "launcher-exited";
   elapsedMs: number;
   /** Descendants still running when the run ended, killed by the supervisor (detached ones included). */
   killedDescendants: readonly number[];
@@ -244,6 +244,12 @@ export async function superviseRun(
       return ended("stalled");
     case "ceiling":
       return ended("ceiling");
+    case "cpu-exhausted":
+    case "cpu-rlimit":
+    case "hung":
+    case "output-exceeded":
+    case "unmeasurable":
+      return ended(run.ending);
     case "stopped":
     case "signal":
       write(`[run-tests] vitest terminated (${run.supervision?.interrupted === true || run.ending === "stopped" ? "interrupted" : `signal ${String(-(run.status ?? 0))}`})\n`);
