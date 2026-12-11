@@ -93,7 +93,7 @@ function makeShell(): ShellApi {
   };
 }
 
-function quietFeeds(chatsReader: () => Promise<unknown>): void {
+function quietFeeds(chatsReader: (projectIds: readonly string[]) => Promise<readonly string[]>): void {
   setSwitchReaders({
     chats: chatsReader,
     pulse: async () => {

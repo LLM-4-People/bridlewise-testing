@@ -97,6 +97,7 @@ const API_BASE = DEFAULT_API_BASE;
 export async function fetchJson<T>(
   path: string,
   init?: RequestInit & { timeoutMs?: number },
+  deadline?: number,
 ): Promise<T> {
   // `attempt` exists solely for the csrf retry below — every other failure
   // leaves on its first throw. A loop rather than a second function, so the
@@ -105,7 +106,10 @@ export async function fetchJson<T>(
   for (let attempt = 0; ; attempt += 1) {
     const controller = new AbortController();
     const timeoutMs = init?.timeoutMs ?? requestBudgetMs(DEFAULT_REQUEST_TIMEOUT_MS);
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    // A multi-page read owns one monotonic deadline across pages and CSRF retries.
+    const remainingMs = deadline === undefined ? Infinity : Math.ceil(deadline - performance.now());
+    if (remainingMs <= 0) throw new ClientTimeoutError();
+    const timer = setTimeout(() => controller.abort(), Math.min(timeoutMs, remainingMs));
     // One watch per request, ended by exactly one of `responded` / `failed` /
     // `release`. This is the ONLY place in the client that gets to have an
     // opinion about whether the server is reachable.
@@ -157,7 +161,10 @@ export async function fetchJson<T>(
         throw new ClientError(code, msg, res.status);
       }
 
-      const parsed = (await res.json()) as T;
+      const parsed = await res.json().catch((error: unknown) => {
+        if (error instanceof SyntaxError) throw new ClientError("malformed", "Expected a valid JSON response");
+        throw error;
+      }) as T;
       // A PRINCIPLED REFUSAL THAT TRAVELED IN A 200 ENVELOPE is reconstructed
       // HERE, at the one door every request already passes — block reads and
       // the hand routes alike (the git-ops family joined the envelope after
@@ -171,6 +178,11 @@ export async function fetchJson<T>(
       if (refusal !== null) throw refusal;
       return parsed;
     } catch (err) {
+      if (controller.signal.aborted && remainingMs < timeoutMs) {
+        // A caller with little time left cannot diagnose a connection outage.
+        watch.release();
+        throw new ClientTimeoutError();
+      }
       if (err instanceof ClientError) {
         // The csrf retry (see the header): exactly one, for exactly this
         // code, on a fresh request through this same door.
@@ -186,10 +198,8 @@ export async function fetchJson<T>(
         else watch.release();
         throw new ClientTimeoutError();
       }
-      // A rejection that is neither typed nor an abort is a refused socket, a
-      // DNS failure or a dropped connection: no response was produced at all.
-      // The watch is idempotent, so a malformed-JSON failure AFTER a real
-      // response cannot rewrite an answered request into an outage.
+      // A transport failure may occur before the headers or while reading the
+      // body. The idempotent watch preserves an already observed response.
       watch.failed("refused");
       throw new ClientError("network", String(err));
     } finally {
@@ -312,11 +322,13 @@ export type ReadOptions = Readonly<{
   params?: Readonly<Record<string, string>>;
   /** Override the default cache lifetime. */
   ttlMs?: number;
-  /** Bypass the cache and force a network round trip. */
-  force?: boolean;
   /** Bus events that should drop this entry when they fire. */
   invalidateOn?: readonly string[];
-}>;
+} & (
+  | { force?: boolean; deadline?: never }
+  /** An absolute performance.now() deadline belongs to a caller's own network request. */
+  | { force: true; deadline: number }
+)>;
 
 function isFresh(entry: CacheEntry, now: number): boolean {
   return entry.ttlMs > 0 && now - entry.storedAt < entry.ttlMs;
@@ -501,7 +513,7 @@ function issue<T>(
     throw err;
   };
 
-  const request = fetchJson<BlockResponse<T>>(path, { headers })
+  const request = fetchJson<BlockResponse<T>>(path, { headers }, opts.deadline)
     .then((response) => {
       // Discard a superseded response: a newer request for the same key was
       // issued while this one was open, so writing this into the cache would
@@ -541,7 +553,9 @@ function issue<T>(
       if (inflight.get(key) === request) inflight.delete(key);
     });
 
-  inflight.set(key, request as Promise<BlockResponse<unknown>>);
+  // Ordinary readers share the same request and its normal timeout. A forced
+  // read with a caller's deadline must never shorten an unrelated reader's wait.
+  if (opts.deadline === undefined) inflight.set(key, request as Promise<BlockResponse<unknown>>);
   return request as Promise<BlockResponse<T>>;
 }
 

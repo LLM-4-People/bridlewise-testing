@@ -128,7 +128,7 @@ describe("A. the complete client.ts inventory of each tree", () => {
       // fold's own door, the RunPane stop's precedent)
       "executeSchemaAction",
       "getUiSchemaValues", // read — the live signal channel
-      "listChats", // read
+      "listChatsBatch", // read — the switch feed's batched population read
       "listDirectories", // read — the picker's directory listing
       "listDirectoryRoots", // read — the picker's allowed starting points
       "listRecycledFiles", // read — file recycle bin

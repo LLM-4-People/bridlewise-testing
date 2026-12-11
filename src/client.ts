@@ -55,6 +55,7 @@ import {
   addChat,
   selectChat,
   replaceChatsForProject,
+  replaceChatsForProjects,
   removeChatsForProject,
   updateChatInStore,
   removeChat,
@@ -119,6 +120,7 @@ import {
 } from "./state/telemetry";
 import {
   API_IDENTITY_HEADER,
+  CHATS_BATCH_MAX_PROJECTS,
   GATEWAY_UNREACHED_STATUSES,
   LIVE_STREAM_PATH,
   LIVE_STREAM_REFUSED_RETRY_MS,
@@ -126,7 +128,7 @@ import {
   isTerminalSseEventType,
 } from "../shared/constants.ts";
 import { resolveStatus } from "../shared/errors.ts";
-import { fetchJson, fireInvalidation, onInvalidation } from "./data/broker.ts";
+import { fetchJson, fireInvalidation, invalidate, onInvalidation, read } from "./data/broker.ts";
 import { ClientError, ClientTimeoutError } from "./data/errors.ts";
 import { absenceReason, refusalReason } from "./data/absence.ts";
 import {
@@ -182,12 +184,13 @@ import {
 import { applyUiControlAction } from "./state/ui-control";
 import {
   DEFAULT_API_BASE,
+  DEFAULT_REQUEST_TIMEOUT_MS,
   HYDRATED_TOOL_CALL_RECONCILE_MAX_MS,
   HYDRATED_TOOL_CALL_RECONCILE_POLL_MS,
 } from "./client-config";
 import { formatErrorMessage } from "./data/error-messages";
 import { clientWarn } from "./client-debug";
-import type { MessageView, MetricsSnapshotView, HistoryPageView, RecycledFile } from "../shared/wire-types";
+import type { MessageView, MetricsSnapshotView, HistoryPageView, ProjectChatsBatch, RecycledFile } from "../shared/wire-types";
 
 // Re-export the project/chat/auto-check types so the public API stays on
 // client.ts (components import types from here, not from state/).
@@ -391,6 +394,153 @@ export async function listChats(projectId: string): Promise<readonly ChatSummary
     list => replaceChatsForProject(projectId, list),
     () => chatsGeneration() === generation,
   );
+}
+
+const CHATS_BY_PROJECTS_BLOCK = "chats.byProjects";
+
+async function readChatsBatchPage(
+  projectIds: readonly string[],
+  cursor: string | undefined,
+  seenChatIds: Set<string>,
+  deadline: number,
+): Promise<ProjectChatsBatch<ChatSummary>> {
+  const params: Record<string, string> = { projectIds: projectIds.join(",") };
+  if (cursor !== undefined) params.cursor = cursor;
+  const page = await read<ProjectChatsBatch<ChatSummary>>(CHATS_BY_PROJECTS_BLOCK, { params, ttlMs: 0, force: true, deadline })
+    .finally(() => invalidate(CHATS_BY_PROJECTS_BLOCK));
+  if (!page || typeof page !== "object" || !page.byProject || typeof page.byProject !== "object"
+    || Array.isArray(page.byProject) || !Array.isArray(page.deferredProjectIds)) {
+    throw new ClientError("malformed", "Expected project chat lists and their continuation");
+  }
+
+  // A project can occur in exactly one part of this page. An omitted project
+  // is absent, which differs from an owned project with an empty list.
+  const unanswered = new Set(projectIds);
+  function takeProject(projectId: string): void {
+    if (!unanswered.delete(projectId)) throw new ClientError("malformed", "Unexpected or repeated project in the batched chats read");
+  }
+  function takeRows(projectId: string, rows: readonly ChatSummary[]): void {
+    takeProject(projectId);
+    if (!Array.isArray(rows)) throw new ClientError("malformed", "Expected a list of chats for each project");
+    for (const row of rows) {
+      if (!row || typeof row.id !== "string" || !row.id || row.projectId !== projectId
+        || typeof row.title !== "string" || typeof row.createdAt !== "string" || typeof row.updatedAt !== "string"
+        || (row.modelId !== null && typeof row.modelId !== "string") || typeof row.pinned !== "boolean"
+        || seenChatIds.has(row.id)) {
+        throw new ClientError("malformed", "Unexpected or repeated chat in a project list");
+      }
+      seenChatIds.add(row.id);
+    }
+  }
+
+  for (const [id, rows] of Object.entries(page.byProject)) takeRows(id, rows);
+  for (const id of page.deferredProjectIds) takeProject(id);
+  if (page.deferredProjectIds.length === projectIds.length) throw new ClientError("malformed", "The batched chats read deferred every project");
+  if (cursor !== undefined && Object.keys(page.byProject).length > 0) throw new ClientError("malformed", "A cursor read returned a whole project list");
+  if (page.partial !== null) {
+    const part = page.partial;
+    if (!part || typeof part !== "object" || (part.nextCursor !== null && (typeof part.nextCursor !== "string" || !part.nextCursor))) {
+      throw new ClientError("malformed", "Expected a chat continuation with its next cursor");
+    }
+    takeRows(part.projectId, part.rows);
+    if (part.nextCursor !== null && !part.rows.length) throw new ClientError("malformed", "The chat continuation returned no rows");
+  }
+  return page;
+}
+
+/** Read all the requested chat lists, publishing complete owned groups once.
+ * The feed retries omitted groups and groups whose page failed in transit. */
+export async function listChatsBatch(projectIds: readonly string[]): Promise<readonly string[]> {
+  const ids = [...new Set(projectIds)];
+  if (ids.length > CHATS_BATCH_MAX_PROJECTS || ids.some(id => !id || id.includes(","))) {
+    throw new ClientError("malformed", "Invalid project ids for the batched chats read");
+  }
+  const generation = chatsGeneration();
+  const lanes = ids.map(id => [id, claimLane(`project-chats:${id}`)] as const);
+  const complete = new Map<string, readonly ChatSummary[]>();
+  const seenChatIds = new Set<string>();
+  const deadline = performance.now() + DEFAULT_REQUEST_TIMEOUT_MS;
+  function requireTimeRemaining(): void {
+    if (performance.now() >= deadline) throw new ClientTimeoutError("The batched chats read exceeded its continuation budget");
+  }
+  let deferred: readonly string[] = ids;
+  let continuation: { projectId: string; rows: ChatSummary[]; cursor: string; seen: Set<string> } | undefined;
+  const failures: Array<{ error: ClientError; projectCount: number }> = [];
+  try {
+    while (deferred.length || continuation) {
+      requireTimeRemaining();
+      const asked: readonly string[] = continuation ? [continuation.projectId] : deferred;
+      let page: ProjectChatsBatch<ChatSummary> | undefined;
+      try {
+        page = await readChatsBatchPage(asked, continuation?.cursor, seenChatIds, deadline);
+      } catch (error) {
+        if (!(error instanceof ClientError) || chatsGeneration() !== generation) throw error;
+        const status = error.statusCode;
+        const temporaryHttpFailure = status === 429 ||
+          (status !== undefined && status >= 500 && status < 600 && refusalReason(error) === null);
+        if (!isOfflineError(error) && !temporaryHttpFailure) throw error;
+        failures.push({ error, projectCount: asked.length });
+      }
+      if (chatsGeneration() !== generation) {
+        clientWarn("load", "batched chats load discarded — its context is no longer selected");
+        return ids;
+      }
+      if (!continuation) deferred = page?.deferredProjectIds ?? [];
+      if (!page) {
+        // A failed cursor loses only its own prefix. Deferred groups still
+        // have their own request; a failed deferred batch is never requeued.
+        continuation = undefined;
+        continue;
+      }
+      for (const [projectId, rows] of Object.entries(page.byProject)) complete.set(projectId, rows);
+      const part = page.partial;
+      if (part === null) {
+        continuation = undefined; // An omitted cursor subject disappeared while paging.
+        continue;
+      }
+      const rows: ChatSummary[] = continuation?.rows ?? [];
+      for (const row of part.rows) rows.push(row);
+      if (part.nextCursor === null) {
+        complete.set(part.projectId, rows);
+        continuation = undefined;
+      } else {
+        const seen: Set<string> = continuation?.seen ?? new Set<string>();
+        if (seen.has(part.nextCursor)) throw new ClientError("malformed", "The chat continuation repeated a cursor");
+        seen.add(part.nextCursor);
+        continuation = { projectId: part.projectId, rows, cursor: part.nextCursor, seen };
+      }
+    }
+    // Preserve the original error for the feed's existing whole-batch failure
+    // path when every group is unanswered. The feed reports that error itself.
+    const unhandled = complete.size === 0 ? failures.shift() : undefined;
+    if (unhandled) throw unhandled.error;
+  } finally {
+    for (const { error, projectCount } of failures) {
+      clientWarn("load", `batched chats page for ${projectCount} projects failed`, error);
+    }
+  }
+
+  // No await between the generation checks and the store publication. An
+  // overlapping listChats or newer batch wins only its own project lanes.
+  const missing: string[] = [];
+  const landing: Array<readonly [string, readonly ChatSummary[]]> = [];
+  const publishedClaims: StoreWriteGeneration[] = [];
+  for (const [id, lane] of lanes) {
+    const list = complete.get(id);
+    const key = `project-chats:${id}` as const;
+    if (!newestOnLane(key, lane)) {
+      if (!laneGenerations.get(key)?.published) missing.push(id);
+    } else if (list === undefined) missing.push(id);
+    else {
+      landing.push([id, list]);
+      publishedClaims.push(lane);
+    }
+  }
+  if (chatsGeneration() !== generation) return ids;
+  requireTimeRemaining();
+  replaceChatsForProjects(landing);
+  for (const claim of publishedClaims) claim.published = true;
+  return missing;
 }
 
 export async function createChat(
@@ -1620,7 +1770,26 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 // supersede a chat-history load. Add a lane, not a second mechanism.
 type StoreWriteLane = "chat-history" | "timeline-query" | `project-chats:${string}`;
 
-const laneGenerations = new Map<StoreWriteLane, number>();
+interface StoreWriteGeneration {
+  readonly id: number;
+  published: boolean;
+}
+
+const laneGenerations = new Map<StoreWriteLane, StoreWriteGeneration>();
+
+/** Take the next generation of a lane: a load started now supersedes every earlier one on it. */
+function claimLane(lane: StoreWriteLane): StoreWriteGeneration {
+  const claim = { id: (laneGenerations.get(lane)?.id ?? 0) + 1, published: false };
+  laneGenerations.set(lane, claim);
+  return claim;
+}
+
+/** Whether a load is still the newest on its lane; a superseded one is said (and loses the right to write). */
+function newestOnLane(lane: StoreWriteLane, generation: StoreWriteGeneration): boolean {
+  if (laneGenerations.get(lane) === generation) return true;
+  clientWarn("load", `superseded ${lane} load discarded (generation ${generation.id})`);
+  return false;
+}
 
 /**
  * Run a load and apply its result to the shared stores only if it is still
@@ -1638,19 +1807,16 @@ async function loadLatestOnly<T>(
   applyToStores: (value: T) => void,
   isStillCurrent?: () => boolean,
 ): Promise<T> {
-  const generation = (laneGenerations.get(lane) ?? 0) + 1;
-  laneGenerations.set(lane, generation);
+  const generation = claimLane(lane);
   const value = await fetchLatest();
   // ── no `await` from here to the end of applyToStores ──
-  if (laneGenerations.get(lane) !== generation) {
-    clientWarn("load", `superseded ${lane} load discarded (generation ${generation})`);
-    return value;
-  }
+  if (!newestOnLane(lane, generation)) return value;
   if (isStillCurrent !== undefined && !isStillCurrent()) {
     clientWarn("load", `${lane} load discarded — its context is no longer selected`);
     return value;
   }
   applyToStores(value);
+  generation.published = true;
   return value;
 }
 

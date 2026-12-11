@@ -41,6 +41,7 @@ export const DB_READ_METHODS = [
   "messageBelongsToUser",
   // chats
   "listChats",
+  "listChatsForProjects",
   "listTrash",
   "getChat",
   // messages
