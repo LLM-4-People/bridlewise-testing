@@ -31,6 +31,8 @@ import {
   frozenRecordsStep,
 } from "../../src/workflow/harness-commands.ts";
 import { regenerateRoadmapPage } from "../../src/workflow/roadmap-page.ts";
+import { currentConfigContractArtifact } from "../../src/workflow/auto-generator.ts";
+import { getConfigContractArtifact } from "../../src/kernel/config-contracts.ts";
 import { ARCHITECTURE_MANIFEST } from "../../src/architecture-manifest.ts";
 import { ARCHITECTURE_MODULES_PATH, architectureModulesText } from "../../src/workflow/architecture-module-entries.ts";
 import { HARNESS_COMMAND_SCHEMA_VERSION, parseHarnessCommandResult, resultHasFail, type HarnessCommandResult } from "../../src/workflow/command-result.ts";
@@ -1286,16 +1288,23 @@ test("HarnessCommands: one regenerate converges after a contract source edit, an
   const bytes = () => outputs.map((path) => sha256(readFileSync(path, "utf8")));
   try {
     const stale = readFileSync(outputs[0]!, "utf8");
+    const staticArtifact = getConfigContractArtifact();
+    assert.equal(stale, `${canonicalJson(staticArtifact)}\n`, "the negative control is the real imported-policy artifact");
     appendFileSync(join(engine, contract.sourcePath), "\n// convergence witness\n");
     await harnessRegenerate(engine, { write: true });
     const afterFirst = bytes();
     assert.notEqual(readFileSync(outputs[0]!, "utf8"), stale, "the first pass rewrites the artifact for the new source pin");
     await harnessRegenerate(engine, { write: true });
     assert.deepEqual(bytes(), afterFirst, "a second regenerate must change nothing");
-    const current = await harnessCheck(engine, { skipTypecheck: true });
-    assert.equal(current.result.configSchemaArtifact.status, "pass");
+    // Read the fresh schema through the same file-truthful owner the
+    // regenerate arm uses. A full positive check repeats unrelated scans;
+    // the full negative check below still owns refusal propagation.
+    const current = currentConfigContractArtifact(engine);
+    assert.equal(current.sourceSha256, sha256(readFileSync(join(engine, contract.sourcePath))));
+    assert.notEqual(current.sourceSha256, staticArtifact.sourceSha256, "the changed contract must leave the imported policy pin behind");
+    assert.equal(readFileSync(outputs[0]!, "utf8"), `${canonicalJson(current)}\n`);
     writeFileSync(outputs[0]!, stale);
-    const refused = await harnessCheck(engine, { skipTypecheck: true });
+    const refused = await harnessCheck(engine, { skipTypecheck: true, skipArchitecture: true, skipInventory: true });
     assert.equal(refused.result.configSchemaArtifact.status, "fail");
     assert.equal(refused.result.allPassed, false);
   } finally {
