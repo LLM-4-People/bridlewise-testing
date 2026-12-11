@@ -5,6 +5,9 @@
 # from the builder-owned configuration.
 
 primary:
+  - &demo
+    title: Demo
+    path: /run/
   - title: Quickstart
     path: /quickstart/
   - title: Docs
@@ -13,8 +16,6 @@ primary:
     path: /floor/roadmap/
   - title: Decisions
     path: /decisions/
-  - title: Evidence
-    path: /evidence/
   - title: Limits
     path: /security/
 
@@ -27,8 +28,7 @@ sections:
         path: /cli/
       - title: Codespaces
         path: /codespaces/
-      - title: Run record
-        path: /run/
+      - *demo
       - title: Policy lab
         path: /policy-lab/
       - title: FAQ
