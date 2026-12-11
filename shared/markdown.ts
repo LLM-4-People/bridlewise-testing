@@ -63,10 +63,27 @@
 type Collector = Readonly<{
   links: { target: string; line: number }[];
   codeSpans: { text: string; line: number }[];
+  writing?: MarkdownWritingSpan[];
+  writingState?: { nextUnit: number; ignoredLines: Set<number> };
+  htmlDiscovery?: Readonly<{
+    originalSource: string;
+    restore(value: string): string;
+    markerAt(value: string, at: number): string | undefined;
+    escaped: Set<string>;
+  }>;
 }>;
 
 /** The scan's context: the reference definitions in force, and the collector (absent when rendering). */
-type InlineContext = Readonly<{ definitions: ReadonlyMap<string, string>; collector?: Collector }>;
+type InlineContext = Readonly<{
+  definitions: ReadonlyMap<string, string>;
+  collector?: Collector;
+  writingKind?: "prose" | "label";
+  /** A data cell may begin with a status or another literal value. */
+  tableValue?: true;
+  writingCursor?: { atStart: boolean; unit: string; lastLine?: number };
+  quoted?: boolean;
+  fileDescription?: boolean;
+}>;
 
 const NO_DEFINITIONS: ReadonlyMap<string, string> = new Map();
 
@@ -187,7 +204,7 @@ export function linkifyStreamText(text: string): readonly StreamSegment[] {
 // ── Inline parser ───────────────────────────────────────────────────────────
 
 /** Bare URLs the model wrote without markdown link syntax. */
-const AUTOLINK_RE = /https?:\/\/[^\s<>"'`\\]+/y;
+const AUTOLINK_RE = /(?:https?:\/\/|mailto:)[^\s<>"'`\\]+/y;
 /** Trailing characters that are almost always sentence punctuation, not URL. */
 const AUTOLINK_TRAIL = /[.,;:!?)\]}'"]+$/;
 /** Punctuation a backslash may escape (CommonMark's set). */
@@ -274,11 +291,23 @@ function backtickRun(input: string, index: number): number {
   return n;
 }
 
+/** The next closing backtick run of exactly the opener's length. */
+function closingBacktickRun(input: string, at: number, run: number): number {
+  for (let next = input.indexOf("`", at + run); next !== -1; next = input.indexOf("`", next + backtickRun(input, next))) {
+    if (backtickRun(input, next) === run) return next;
+  }
+  return -1;
+}
+
 function scanInline(input: string, context: InlineContext = { definitions: NO_DEFINITIONS }, line = 1): readonly InlineNode[] {
   const nodes: InlineNode[] = [];
   let i = 0;
   let text = "";
+  let textAt = 0;
   const lineAt = (index: number): number => line + linesBefore(input, index);
+  const writingCursor: { atStart: boolean; unit: string; lastLine?: number } = context.writingCursor ?? { atStart: !context.tableValue, unit: `markdown:${context.collector?.writingState?.nextUnit ?? 0}` };
+  if (context.writingCursor === undefined && context.collector?.writingState !== undefined) context.collector.writingState.nextUnit += 1;
+  const inlineContext = { ...context, writingCursor };
   const collect = (target: string, index: number): void => {
     context.collector?.links.push({ target, line: lineAt(index) });
   };
@@ -290,7 +319,7 @@ function scanInline(input: string, context: InlineContext = { definitions: NO_DE
    */
   const pushLink = (destination: string, linkText: string, index: number, wordsAt: number, inline: boolean): void => {
     if (inline) collect(destination, index);
-    const children = scanInline(linkText, context, lineAt(wordsAt));
+    const children = scanInline(linkText, inlineContext, lineAt(wordsAt));
     if (isSafeLinkTarget(destination)) {
       nodes.push({ type: "link", href: safeHref(destination), children });
     } else {
@@ -303,8 +332,43 @@ function scanInline(input: string, context: InlineContext = { definitions: NO_DE
   function flushText(): void {
     if (text.length > 0) {
       nodes.push({ type: "text", text });
+      if (context.collector?.writing !== undefined && context.quoted !== true) {
+        for (const [offset, part] of text.split("\n").entries()) {
+          if (part.trim().length === 0 && writingCursor.lastLine === undefined) continue;
+          const physicalLine = lineAt(textAt) + offset;
+          if (context.collector.writingState?.ignoredLines.has(physicalLine)) continue;
+          const hasWord = /[\p{L}\p{N}]/u.test(part);
+          const separator = writingCursor.lastLine !== undefined && physicalLine > writingCursor.lastLine
+            ? "\n".repeat(physicalLine - writingCursor.lastLine) : "";
+          context.collector.writing.push({
+            text: separator + part,
+            line: physicalLine,
+            kind: context.writingKind ?? "prose",
+            unit: writingCursor.unit,
+            ...(writingCursor.atStart && hasWord ? { sentenceStart: true as const } : {}),
+          });
+          writingCursor.lastLine = physicalLine;
+          if (hasWord) writingCursor.atStart = false;
+        }
+      }
       text = "";
     }
+  }
+  function emitOpaque(at: number): void {
+    const writing = context.collector?.writing;
+    const physicalLine = lineAt(at);
+    if (writing === undefined || context.quoted === true || context.collector?.writingState?.ignoredLines.has(physicalLine)) return;
+    if (writingCursor.lastLine !== undefined && physicalLine > writingCursor.lastLine) {
+      writing.push({ text: "\n".repeat(physicalLine - writingCursor.lastLine), line: physicalLine,
+        kind: context.writingKind ?? "prose", unit: writingCursor.unit });
+    }
+    writing.push({ text: "", line: physicalLine, kind: context.writingKind ?? "prose", unit: writingCursor.unit, opaque: true });
+    writingCursor.atStart = false;
+    writingCursor.lastLine = physicalLine;
+  }
+  function appendText(value: string, at: number): void {
+    if (text.length === 0) textAt = at;
+    text += value;
   }
 
   while (i < input.length) {
@@ -313,8 +377,13 @@ function scanInline(input: string, context: InlineContext = { definitions: NO_DE
     // Backslash escape: `\*` is a literal asterisk, not an emphasis marker.
     if (ch === "\\") {
       const next = input[i + 1];
+      if (next === "<" || next === "{") {
+        const discovery = context.collector?.htmlDiscovery;
+        const marker = discovery?.markerAt(input, i + 2);
+        if (marker !== undefined) discovery!.escaped.add(marker);
+      }
       if (next !== undefined && ESCAPABLE.test(next)) {
-        text += next;
+        appendText(next, i);
         i += 2;
         continue;
       }
@@ -325,12 +394,9 @@ function scanInline(input: string, context: InlineContext = { definitions: NO_DE
     // markers (and link syntax) inside a code span are literal.
     if (ch === "`") {
       const run = backtickRun(input, i);
-      let close = -1;
-      for (let j = input.indexOf("`", i + run); j !== -1; j = input.indexOf("`", j + backtickRun(input, j))) {
-        if (backtickRun(input, j) === run) { close = j; break; }
-      }
+      const close = closingBacktickRun(input, i, run);
       if (close === -1) {
-        text += input.slice(i, i + run);
+        appendText(input.slice(i, i + run), i);
         i += run;
         continue;
       }
@@ -338,6 +404,14 @@ function scanInline(input: string, context: InlineContext = { definitions: NO_DE
       const raw = input.slice(i + run, close).replace(/\n/gu, " ");
       const code = raw.length > 1 && raw.startsWith(" ") && raw.endsWith(" ") && raw.trim().length > 0 ? raw.slice(1, -1) : raw;
       context.collector?.codeSpans.push({ text: code, line: lineAt(i) });
+      if (code.trim().length > 0) emitOpaque(i);
+      if (i === 0 && context.fileDescription === true && context.quoted !== true
+        && /\.[a-zA-Z0-9]+$/u.test(code) && !isSafeLinkTarget(code)) {
+        const description = input.slice(close + run);
+        if (description.trim().length > 0) context.collector?.writing?.push({
+          kind: "file-description", subject: code, text: description, line: lineAt(close + run),
+        });
+      }
       nodes.push({ type: "code", code });
       i = close + run;
       continue;
@@ -348,7 +422,7 @@ function scanInline(input: string, context: InlineContext = { definitions: NO_DE
       const close = findClosingMarker(input, i + 2, "~~");
       if (close !== -1) {
         flushText();
-        nodes.push({ type: "strike", children: scanInline(input.slice(i + 2, close), context, lineAt(i + 2)) });
+        nodes.push({ type: "strike", children: scanInline(input.slice(i + 2, close), inlineContext, lineAt(i + 2)) });
         i = close + 2;
         continue;
       }
@@ -359,7 +433,7 @@ function scanInline(input: string, context: InlineContext = { definitions: NO_DE
       const close = findClosingMarker(input, i + 2, "**");
       if (close !== -1) {
         flushText();
-        nodes.push({ type: "bold", children: scanInline(input.slice(i + 2, close), context, lineAt(i + 2)) });
+        nodes.push({ type: "bold", children: scanInline(input.slice(i + 2, close), inlineContext, lineAt(i + 2)) });
         i = close + 2;
         continue;
       }
@@ -370,7 +444,7 @@ function scanInline(input: string, context: InlineContext = { definitions: NO_DE
       const close = findClosingMarker(input, i + 1, "*");
       if (close !== -1) {
         flushText();
-        nodes.push({ type: "italic", children: scanInline(input.slice(i + 1, close), context, lineAt(i + 1)) });
+        nodes.push({ type: "italic", children: scanInline(input.slice(i + 1, close), inlineContext, lineAt(i + 1)) });
         i = close + 1;
         continue;
       }
@@ -393,7 +467,7 @@ function scanInline(input: string, context: InlineContext = { definitions: NO_DE
         } else {
           const full = input[textClose + 1] === "[" ? input.indexOf("]", textClose + 2) : -1;
           const label = full === -1 ? linkText : input.slice(textClose + 2, full) || linkText;
-          const destination = context.definitions.get(normalizeLabel(label));
+          const destination = context.definitions.get(normalizeLabel(context.collector?.htmlDiscovery?.restore(label) ?? label));
           if (destination !== undefined) {
             flushText();
             pushLink(destination, linkText, i, i + 1, false);
@@ -414,13 +488,14 @@ function scanInline(input: string, context: InlineContext = { definitions: NO_DE
           flushText();
           collect(raw, i);
           nodes.push({ type: "link", href: safeHref(raw), children: [{ type: "text", text: raw }] });
+          emitOpaque(i);
           i += raw.length;
           continue;
         }
       }
     }
 
-    text += ch;
+    appendText(ch, i);
     i += 1;
   }
 
@@ -434,20 +509,32 @@ function scanInline(input: string, context: InlineContext = { definitions: NO_DE
  * the opener literally, which is what makes streaming safe.
  */
 function findClosingMarker(input: string, start: number, marker: string): number {
-  let j = start;
-  while (j < input.length) {
-    const idx = input.indexOf(marker, j);
-    if (idx === -1) return -1;
-    const prev = input[idx - 1];
-    if (prev !== " " && prev !== "\t" && prev !== "\n" && prev !== undefined) return idx;
-    j = idx + marker.length;
+  let at = start;
+  while (at < input.length) {
+    if (input[at] === "\\" && input[at + 1] !== undefined && ESCAPABLE.test(input[at + 1]!)) {
+      at += 2;
+      continue;
+    }
+    // A literal code word cannot close the surrounding emphasis. Both scans
+    // use the same exact-run owner and retain unmatched backticks as text.
+    if (input[at] === "`") {
+      const run = backtickRun(input, at);
+      const close = closingBacktickRun(input, at, run);
+      at = close === -1 ? at + run : close + run;
+      continue;
+    }
+    if (input.startsWith(marker, at)) {
+      const previous = input[at - 1];
+      if (previous !== " " && previous !== "\t" && previous !== "\n" && previous !== undefined) return at;
+      at += marker.length;
+    } else at += 1;
   }
   return -1;
 }
 
 // ── Block parsers ───────────────────────────────────────────────────────────
 
-const FENCE_RE = /^ {0,3}(?:```|~~~)/;
+const FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 const HEADING_RE = /^( {0,3})(#{1,6})(?:[ \t]+(.*?))?[ \t]*$/;
 const HR_RE = /^[ \t]{0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
 const BLOCKQUOTE_RE = /^[ \t]{0,3}>[ \t]?(.*)$/;
@@ -456,14 +543,29 @@ const OL_RE = /^([ \t]*)(\d{1,9})[.)][ \t]+(.*)$/;
 /** A table delimiter row: `| --- | :--: |` (the row that MAKES it a table). */
 const TABLE_DELIM_RE = /^[ \t]{0,3}\|?[ \t]*:?-+:?[ \t]*(\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;
 
-/** ``` and ~~~ are both exactly three characters — the marker's fixed width. */
-const FENCE_MARKER_LEN = 3;
-
+/** A fence records its full chosen width; a shorter run cannot close it. */
 function matchFenceLine(line: string): { lang: string; marker: string } | null {
-  if (!FENCE_RE.test(line)) return null;
-  const trimmed = line.trimStart();
-  const marker = trimmed.slice(0, FENCE_MARKER_LEN);
-  return { lang: trimmed.slice(FENCE_MARKER_LEN).trim(), marker };
+  const found = FENCE_RE.exec(line);
+  return found === null ? null : { marker: found[1]!, lang: found[2]!.trim() };
+}
+
+/** Both rendering and reference extraction use the same closing-fence law. */
+function closesFence(opening: string, candidate: { marker: string; lang: string } | null): boolean {
+  return candidate !== null && candidate.marker[0] === opening[0]
+    && candidate.marker.length >= opening.length && candidate.lang === "";
+}
+
+/** Strip the four indentation columns that establish a literal code block. */
+function indentedCodeLine(line: string): string | null {
+  let columns = 0;
+  let offset = 0;
+  while (offset < line.length && columns < 4) {
+    if (line[offset] === " ") columns += 1;
+    else if (line[offset] === "\t") columns += 4 - columns % 4;
+    else return null;
+    offset += 1;
+  }
+  return columns < 4 ? null : line.slice(offset);
 }
 
 function indentWidth(line: string): number {
@@ -490,7 +592,7 @@ function collectDefinitions(lines: readonly string[]): Readonly<{ definitions: R
     const line = lines[i]!;
     const marker = matchFenceLine(line);
     if (fence !== undefined) {
-      if (marker !== null && marker.marker === fence && marker.lang === "") fence = undefined;
+      if (closesFence(fence, marker)) fence = undefined;
       continue;
     }
     if (marker !== null) {
@@ -536,6 +638,18 @@ export function parseProseBounded(
 /** One link destination or code span the document holds, with the 1-based line it starts on. */
 export type MarkdownLink = Readonly<{ target: string; line: number }>;
 export type MarkdownCodeSpan = Readonly<{ text: string; line: number }>;
+/** Author-owned text from this grammar; literal code and quoted blocks are absent. */
+export type MarkdownWritingSpan = Readonly<{
+  text: string;
+  line: number;
+  kind: "prose" | "label" | "file-description";
+  subject?: string;
+  sentenceStart?: true;
+  /** One visible paragraph, heading, list item or cell across formatting and soft wraps. */
+  unit?: string;
+  /** A literal inline word occupies grammar without publishing its bytes. */
+  opaque?: true;
+}>;
 
 /**
  * THE EXTRACTION, through the same grammar the renderer parses with: every
@@ -554,6 +668,111 @@ export function extractMarkdown(src: string): Readonly<{ links: readonly Markdow
   scanBlocks(lines, 0, lines.length, { definitions: found.definitions, collector }, 0, found.lines);
   const byLine = <T extends { line: number }>(items: T[]): readonly T[] => Object.freeze(items.map((item) => Object.freeze({ ...item })).sort((left, right) => left.line - right.line));
   return Object.freeze({ links: byLine(collector.links), codeSpans: byLine(collector.codeSpans) });
+}
+
+/** Collect writing through the renderer's existing block and inline grammar. */
+export function extractMarkdownWriting(src: string): readonly MarkdownWritingSpan[] {
+  return collectMarkdownWriting(src);
+}
+
+function collectMarkdownWriting(src: string, htmlDiscovery?: Collector["htmlDiscovery"]): readonly MarkdownWritingSpan[] {
+  const lines = src.split("\n");
+  const found = collectDefinitions((htmlDiscovery?.originalSource ?? src).split("\n"));
+  const collector: Collector = { links: [], codeSpans: [], writing: [], writingState: { nextUnit: 0, ignoredLines: new Set() }, ...(htmlDiscovery === undefined ? {} : { htmlDiscovery }) };
+  scanBlocks(lines, 0, lines.length, { definitions: found.definitions, collector }, 0, found.lines);
+  const joined: MarkdownWritingSpan[] = [];
+  const positions = new Map<string, number>();
+  for (const span of collector.writing!) {
+    if (span.unit === undefined) { joined.push(span); continue; }
+    const key = `${span.unit}:${span.line}:${span.kind}`;
+    if (span.opaque === true) { positions.delete(key); joined.push(span); continue; }
+    const at = positions.get(key);
+    if (at === undefined) { positions.set(key, joined.length); joined.push(span); }
+    else {
+      const previous = joined[at]!;
+      joined[at] = { ...previous, text: previous.text + span.text,
+        ...(previous.sentenceStart === true || span.sentenceStart === true ? { sentenceStart: true as const } : {}) };
+    }
+  }
+  return Object.freeze(joined.map((span) => Object.freeze(span)).sort((a, b) => a.line - b.line));
+}
+
+
+/**
+ * Source-aligned HTML/Liquid discovery through this Markdown grammar. Only
+ * non-authored or escaped opening characters are blanked; every other UTF-16
+ * position and every line ending stays original. This is input to a native
+ * markup parser, not the text judged by the writing policy.
+ */
+export function markdownHtmlDiscoverySource(source: string): string {
+  const openings: { at: number; marker: string; original: string }[] = [];
+  const masked = new Set<number>();
+  const occupied = new Set(source);
+  let markerPoint = 0xe000;
+  while (markerPoint <= 0x10fffd && occupied.has(String.fromCodePoint(markerPoint))) markerPoint += markerPoint === 0xf8ff ? 0xf0000 - 0xf8ff : 1;
+  if (markerPoint > 0x10fffd) throw new RangeError("Markdown discovery marker space exhausted");
+  const delimiter = String.fromCodePoint(markerPoint);
+  const originals = new Map<string, string>();
+  const angleAutolink = new RegExp(AUTOLINK_RE.source, "iy");
+  const probe: string[] = [];
+  for (let at = 0; at < source.length; at += 1) {
+    const char = source[at]!;
+    const next = source[at + 1];
+    const html = char === "<";
+    const liquid = char === "{" && (next === "{" || next === "%");
+    if (!html && !liquid) continue;
+    if (html) {
+      angleAutolink.lastIndex = at + 1;
+      const angleLink = angleAutolink.exec(source);
+      const completeLink = angleLink !== null && source[at + 1 + angleLink[0].length] === ">" && isSafeLinkTarget(angleLink[0]);
+      if (next === undefined || !/[A-Za-z/!?]/u.test(next) || completeLink) {
+        masked.add(at);
+        continue;
+      }
+    }
+    const marker = `${delimiter}${openings.length.toString(36)}${delimiter}`;
+    const original = next!;
+    openings.push({ at, marker, original });
+    originals.set(marker, original);
+  }
+  if (openings.length === 0 && masked.size === 0) return source;
+  const replacement = new Map(openings.map((opening) => [opening.at + 1, opening.marker]));
+  for (let at = 0; at < source.length; at += 1) probe.push(replacement.get(at) ?? source[at]!);
+  const markerAt = (value: string, at: number): string | undefined => {
+    if (!value.startsWith(delimiter, at)) return undefined;
+    const end = value.indexOf(delimiter, at + delimiter.length);
+    if (end === -1) return undefined;
+    const marker = value.slice(at, end + delimiter.length);
+    return originals.has(marker) ? marker : undefined;
+  };
+  const restore = (value: string): string => {
+    let restored = "";
+    for (let at = 0; at < value.length;) {
+      const marker = markerAt(value, at);
+      if (marker === undefined) { restored += value[at]!; at += 1; }
+      else { restored += originals.get(marker)!; at += marker.length; }
+    }
+    return restored;
+  };
+  const escaped = new Set<string>();
+  const authored = new Set<string>();
+  for (const span of collectMarkdownWriting(probe.join(""), { originalSource: source, restore, markerAt, escaped })) {
+    if (span.kind === "file-description" || span.opaque === true) continue;
+    for (let at = span.text.indexOf(delimiter); at !== -1;) {
+      const marker = markerAt(span.text, at);
+      if (marker !== undefined) authored.add(marker);
+      at = span.text.indexOf(delimiter, at + (marker?.length ?? delimiter.length));
+    }
+  }
+  for (const opening of openings) if (!authored.has(opening.marker) || escaped.has(opening.marker)) masked.add(opening.at);
+  return Array.from({ length: source.length }, (_, at) => masked.has(at) ? " " : source[at]!).join("");
+}
+
+/** Structural boundaries shared by paragraphs and a list item's opening paragraph. */
+function interruptsParagraph(line: string): boolean {
+  if (indentedCodeLine(line) !== null) return false;
+  return matchFenceLine(line) !== null || HR_RE.test(line) || HEADING_RE.test(line)
+    || BLOCKQUOTE_RE.test(line) || UL_RE.test(line) || OL_RE.test(line);
 }
 
 function scanBlocks(
@@ -575,6 +794,31 @@ function scanBlocks(
       continue;
     }
 
+    if (line.trim() === "") {
+      i += 1;
+      continue;
+    }
+
+    // Indented code starts only at a block boundary. A paragraph's indented
+    // soft wraps remain inside that paragraph, as the block loop never sees them.
+    if (indentedCodeLine(line) !== null) {
+      const codeLines: string[] = [];
+      while (i < end) {
+        if (lines[i]!.trim() === "") {
+          let next = i + 1;
+          while (next < end && lines[next]!.trim() === "") next += 1;
+          if (next < end && indentedCodeLine(lines[next]!) !== null) { codeLines.push(""); i += 1; continue; }
+          break;
+        }
+        const content = indentedCodeLine(lines[i]!);
+        if (content === null) break;
+        codeLines.push(content);
+        i += 1;
+      }
+      blocks.push({ type: "code", lang: "", code: codeLines.join("\n") });
+      continue;
+    }
+
     // Fenced code block. The closing fence must use the same marker family,
     // so a ``` block can contain ~~~ and vice versa.
     const fence = matchFenceLine(line);
@@ -585,7 +829,7 @@ function scanBlocks(
       let closed = false;
       while (i < end) {
         const close = matchFenceLine(lines[i]!);
-        if (close !== null && close.marker === fence.marker && close.lang === "") {
+        if (closesFence(fence.marker, close)) {
           closed = true;
           i += 1;
           break;
@@ -595,11 +839,6 @@ function scanBlocks(
       }
       blocks.push({ type: "code", lang, code: codeLines.join("\n") });
       if (!closed) break;
-      continue;
-    }
-
-    if (line.trim() === "") {
-      i += 1;
       continue;
     }
 
@@ -614,7 +853,7 @@ function scanBlocks(
     if (h !== null && h[2] !== undefined) {
       const level = h[2].length as 1 | 2 | 3 | 4 | 5 | 6;
       const text = (h[3] ?? "").replace(/#{0,}\s*$/, "").trim();
-      blocks.push({ type: "heading", level, children: scanInline(text, context, lineOf(i)) });
+      blocks.push({ type: "heading", level, children: scanInline(text, { ...context, writingKind: "label" }, lineOf(i)) });
       i += 1;
       continue;
     }
@@ -627,17 +866,17 @@ function scanBlocks(
         quoteLines.push(m![1] ?? "");
         i += 1;
       }
-      blocks.push({ type: "blockquote", children: scanBlocks(quoteLines, 0, quoteLines.length, context, lineOffset + quoteStart) });
+      const alert = /^\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]$/u.test((quoteLines[0] ?? "").trim());
+      if (alert) context.collector?.writingState?.ignoredLines.add(lineOf(quoteStart));
+      blocks.push({ type: "blockquote", children: scanBlocks(quoteLines, 0, quoteLines.length,
+        { ...context, quoted: context.quoted === true || !alert }, lineOffset + quoteStart) });
       continue;
     }
 
     // Table: a header row followed by a delimiter row. Both are required —
     // a line with pipes alone stays a paragraph (no invented structure).
     if (
-      line.includes("|") &&
-      i + 1 < end &&
-      TABLE_DELIM_RE.test(lines[i + 1]!) &&
-      lines[i + 1]!.includes("-")
+      tableHeader(line, i + 1 < end ? lines[i + 1] : undefined) !== null
     ) {
       const table = parseTable(lines, i, end, context, lineOffset);
       if (table !== null) {
@@ -662,12 +901,7 @@ function scanBlocks(
     while (
       i < end &&
       lines[i]!.trim() !== "" &&
-      matchFenceLine(lines[i]!) === null &&
-      !HR_RE.test(lines[i]!) &&
-      !HEADING_RE.test(lines[i]!) &&
-      !BLOCKQUOTE_RE.test(lines[i]!) &&
-      !UL_RE.test(lines[i]!) &&
-      !OL_RE.test(lines[i]!) &&
+      !interruptsParagraph(lines[i]!) &&
       !definitionLines.has(i)
     ) {
       paraLines.push(lines[i]!);
@@ -713,6 +947,16 @@ function alignOf(spec: string): CellAlign {
   return "none";
 }
 
+
+/** The existing table grammar's complete header validation, without collection effects. */
+function tableHeader(line: string, delimiter: string | undefined): Readonly<{ header: string[]; align: CellAlign[] }> | null {
+  if (!line.includes("|") || delimiter === undefined || !TABLE_DELIM_RE.test(delimiter) || !delimiter.includes("-")) return null;
+  const header = splitRow(line);
+  const align = splitRow(delimiter).map(alignOf);
+  if (header.length === 0 || align.length === 0 || align.length !== header.length) return null;
+  return { header, align };
+}
+
 function parseTable(
   lines: readonly string[],
   start: number,
@@ -720,11 +964,9 @@ function parseTable(
   context: InlineContext,
   lineOffset: number,
 ): Readonly<{ block: MdBlock; next: number }> | null {
-  const header = splitRow(lines[start]!);
-  const align = splitRow(lines[start + 1]!).map(alignOf);
-  if (header.length === 0 || align.length === 0) return null;
-  // A real table's delimiter row has one spec per header column.
-  if (align.length !== header.length) return null;
+  const shape = tableHeader(lines[start]!, start + 1 < end ? lines[start + 1] : undefined);
+  if (shape === null) return null;
+  const { header, align } = shape;
 
   const rows: (readonly InlineNode[])[][] = [];
   let i = start + 2;
@@ -735,7 +977,7 @@ function parseTable(
     // Render exactly the cells the row has: short rows are NOT padded with
     // invented empties beyond the column count, long rows are not clipped.
     const rowLine = lineOffset + i + 1;
-    rows.push(cells.map((c) => scanInline(c, context, rowLine)));
+    rows.push(cells.map((c) => scanInline(c, { ...context, tableValue: true }, rowLine)));
     i += 1;
   }
 
@@ -743,7 +985,7 @@ function parseTable(
     block: {
       type: "table",
       align,
-      header: header.map((c) => scanInline(c, context, lineOffset + start + 1)),
+      header: header.map((c) => scanInline(c, { ...context, writingKind: "label" }, lineOffset + start + 1)),
       rows,
     },
     next: i,
@@ -792,10 +1034,20 @@ function scanList(
 
     const indent = marker[1]!.length;
     const content = marker[3] ?? "";
-    items.push({ children: scanInline(content.trim(), context, lineOffset + i + 1), subBlocks: [] });
-    i += 1;
-
+    const itemStart = i;
     const contentCol = indent + (ordered ? marker[2]!.length + 2 : 2);
+    const paragraph = [content.trim()];
+    i += 1;
+    // A soft wrap continues the item's visible sentence. A blank or a real
+    // child block starts a separate unit and remains with the block parser.
+    while (i < end && lines[i]!.trim() !== "" && indentWidth(lines[i]!) >= contentCol) {
+      const continuation = lines[i]!.slice(contentCol);
+      const next = i + 1 < end && indentWidth(lines[i + 1]!) >= contentCol ? lines[i + 1]!.slice(contentCol) : undefined;
+      if (interruptsParagraph(continuation) || tableHeader(continuation, next) !== null) break;
+      paragraph.push(continuation);
+      i += 1;
+    }
+    items.push({ children: scanInline(paragraph.join("\n"), { ...context, fileDescription: true }, lineOffset + itemStart + 1), subBlocks: [] });
     while (i < end) {
       const cont = lines[i]!;
       if (cont.trim() === "") {
