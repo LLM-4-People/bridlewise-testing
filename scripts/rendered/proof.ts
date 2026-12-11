@@ -21,7 +21,7 @@ import { BRAND_MARK, strokePath } from "../../src/cockpit/shell/brand-mark.ts";
 import { instrumentContext, judgeFuture, judgeLoadStress, judgeStates, launchBrowser, navigate, openPage, serveSite, siteRestore } from "./judge.ts";
 import { tokenValues } from "../token-owner.ts";
 import { vendoredFaces } from "../vendor-fonts.ts";
-import { CONTENT_SECURITY_POLICIES, JUDGE_LIMITS, RENDER_STATES, RENDERED_RULES, type PageRule } from "./rules.ts";
+import { CONTENT_SECURITY_POLICIES, JUDGE_LIMITS, RENDERED_RULES, statesOf, type PageRule } from "./rules.ts";
 
 /** The mark as Brand.svelte draws it, from the one geometry and its tokens (never a copy of its coordinates). */
 function markSvg(): string {
@@ -74,7 +74,7 @@ button, input, textarea, select { font: inherit; }
 /** A page: what it adds to the clean one, and the rule that must name it. `only` judges it with exactly those rows (a row pending on every surface is proved this way). */
 /** `base`: the base path the page is judged as served under (the site's rows read it); the cockpit's own pages are at the root. */
 /** `stress`: judged as the load under stress (every font, image and stylesheet late, shifts counted from the start). */
-type Plant = Readonly<{ name: string; policy?: string; head?: string; body?: string; rule: string; only?: readonly string[]; base?: string; stress?: boolean }>;
+type Plant = Readonly<{ name: string; policy?: string; head?: string; body?: string; rule: string; only?: readonly string[]; base?: string; stress?: boolean; home?: boolean }>;
 
 const cspMeta = (policy: string): string => `<meta http-equiv="Content-Security-Policy" content="${policy}">`;
 
@@ -138,6 +138,10 @@ const lateSheet = (response: ServerResponse): void => {
   response.end("#prose { padding-top: 320px; }\n");
 };
 const BELOW = '<section style="height: 70vh"><p>Text a reader is reading, filling the window.</p></section>';
+
+// The same header fits the standard phone viewport on ordinary pages.
+// Only the homepage also exercises it at the smaller width.
+const WIDE_HEADER = "<style>header { min-width: 350px }</style>";
 
 /** Each break, and the rule that must name it. */
 const PLANTS: readonly Plant[] = [
@@ -249,6 +253,7 @@ const PLANTS: readonly Plant[] = [
   { name: "a duration that is no token", head: `${SITE_INKS}<style>#prose { transition: color 120ms }</style>`, rule: "token-durations", only: SITE_ROWS },
   { name: "an animation duration that is no token", head: `${SITE_INKS}<style>@keyframes k { to { opacity: 1 } } #prose { animation: k 2.5s infinite }</style>`, rule: "token-durations", only: SITE_ROWS },
   { name: "a third Content-Security-Policy meta tag", policy: POLICIES, head: cspMeta("default-src *"), rule: "csp-meta", only: ["csp-meta"] , base: PROOF_BASE },
+  { name: "a home header that fits at 390px but overflows at 320px", home: true, head: WIDE_HEADER, rule: "no-sideways-scroll", only: ["no-sideways-scroll"] },
   { name: "a page wider than its viewport", body: '<div style="width: 4000px; height: 1px"></div>', rule: "no-sideways-scroll", only: ["no-sideways-scroll"] },
   { name: "a block pushed in above the text after the first paint", body: '<section style="height: 90vh"><p>Text a reader is reading, filling the window.</p></section><script>addEventListener("load", () => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => { const d = document.createElement("div"); d.style.height = "300px"; document.body.prepend(d); }, 50))))</script>', rule: "layout-shift", only: ["layout-shift"] },
   { name: "a block pushed in by a timer the moment the page loads", body: '<section style="height: 90vh"><p>Text a reader is reading, filling the window.</p></section><script>addEventListener("load", () => setTimeout(() => { const d = document.createElement("div"); d.style.height = "300px"; document.body.prepend(d); }, 0))</script>', rule: "layout-shift", only: ["layout-shift"] },
@@ -285,7 +290,7 @@ const CLEAN_TOO: readonly Plant[] = [
   { name: "a canvas given a token family", body: `<canvas id="c"></canvas><script>document.getElementById("c").getContext("2d").font = ${JSON.stringify(canvasFont("--face-mono"))}</script>`, rule: "font-families" },
   { name: "the exact policies, spaced differently", policy: `${cspMeta(ORIGIN_POLICY.replace("; ", " ;  "))}${cspMeta(PATH_POLICY.replace("; ", " ;  "))}`, rule: "csp-meta", only: ["csp-meta"] , base: PROOF_BASE },
   { name: "text and ground in their tokens, the mark in its own", head: SITE_INKS, rule: "token-colours", only: SITE_ROWS },
-  { name: "a page that fits, one main, one top heading, every image described", body: '<h1>t</h1><img alt="" src="figure.png">', rule: "landmarks", only: ["no-sideways-scroll", "layout-shift", "landmarks", "alt-text"] },
+  { name: "a page that fits, one main, one top heading, every image described", head: WIDE_HEADER, body: '<h1>t</h1><img alt="" src="figure.png">', rule: "landmarks", only: ["no-sideways-scroll", "layout-shift", "landmarks", "alt-text"] },
   { name: "a colour in flight between two tokens, landing on a token", head: `${SITE_INKS}<style>#prose { transition: color 600ms linear }</style>`, body: '<script>addEventListener("load", () => requestAnimationFrame(() => { document.getElementById("prose").style.color = "var(--ink-2)"; }))</script>', rule: "token-colours", only: ["token-colours"] },
   { name: "an endless animation between two tokens", head: `${SITE_INKS}<style>@keyframes breathe { 50% { color: var(--ink-2) } } #prose { animation: breathe 1s linear infinite }</style>`, rule: "token-colours", only: ["token-colours"] },
   { name: "a running animation between two tokens", head: `${SITE_INKS}<style>@keyframes walk { from { color: var(--ink-1) } to { color: var(--ink-2) } } #prose { animation: walk 20s linear }</style>`, rule: "token-colours", only: ["token-colours"] },
@@ -301,27 +306,28 @@ async function prove(executable: string | null): Promise<readonly string[]> {
   try {
     writeFileSync(join(dir, "clean.html"), CLEAN);
     const page = (plant: Plant): string => CLEAN.replace("<!--PLANT-POLICY-->", plant.policy ?? "").replace("<!--PLANT-HEAD-->", plant.head ?? "").replace("<!--PLANT-BODY-->", plant.body ?? "");
-    PLANTS.forEach((plant, i) => writeFileSync(join(dir, `plant-${i}.html`), page(plant)));
+    PLANTS.forEach((plant, i) => writeFileSync(join(dir, plant.home ? "index.html" : `plant-${i}.html`), page(plant)));
     CLEAN_TOO.forEach((plant, i) => writeFileSync(join(dir, `clean-${i}.html`), page(plant)));
     const rows = (only: readonly string[] | undefined): readonly PageRule[] | undefined =>
       only === undefined ? undefined : RENDERED_RULES.filter((r): r is PageRule => r.kind === "page" && only.includes(r.id));
-    const { server, origin } = await serveSite(dir, "/proof", { [STEADY_PATH]: steady, [LATE_FACE_PATH]: lateFace, [TALL_IMAGE_PATH]: tallImage, [LATE_SHEET_PATH]: lateSheet, ...Object.fromEntries(FACES.flatMap((face) => face.files).map((file) => [file, servedFont(file)])) });
+    const { server, origin } = await serveSite(dir, PROOF_BASE, { [STEADY_PATH]: steady, [LATE_FACE_PATH]: lateFace, [TALL_IMAGE_PATH]: tallImage, [LATE_SHEET_PATH]: lateSheet, ...Object.fromEntries(FACES.flatMap((face) => face.files).map((file) => [file, servedFont(file)])) });
     const browser = await launchBrowser(executable);
     try {
-      // Every page is judged as the site is: every row (as on the cockpit) in every site render state, once ready,
+      // Every page is judged as the site is: every row (as on the cockpit) in every applicable site render state, once ready,
       // then through its future; the request rows listen for the whole visit.
-      const states = RENDER_STATES.filter((s) => s.surfaces.includes("site"));
       const judge = async (file: string, only?: readonly string[], base = "", stress = false): Promise<readonly string[]> => {
         const context = await browser.newContext({ serviceWorkers: "block" });
         const requests: string[] = [];
         await instrumentContext(context, "cockpit", origin, (finding) => requests.push(finding), base, stress);
         const view = await openPage(context);
-        await navigate(view, `${origin}/proof/${file}`);
+        const path = `${PROOF_BASE}/${file}`;
+        await navigate(view, `${origin}${path}`);
         if (stress) {
           const findings = await judgeLoadStress(view, "cockpit");
           await context.close();
           return findings;
         }
+        const states = statesOf("site", path, PROOF_BASE);
         const selected = rows(only);
         const findings = [...(await judgeStates(view, "cockpit", siteRestore(), selected, states)), ...(await judgeFuture(view, "cockpit", selected)), ...(selected === undefined ? requests : [])];
         await context.close();
@@ -330,7 +336,7 @@ async function prove(executable: string | null): Promise<readonly string[]> {
       const clean = await judge("clean.html");
       if (clean.length > 0) failures.push(`the clean page is not clean:\n    ${clean.join("\n    ")}`);
       for (const [i, plant] of PLANTS.entries()) {
-        const findings = await judge(`plant-${i}.html`, plant.only, plant.base, plant.stress);
+        const findings = await judge(plant.home ? "" : `plant-${i}.html`, plant.only, plant.base, plant.stress);
         if (!findings.some((f) => f.includes(`[${plant.rule}]`))) failures.push(`${plant.name}: not caught by ${plant.rule} (found: ${findings.join("; ") || "nothing"})`);
       }
       for (const [i, plant] of CLEAN_TOO.entries()) {
