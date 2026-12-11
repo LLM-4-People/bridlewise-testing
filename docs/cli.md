@@ -211,7 +211,7 @@ The bundle covers the web database and the key material that opens it. It does n
 chmod 600 engine/bridlewise.config.json
 ```
 
-A fresh checkout commonly gets `0644` or `0664`; the CLI refuses it with `config_mode_insecure`. Do not weaken the check by editing the config. Set `HARNESS_CONFIG_PATH` to point at another pinned document when you need an isolated run.
+A fresh checkout commonly gets `0644` or `0664`; the CLI refuses it with `config_mode_insecure`. Do not weaken the check by editing the config. The CLI reads the pinned file alongside its engine sources. The server accepts `HARNESS_CONFIG_PATH` for its own configuration.
 
 ### How harness steps are bounded
 
