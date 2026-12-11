@@ -221,6 +221,7 @@ pull-request template and the issue and Discussion forms from them.
 
 ## What each file does
 
+- `target-baseline-acquisition.ts` — one repository-local registered target attempt under the native file lock, with immutable result receipts, exact observer enrollment, cancellation isolation and unresolved-producer refusal; the manager still owns qualification.
 - `auto-generator.ts` — the auto-generator module; `currentConfigContractArtifact`
   builds the config-contract artifact from the ON-DISK root-policy pins, so a
   regenerate that re-pins the contract source converges in one pass.
