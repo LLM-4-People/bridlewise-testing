@@ -28,6 +28,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { ensureTestProcessSupervisor } from "../../guardian/build.ts";
 import { liveFileLockHolder } from "../../src/filesystem/file-lock.ts";
 import { admitInstrumentRun, admittedRuns, borrowInstrumentLock, holdInstrumentLock, instrumentLockPath, isHeavyRun, wholeInstrumentTestFileCount } from "../../src/process/instrument-lock.ts";
+import { runBoundedTestProcess } from "../../src/process/supervised-run.ts";
 import { subprocessBounds } from "../../src/workflow/workflow-config.ts";
 
 const DEFAULT_SUBPROCESS_BOUNDS = subprocessBounds({});
@@ -39,6 +40,24 @@ import { requireHost } from "../support/host-requirement.ts";
 const ENGINE = join(fileURLToPath(new URL("../../", import.meta.url)));
 const LOCK_OWNER = pathToFileURL(join(ENGINE, "src", "process", "instrument-lock.ts")).href;
 const SUPERVISOR_OWNER = pathToFileURL(join(ENGINE, "src", "process", "supervised-run.ts")).href;
+const SLOT_OWNER = pathToFileURL(join(ENGINE, "src", "workflow", "slot-cli.ts")).href;
+
+/** The real slot handler and admission owner, in a bounded child with the test's own registry. */
+function slotProbe(body: string, args: readonly string[], env: NodeJS.ProcessEnv = process.env) {
+  const script = join(createTempDir("instrument-lock-slot-script-"), "slot.mjs");
+  writeFileSync(script, [
+    `import assert from "node:assert/strict";`,
+    `import { existsSync } from "node:fs";`,
+    `const { runInsideInstrumentLock, runSlotCli, INSIDE_INSTRUMENT_LOCK_VARIABLE } = await import(${JSON.stringify(SLOT_OWNER)});`,
+    `const { readTestExecutionConfig } = await import(${JSON.stringify(pathToFileURL(join(ENGINE, "src", "workflow", "test-result-collector.ts")).href)});`,
+    `const maximum = readTestExecutionConfig(${JSON.stringify(ENGINE)}).engineSuiteWatchdog.hardCeilingMs;`,
+    "const [lockPath, marker] = process.argv.slice(2);",
+    body,
+  ].join("\n"));
+  return runBoundedTestProcess(ensureTestProcessSupervisor(), process.execPath, ["--experimental-strip-types", script, ...args], {
+    timeoutMs: 60_000, killGraceMs: 3_000, cwd: ENGINE, env,
+  });
+}
 
 /** A node child running `body` as a module (it may import the owners by URL); its stdout lines arrive through `lines`. */
 function child(body: string, args: readonly string[] = []): Readonly<{ process: ChildProcess; lines: string[]; next: (match: RegExp) => Promise<string> }> {
@@ -367,7 +386,78 @@ test("THE SUPERVISING DOOR (`harness slot run`, the coverage run, the perf profi
   // The CLI's slot run is this door, on the host's registry, heavy by kind.
   const cli = readFileSync(join(ENGINE, "src", "workflow", "slot-cli.ts"), "utf8");
   assert.ok(cli.includes('wholeInstrumentTestFileCount(declaredInstrumentLock(readTestExecutionConfig(engineRoot).instrumentLock), "slot")'), "a slot run is heavy by config's word (wholeInstruments)");
-  assert.match(cli, /await runInsideInstrumentLock\(slotRunLabel\(command\), count, command\)/u);
+  assert.match(cli, /await runInsideInstrumentLock\(slotRunLabel\(command\), count, command[,)]/u);
+});
+
+test("slot per-job ceilings: both the API and actual CLI handler reach the native ceiling, even while the command blocks its event loop", () => {
+  for (const throughCli of [false, true]) {
+    const root = createTempDir("instrument-lock-slot-ceiling-");
+    const lockPath = join(root, "instrument.lock");
+    const marker = join(root, "finished");
+    // Finite on the old code too: ignoring the requested ceiling finishes
+    // after two seconds and writes the marker, rather than hanging the test.
+    const command = `const until = Date.now() + 2_000; while (Date.now() < until) {} require("node:fs").writeFileSync(${JSON.stringify(marker)}, "finished");`;
+    const ran = slotProbe([
+      `const command = [process.execPath, "-e", ${JSON.stringify(command)}];`,
+      `const ended = ${throughCli ? '(await runSlotCli(["run", "--hard-ceiling-ms", "100", "--", ...command], { lockPath })).result.result' : 'await runInsideInstrumentLock("a caller-bounded slot", Number.POSITIVE_INFINITY, command, { lockPath, hardCeilingMs: 100 })'};`,
+      'console.log("ENDED " + JSON.stringify(ended));',
+    ].join("\n"), [lockPath, marker]);
+    assert.equal(ran.status, 0, ran.stderr);
+    assert.equal(ran.supervision.noOwnedChildren, true);
+    const line = ran.stdout.split("\n").find((one) => one.startsWith("ENDED "));
+    const ended = JSON.parse(line?.slice("ENDED ".length) ?? "null") as { ending: string; exitCode: number; hardCeilingMs: number };
+    assert.equal(ended.ending, "ceiling", `${throughCli ? "CLI" : "API"} ignored the caller's ceiling: ${ran.stdout}`);
+    assert.notEqual(ended.exitCode, 0);
+    assert.equal(ended.hardCeilingMs, 100);
+    assert.equal(existsSync(marker), false, "the native ceiling stopped the finite command before completion");
+    assert.deepEqual(admittedRuns(lockPath), [], "the command and its admission are finished");
+  }
+});
+
+test("slot per-job ceilings: the default API and inclusive CLI maximum preserve native exit, environment and the child's -- argument boundary", () => {
+  const lockPath = join(createTempDir("instrument-lock-slot-default-"), "instrument.lock");
+  const ran = slotProbe([
+    'const body = `console.log("PROBE " + JSON.stringify({ inside: process.env[${JSON.stringify(INSIDE_INSTRUMENT_LOCK_VARIABLE)}], args: process.argv.slice(1), path: process.env.PATH })); process.exit(7);`;',
+    'const command = [process.execPath, "-e", body, "--", "--hard-ceiling-ms", "0"];',
+    'const legacy = await runInsideInstrumentLock("the default slot ceiling", Infinity, command, { lockPath });',
+    'assert.equal(legacy.exitCode, 7);',
+    'assert.equal(legacy.ending, "exited");',
+    'assert.equal(legacy.hardCeilingMs, maximum);',
+    'const inclusive = await runSlotCli(["run", "--hard-ceiling-ms", String(maximum), "--", ...command], { lockPath });',
+    'assert.equal(inclusive.exitCode, 7);',
+    'assert.equal(inclusive.result.result.hardCeilingMs, maximum);',
+  ].join("\n"), [lockPath]);
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.equal(ran.supervision.noOwnedChildren, true);
+  const probes = ran.stdout.split("\n").filter((one) => one.startsWith("PROBE ")).map((one) => JSON.parse(one.slice("PROBE ".length)) as unknown);
+  const expected = { inside: "1", args: ["--hard-ceiling-ms", "0"], path: process.env.PATH };
+  assert.deepEqual(probes, [expected, expected]);
+  assert.deepEqual(admittedRuns(lockPath), []);
+});
+
+test("slot per-job ceilings: malformed, missing, duplicate and out-of-range limits refuse before admission or command effects", () => {
+  const root = createTempDir("instrument-lock-slot-invalid-");
+  const lockPath = join(root, "instrument.lock");
+  const marker = join(root, "unexpected-command");
+  const ran = slotProbe([
+    'const command = [process.execPath, "-e", `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "ran")`];',
+    'const badValues = ["", " ", "0", "-1", "1.5", "NaN", "Infinity", "1e3", "+2", "9007199254740992", String(maximum + 1)];',
+    'const malformed = [[], ["run"], ["run", "--"], ["run", "--hard-ceiling-ms"], ["run", "--hard-ceiling-ms", "100"], ["run", "--hard-ceiling-ms", "100", "--"], ["run", "--unknown", "100", "--", ...command], ["run", "--hard-ceiling-ms", "100", "--hard-ceiling-ms", "100", "--", ...command]];',
+    'for (const argv of [...malformed, ...badValues.map((value) => ["run", "--hard-ceiling-ms", value, "--", ...command])]) {',
+    '  await assert.rejects(() => runSlotCli(argv, { lockPath }), (error) => error.code === "input_error");',
+    '  assert.equal(existsSync(lockPath + ".runs"), false, "invalid CLI input attempted admission");',
+    '  assert.equal(existsSync(marker), false, "invalid CLI input ran the command");',
+    '}',
+    'for (const hardCeilingMs of [0, -1, 1.5, NaN, Infinity, maximum + 1, Number.MAX_SAFE_INTEGER + 1, null, "1"]) {',
+    '  await assert.rejects(() => runInsideInstrumentLock("invalid caller ceiling", Infinity, command, { lockPath, hardCeilingMs }), (error) => error.code === "input_error");',
+    '  assert.equal(existsSync(lockPath + ".runs"), false, "invalid API input attempted admission");',
+    '  assert.equal(existsSync(marker), false, "invalid API input ran the command");',
+    '}',
+  ].join("\n"), [lockPath, marker], { ...process.env, PATH: createTempDir("instrument-lock-slot-no-admission-") });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.equal(ran.supervision.noOwnedChildren, true);
+  assert.equal(existsSync(registryOf(lockPath)), false);
+  assert.equal(existsSync(marker), false);
 });
 
 test("THE MEMORY CAP MEANS THE CAP (GH-7, #553): an allocation past it is not swapped out and run on — the kernel ends it and the ADMISSION OWNER refuses the run typed (run_memory_cap_exceeded), never a success", () => {

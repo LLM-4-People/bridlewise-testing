@@ -1,5 +1,5 @@
 /**
- * `harness slot run -- <command> [args…]` — THE SHELL'S DOOR TO HEAVY-RUN
+ * `harness slot run [--hard-ceiling-ms <ms>] -- <command> [args…]` — THE SHELL'S DOOR TO HEAVY-RUN
  * ADMISSION (src/process/instrument-lock.ts), for ad-hoc load and performance
  * work that no runner starts: a CPU hog, a file looped under load, a profile.
  * The run is admitted at once (it never waits for another run), the command
@@ -19,14 +19,16 @@ import { fileURLToPath } from "node:url";
 
 import { ensureTestProcessSupervisor } from "../../guardian/build.ts";
 import { INPUT_ERROR_CODE, InputError } from "../kernel/errors.ts";
-import { deepFreeze } from "../kernel/integrity.ts";
+import { deepFreeze, isPositiveFinite } from "../kernel/integrity.ts";
 import { admitInstrumentRun, holdInstrumentLock, wholeInstrumentTestFileCount, withinInstrumentHold, type PerRunCaps } from "../process/instrument-lock.ts";
 import { configuredSubprocessBounds } from "./workflow-config.ts";
 import { superviseCommand } from "../process/supervised-run.ts";
 import { wrapResult, type CommandAnswer } from "./command-result.ts";
 import { readTestExecutionConfig } from "./test-result-collector.ts";
 
-export type SlotRunOutput = Readonly<{ command: readonly string[]; exitCode: number; ending: string }>;
+export type SlotRunOutput = Readonly<{ command: readonly string[]; exitCode: number; ending: string; hardCeilingMs: number }>;
+
+type InstrumentRunOptions = Readonly<{ lockPath?: string; caps?: PerRunCaps; hardCeilingMs?: number }>;
 
 /**
  * The run's label in the registry, for a slot run: the program and how many arguments it
@@ -63,9 +65,16 @@ function declaredInstrumentLock<T>(lock: T | undefined): T {
   return lock;
 }
 
-export async function runInsideInstrumentLock(runner: string, testFileCount: number, command: readonly string[], options: Readonly<{ lockPath?: string; caps?: PerRunCaps }> = {}): Promise<Readonly<{ exitCode: number; ending: string }>> {
+export async function runInsideInstrumentLock(runner: string, testFileCount: number, command: readonly string[], options: InstrumentRunOptions = {}): Promise<Readonly<{ exitCode: number; ending: string; hardCeilingMs: number }>> {
   const engineRoot = fileURLToPath(new URL("../../", import.meta.url));
   const config = readTestExecutionConfig(engineRoot);
+  // The operator's existing watchdog is both the default and the maximum.
+  // Resolve and refuse here, before either admission path can have an effect.
+  const maximum = config.engineSuiteWatchdog.hardCeilingMs;
+  const hardCeilingMs = options.hardCeilingMs === undefined ? maximum : options.hardCeilingMs;
+  if (!isPositiveFinite(hardCeilingMs) || hardCeilingMs > maximum) {
+    throw new InputError(`a slot run's hard ceiling must be a positive integer no greater than ${String(maximum)} ms`, INPUT_ERROR_CODE);
+  }
   // `lockPath`: a test's own registry (the host's registry is never a test's
   // to write), and only there `caps`: a test's own caps.
   if (options.caps !== undefined && options.lockPath === undefined) throw new InputError("a run's caps are the config's; only a test's own registry (lockPath) takes caps of its own", INPUT_ERROR_CODE);
@@ -77,7 +86,7 @@ export async function runInsideInstrumentLock(runner: string, testFileCount: num
       supervisor: ensureTestProcessSupervisor(),
       command: command[0]!,
       args: command.slice(1),
-      hardCeilingMs: config.engineSuiteWatchdog.hardCeilingMs,
+      hardCeilingMs,
       killGraceMs: config.engineSuiteWatchdog.killGraceMs,
       onStdout: (chunk) => process.stdout.write(chunk),
       onStderr: (chunk) => process.stderr.write(chunk),
@@ -85,18 +94,25 @@ export async function runInsideInstrumentLock(runner: string, testFileCount: num
       killOnInterrupt: true,
     });
     const exitCode = run.signal !== null ? 128 + constants.signals[run.signal] : run.ending === "exited" ? run.exitCode : 1;
-    return deepFreeze({ exitCode, ending: run.ending });
+    return deepFreeze({ exitCode, ending: run.ending, hardCeilingMs });
   }, (ended) => (ended.exitCode === 0 ? undefined : `the command ${runner} ended ${ended.ending} with exit code ${String(ended.exitCode)}`));
 }
 
-export async function runSlotCli(argv: readonly string[]): Promise<CommandAnswer<SlotRunOutput>> {
-  if (argv[0] !== "run" || argv[1] !== "--" || argv.length < 3) {
-    throw new InputError("harness slot takes: run -- <command> [args…]", INPUT_ERROR_CODE);
+export async function runSlotCli(argv: readonly string[], registry: Pick<InstrumentRunOptions, "lockPath" | "caps"> = {}): Promise<CommandAnswer<SlotRunOutput>> {
+  const separator = argv.indexOf("--");
+  const hasCeiling = separator === 3 && argv[1] === "--hard-ceiling-ms" && /^\d+$/u.test(argv[2] ?? "");
+  if (argv[0] !== "run" || (!hasCeiling && separator !== 1) || separator + 1 >= argv.length) {
+    throw new InputError("harness slot takes: run -- <command> [args…] or run --hard-ceiling-ms <ms> -- <command> [args…]", INPUT_ERROR_CODE);
   }
-  const command = argv.slice(2);
+  const command = argv.slice(separator + 1);
   // A whole instrument (an ad-hoc load or profile), heavy by kind (config `wholeInstruments`).
   const engineRoot = fileURLToPath(new URL("../../", import.meta.url));
   const count = wholeInstrumentTestFileCount(declaredInstrumentLock(readTestExecutionConfig(engineRoot).instrumentLock), "slot");
-  const { exitCode, ending } = await runInsideInstrumentLock(slotRunLabel(command), count, command);
-  return { result: wrapResult("slot", deepFreeze({ command, exitCode, ending }), { status: exitCode === 0 ? "pass" : "fail" }), exitCode };
+  // Only the existing test-registry seam is forwarded; no CLI flag changes
+  // registry authority or caps. The lower owner resolves the ceiling once.
+  const { exitCode, ending, hardCeilingMs } = await runInsideInstrumentLock(slotRunLabel(command), count, command, {
+    ...registry,
+    ...(hasCeiling ? { hardCeilingMs: Number(argv[2]) } : {}),
+  });
+  return { result: wrapResult("slot", deepFreeze({ command, exitCode, ending, hardCeilingMs }), { status: exitCode === 0 ? "pass" : "fail" }), exitCode };
 }
