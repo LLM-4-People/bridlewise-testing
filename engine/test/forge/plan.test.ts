@@ -11,6 +11,9 @@ import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
+import { DEFAULT_WRITING_POLICY as publicWritingPolicy, isExternalWritingQuote, lintAuthoredText } from "../../../shared/writing/policy.ts";
+import { markdownWritingSpans } from "../../scripts/verification/writing-markdown.ts";
+import { DEFAULT_WRITING_POLICY as runtimeWritingPolicy, findingsForSpans, lintAuthoredLabel, writingMatcher, type WritingSpan } from "../../src/shared/writing-policy.ts";
 import { runForgeCli } from "../../src/workflow/forge/cli.ts";
 import { forgeDeclarations } from "../../src/workflow/forge/declarations.ts";
 import { forgeFileSources, syncForgeFiles } from "../../src/workflow/forge/generated-files.ts";
@@ -100,6 +103,141 @@ test("plan, apply, verify: create and update what differs, leave the rest, repor
   assert.deepEqual(outcome.verification.drift.map((drift) => `${drift.action} ${drift.key}`), ["unmanaged hand-made"]);
   assert.equal(outcome.verified, false, "the undeclared ruleset is still drift after the apply: the apply did not converge");
   assert.ok(outcome.verification.entries.filter((verified) => verified.action !== "unmanaged").every((verified) => verified.action === "unchanged"));
+});
+
+test("the public Markdown adapter and runtime labels share one configured matcher", () => {
+  assert.equal(publicWritingPolicy, runtimeWritingPolicy, "one vocabulary object serves both import paths");
+  assert.equal(isExternalWritingQuote("The provider said:"), true, "existing quote consumers keep their public helper");
+  assert.equal(isExternalWritingQuote("She said:"), false, "quotation alone does not claim external provenance");
+  for (const text of ["Work of the GH-1 writer lane", "An App key reaches its rotation age", "Handle requests—preserve evidence", "SET-UP"]) {
+    assert.deepEqual(lintAuthoredText(text, "label"), lintAuthoredLabel(text));
+  }
+  assert.deepEqual(lintAuthoredText("> Literal Quote—Kept\n\n## Handle requests", "markdown"), [], "the public adapter still excludes quoted text through the existing Markdown grammar");
+  assert.deepEqual(lintAuthoredText("## Handle—requests", "markdown").map(finding => finding.rule), ["writing_em_dash"]);
+});
+
+test("the shared vocabulary admits established AI without admitting title case", () => {
+  for (const text of ["AI assistance", "AI-assisted contributions"]) {
+    assert.deepEqual(lintAuthoredLabel(text), [], "runtime labels use the established abbreviation");
+    assert.deepEqual(lintAuthoredText("## " + text, "markdown"), [], "public Markdown headings use the same vocabulary");
+  }
+  for (const text of ["AI Assistance", "AI-Assisted Contributions"]) {
+    assert.deepEqual(lintAuthoredLabel(text).map(finding => finding.rule), ["writing_sentence_case"]);
+    assert.deepEqual(lintAuthoredText("## " + text, "markdown").map(finding => finding.rule), ["writing_sentence_case"]);
+  }
+});
+
+test("established names reach runtime labels and visible Markdown labels", () => {
+  const labels = [
+    "Why not a VS Code extension?",
+    "I understand this is a developer preview with no support SLA.",
+    "Publish with GitHub Pages",
+    "Count the pages",
+    "Print the pages",
+    "Deploy to GitHub Pages",
+    "Resolve the recorded demo and its GitHub Pages mount",
+    "Configure GitHub Pages",
+    "Upload GitHub Pages artifact",
+    "Use IBM Plex Sans",
+    "Use IBM Plex Mono",
+    "Use Chat Completions",
+    "Use OpenAI Chat Completions",
+  ];
+  const actual = labels.map(text => ({
+    text,
+    runtime: lintAuthoredLabel(text),
+    publicLabel: lintAuthoredText(text, "label"),
+    markdown: lintAuthoredText("## " + text, "markdown"),
+    visibleLabels: findingsForSpans(markdownWritingSpans("docs/guide.md", `## ${text}\n\n<button>${text}</button>`), writingMatcher()),
+  }));
+  assert.deepEqual(actual, labels.map(text => ({text, runtime: [], publicLabel: [], markdown: [], visibleLabels: []})));
+});
+
+test("established names preserve ordinary title case and wrong spelling findings", () => {
+  for (const text of [
+    "Why Not a VS Code Extension?", "Use Vs Code", "Use VS code", "Use SLAS", "Use PAGES",
+    "Use IBM Plex sans", "Use OpenAI Chat completions", "Use The Feature", "Use Pages Settings",
+    "Count the Pages", "Print the Pages",
+  ]) {
+    assert.deepEqual(lintAuthoredLabel(text).map(finding => finding.rule), ["writing_sentence_case"], text);
+    assert.deepEqual(lintAuthoredText(text, "label").map(finding => finding.rule), ["writing_sentence_case"], text);
+    assert.deepEqual(lintAuthoredText("## " + text, "markdown"), [{line: 1, rule: "writing_sentence_case"}], text);
+    assert.deepEqual(findingsForSpans(markdownWritingSpans("docs/guide.md", `## ${text}\n\n<button>${text}</button>`), writingMatcher()), [
+      {line: 1, rule: "writing_sentence_case"},
+      {line: 3, rule: "writing_sentence_case"},
+    ], text);
+  }
+});
+
+test("writing units keep kind, decoding and arbitrary unit suffixes separate", () => {
+  const separate: WritingSpan[] = [
+    { line: 1, text: "Handle ", kind: "label", decoded: true, unit: "same:unit" },
+    { line: 2, text: "Requests ", kind: "prose", decoded: true, unit: "same:unit" },
+    { line: 3, text: "Requests ", kind: "label", unit: "same:unit" },
+    { line: 4, text: "Requests ", kind: "label", decoded: true, unit: "same:unit\u0000suffix" },
+    { line: 5, text: "Requests ", kind: "label", decoded: true },
+    { line: 6, text: "Requests ", kind: "label", decoded: true },
+  ];
+  assert.deepEqual(findingsForSpans(separate, writingMatcher()), [], "different metadata and ungrouped objects do not form one title");
+  assert.deepEqual(findingsForSpans([
+    { line: 7, text: "Handle ", kind: "label", decoded: true, unit: "phrase:\u0000unit" },
+    { line: 8, text: "Requests", kind: "label", decoded: true, unit: "phrase:\u0000unit" },
+  ], writingMatcher()), [{ line: 8, rule: "writing_sentence_case" }], "one visible title still joins across source lines");
+});
+
+test("new or changed label prose refuses the whole apply before an earlier valid object is written", async () => {
+  for (const exists of [false, true]) {
+    const fake = fakeGithub();
+    const labels = `/repos/${ORG}/${REPO}/labels`;
+    const old = { name: "lane:review", color: "000000", description: "Review changes" };
+    fake.collection(labels, exists ? [old] : [], "name");
+    fake.objects.set(`/orgs/${ORG}/installations`, { total_count: 0, installations: [] });
+    const invalidDescription = "Review changes—preserve evidence";
+    const objects = [
+      object("label", "area:engine", { name: "area:engine", color: "1d76db", description: "The engine" }),
+      object("label", "lane:review", { name: "lane:review", color: "5319e7", description: invalidDescription }),
+    ];
+    const planned = await forgePlan(contextOf(fake), objects, []);
+    await assert.rejects(forgeApply(contextOf(fake), objects, []), (error: unknown) => isForgeError(error, "forge_plan_incomplete"));
+    assert.deepEqual(fake.requests.filter((request) => request.method !== "GET"), [], "all objects were checked before the first write");
+    assert.equal(entry(planned, "label", "area:engine").action, "create", "a valid earlier object is still planned");
+    const refused = entry(planned, "label", "lane:review");
+    assert.equal(refused.action, "refused", String(exists));
+    assert.equal(refused.code, "forge_declaration_invalid");
+    assert.match(refused.message ?? "", /writing_em_dash at line 1/u);
+    assert.ok(!refused.message?.includes(invalidDescription), "diagnostics name the rule and line, not the prose");
+    assert.equal(planned.complete, false);
+    assert.deepEqual(fake.objects.get(labels), exists ? [old] : [], "the live collection is unchanged");
+  }
+});
+
+test("valid new label prose uses the existing publication shapes and preserves names, unchanged prose and other literal fields", async () => {
+  const fake = fakeGithub();
+  const labels = `/repos/${ORG}/${REPO}/labels`;
+  const legacyName = "CI—Legacy:API";
+  const legacyDescription = "Legacy API—literal";
+  const newName = "Keep API Compatibility";
+  const userDescription = "Literal User—Title";
+  fake.collection(labels, [{ name: legacyName, color: "000000", description: legacyDescription }], "name");
+  fake.objects.set(`/repos/${ORG}/${REPO}`, { name: REPO, description: "Previous description" });
+  fake.objects.set(`/orgs/${ORG}/installations`, { total_count: 0, installations: [] });
+  const objects = [
+    object("label", legacyName, { name: legacyName, color: "5319e7", description: legacyDescription }),
+    object("label", newName, { name: newName, color: "1d76db", description: "Call the GitHub API" }),
+    object("label", "no-description", { name: "no-description", color: "000000" }),
+    object("repository-settings", REPO, { description: userDescription }),
+  ];
+  const outcome = await forgeApply(contextOf(fake), objects, []);
+  assert.equal(outcome.verified, true);
+  const writes = fake.requests.filter((request) => request.method !== "GET");
+  assert.deepEqual(writes.find((request) => request.method === "PATCH" && request.path === `${labels}/${legacyName}`)?.body,
+    { color: "5319e7", description: legacyDescription, new_name: legacyName }, "the existing label adapter retains exact legacy fields");
+  assert.deepEqual(writes.find((request) => request.method === "POST" && request.path === labels && (request.body as { name?: unknown }).name === newName)?.body,
+    { name: newName, color: "1d76db", description: "Call the GitHub API" }, "proper names in new prose and the compatibility label name survive unchanged");
+  assert.deepEqual(writes.find((request) => request.method === "POST" && request.path === labels && (request.body as { name?: unknown }).name === "no-description")?.body,
+    { name: "no-description", color: "000000" }, "an omitted description retains its supported shape");
+  assert.deepEqual(writes.find((request) => request.method === "PATCH" && request.path === `/repos/${ORG}/${REPO}`)?.body,
+    { description: userDescription }, "unrelated literal user fields are not classified as authored label prose");
 });
 
 test("one object's refusal is that object's (plan, permission); a budget refusal stops the whole run with when to resume", async () => {
