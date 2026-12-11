@@ -2148,6 +2148,9 @@ function validateDesc(v: unknown): void {
   if (typeof v !== "string" || v.length === 0 || Buffer.byteLength(v, "utf8") > MAXIMUM_DESCRIPTION_BYTES) throw new InputError("Timeline description is invalid", "timeline_description_invalid");
 }
 
+/** The exact store identity gate, also available before a workspace creates effects. */
+export { validateId as assertTimelineIdentity };
+
 function validateId(v: unknown, code: string): string {
   if (typeof v !== "string" || v.length === 0 || v.length > MAXIMUM_IDENTIFIER_CHARACTERS || !IDENTIFIER_PATTERN.test(v)) throw new InputError("Timeline identifier is invalid", code);
   if (detectProtocolIdentitySensitiveSpans(v).length !== 0) throw new SecurityError("Sensitive material cannot be used as a timeline identity", "timeline_sensitive_identifier");
