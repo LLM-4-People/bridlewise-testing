@@ -82,6 +82,7 @@ check` reports it stale): change a decision's file, never its row.
 | [UR-22](UR-22-the-coordination-branch.md) | The coordinator's record lives on the coordination branch | user | standing |
 | [UR-23](UR-23-a-concurrent-web-writer.md) | A web writer may work beside the engine writer | user | standing |
 | [UR-24](UR-24-zero-new-failures-every-failure-owned.md) | Zero new failures, and every remaining failure owned by a named task | user | done |
+| [WRITING-STYLE](WRITING-STYLE-human-facing-text.md) | Use sentence case in reader-facing text | user | standing |
 
 ## Process decisions (coordinator)
 
