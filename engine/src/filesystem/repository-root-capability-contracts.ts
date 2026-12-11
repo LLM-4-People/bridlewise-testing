@@ -1,6 +1,6 @@
 import { HarnessError } from "../kernel/errors.ts";
 import { canonicalDomainHash } from "../kernel/integrity.ts";
-import { relativePathViolationKinds } from "./path-boundary.ts";
+import { relativePathViolationKinds, relativePosixPathSegments } from "./path-boundary.ts";
 import { ROOT_POLICY } from "../kernel/root-policy.ts";
 import { isProxyValue } from "../kernel/safe-structural.ts";
 import { assertNever } from "../shared/type-guards.ts";
@@ -158,7 +158,22 @@ export function repositoryRootCapabilityExpectedRawFileMode(
   if (typeof path !== "string" || relativePathViolationKinds(path).length > 0) {
     throw contractError("safe_path_root_capability_raw_file_mode_invalid");
   }
-  if (FILE_MODE_CLASSIFICATION.configSuffixes.some((suffix) => path.endsWith(suffix))) {
+  return classifyRawFileMode(path);
+}
+
+/** The same mode policy for native POSIX filenames; this grants no file access. */
+export function repositoryRootCapabilityExpectedNativeFileMode(path: string): number {
+  if (typeof path !== "string") throw contractError("safe_path_root_capability_raw_file_mode_invalid");
+  relativePosixPathSegments(path);
+  return classifyRawFileMode(path);
+}
+
+function classifyRawFileMode(path: string): number {
+  // The canonical engine-relative configuration remains private when its
+  // declared basename changes; other configuration files use the same
+  // suffix policy. Consumers never maintain a second basename exemption.
+  if (path === ROOT_POLICY.configuration.basename ||
+    FILE_MODE_CLASSIFICATION.configSuffixes.some((suffix) => path.endsWith(suffix))) {
     return RAW_FILE_MODES.config;
   }
   if (path.startsWith(FILE_MODE_CLASSIFICATION.traceabilityPrefix)) {
