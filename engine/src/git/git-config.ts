@@ -19,3 +19,5 @@ export const DEFAULT_MAXIMUM_ERROR_OUTPUT_CHARACTERS = 4_096;
 export const RAW_DIFF_RECORD_QUOTE_CHARACTERS = 80;
 /** How many entries of each kind a tree-writer mismatch refusal names. */
 export const TREE_MISMATCH_ENTRIES_NAMED = 8;
+/** Keep Git from starting maintenance that can write into an object store during a snapshot copy. */
+export const GIT_NO_AUTO_MAINTENANCE = Object.freeze(["-c", "gc.auto=0", "-c", "maintenance.auto=false"]);

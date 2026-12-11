@@ -39,6 +39,7 @@ import {
 } from "../../scripts/verification/safe-repository-reader.ts";
 import { canonicalHash, canonicalJson, deepFreeze, sha256 } from "../../src/kernel/integrity.ts";
 import { ROOT_POLICY } from "../../src/kernel/root-policy.ts";
+import { GIT_NO_AUTO_MAINTENANCE } from "../../src/git/git-config.ts";
 import { directoryGitEnvironment } from "../../src/git/repository-ownership.ts";
 import {
   configuredRuntimeAdmission,
@@ -847,8 +848,8 @@ function copySafeRepositoryEntries(
 }
 
 function runGit(root: string, arguments_: readonly string[]): void {
-  // Use directory-owned Git state and the existing working-copy auto-GC policy.
-  const result = spawnSync("git", ["-c", "gc.auto=0", ...arguments_], {
+  // gc.auto=0 alone still lets commit and amend launch a maintenance child.
+  const result = spawnSync("git", [...GIT_NO_AUTO_MAINTENANCE, ...arguments_], {
     cwd: root,
     encoding: "utf8",
     env: { ...directoryGitEnvironment(), LANG: "C", LC_ALL: "C", TZ: "UTC" },

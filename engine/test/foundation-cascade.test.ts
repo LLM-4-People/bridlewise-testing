@@ -438,9 +438,25 @@ const { createPlannedNodeTestEvidenceSession, patchPlannedNodeTestSourceSnapshot
 const originalSelectors = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.startsWith("GIT_")));
 for (const name of Object.keys(originalSelectors)) delete process.env[name];
 const git = (path, args) => gitOutput(configuredGitRepository({}, path), args).stdout.toString("utf8").trim();
+const home = createRepositoryLocalTemporaryDirectory("planned-git-home-");
 let base, foreign, patched;
 try {
-  base = createPlannedNodeTestEvidenceSession(JSON.parse(specText));
+  // Observe actual Git children. The foreign commit proves this private
+  // configuration can expose maintenance even when gc.auto is zero.
+  Object.assign(process.env, { HOME: home, XDG_CONFIG_HOME: home });
+  const trace = join(home, "events.jsonl");
+  const config = (key, value) => git(home, ["config", "--file", join(home, ".gitconfig"), key, value]);
+  config("maintenance.auto", "true");
+  config("maintenance.autoDetach", "false");
+  config("trace2.eventTarget", trace);
+  const observeCommit = (amend) => {
+    const events = fs.readFileSync(trace, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    fs.truncateSync(trace);
+    const commits = events.filter((event) => event.event === "start" && event.argv.includes("commit"));
+    assert.equal(commits.length, 1);
+    assert.equal(commits[0].argv.includes("--amend"), amend);
+    return events.some((event) => event.event === "child_start" && event.argv.includes("maintenance"));
+  };
   foreign = createRepositoryLocalTemporaryDirectory("planned-git-foreign-");
   git(foreign, ["init", "--quiet", "--initial-branch=qualification"]);
   git(foreign, ["config", "user.name", "Foreign Owned Fixture"]);
@@ -448,6 +464,9 @@ try {
   fs.writeFileSync(join(foreign, "sentinel.txt"), "foreign owned bytes\n", { mode: 0o600, flag: "wx" });
   git(foreign, ["add", "--", "sentinel.txt"]);
   git(foreign, ["commit", "--quiet", "--message", "foreign original commit"]);
+  assert.equal(observeCommit(false), true, "foreign control must launch maintenance");
+  base = createPlannedNodeTestEvidenceSession(JSON.parse(specText));
+  const baseMaintenance = observeCommit(false);
   const foreignState = () => ({
     head: git(foreign, ["rev-parse", "HEAD"]),
     files: [".git/HEAD", ".git/config", ".git/index", "sentinel.txt"].map((path) => fs.readFileSync(join(foreign, path)).toString("base64")),
@@ -468,6 +487,8 @@ try {
   const relativePath = "test/support/fc-e005-owned-patch.ts";
   const source = "export const ownedSnapshotPatch = true;\n";
   patched = patchPlannedNodeTestSourceSnapshot(base.sourceSnapshotRoot, relativePath, source);
+  const patchMaintenance = observeCommit(true);
+  assert.deepEqual({ baseMaintenance, patchMaintenance }, { baseMaintenance: false, patchMaintenance: false });
   const committedPatch = gitOutput(configuredGitRepository({}, patched), ["cat-file", "-e", "HEAD:" + relativePath], { allowed: [0, 1, 128] }).status === 0;
   const oracle = {
     patchReturned: true,
@@ -489,6 +510,7 @@ try {
   if (patched !== undefined) removePlannedNodeTestSourceSnapshotPatch(patched);
   if (foreign !== undefined) removeRepositoryLocalTemporaryDirectory(foreign);
   base?.close();
+  removeRepositoryLocalTemporaryDirectory(home);
 }
 `;
   const bounds = configuredSubprocessBounds();
