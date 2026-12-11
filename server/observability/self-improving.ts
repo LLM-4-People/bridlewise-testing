@@ -24,20 +24,8 @@
 import type { MetricsSnapshot, MetricEntrySnapshot } from "../kernel/canonical.ts";
 import { getSelfImprovingConfig, type SelfImprovingConfig } from "../kernel/harness-config.ts";
 
-export type SuggestionSeverity = "high" | "medium" | "low";
-
-export type SelfImprovementSuggestion = Readonly<{
-  /** Severity drives sort order + UI color. */
-  readonly severity: SuggestionSeverity;
-  /** The area the suggestion applies to (tool / llm / overall / cancellation). */
-  readonly area: string;
-  /** A short signal label shown in the UI (e.g. "read_file: 42% error rate"). */
-  readonly signal: string;
-  /** The actionable recommendation. */
-  readonly suggestion: string;
-  /** The function key that triggered the suggestion (module/function/scope), if any. */
-  readonly functionKey?: Readonly<{ module: string; function: string; scope: string }>;
-}>;
+import type { SelfImprovementSuggestion, SuggestionSeverity } from "../../shared/wire-types.ts";
+export type { SelfImprovementSuggestion, SuggestionSeverity } from "../../shared/wire-types.ts";
 
 /** Average duration (ms) for an entry, or 0 when there are no recorded samples. */
 function avgDurationMs(entry: MetricEntrySnapshot): number {
