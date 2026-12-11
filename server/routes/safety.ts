@@ -24,11 +24,11 @@ import { assertValidBody } from "../router/validate.ts";
 // Previously imported from tool-executor.ts; moved to safety-bridge.ts
 // so there is ONE owner (no scattered duplicate).
 import { ghostToolSuggestion } from "../safety/safety-bridge.ts";
-// SPO: dedup owner is `../dedup-bridge.ts` (the SINGLE web-UI owner
+// SPO: dedup owner is `../awareness/dedup-bridge.ts` (the SINGLE web-UI owner
 // of dedup). `dedupCompressionEnabled` was previously imported from
 // context-bridge.ts; now it's imported from the dedup owner.
 import { dedupCompressionEnabled } from "../awareness/dedup-bridge.ts";
-// SPO: the auto-heal owner is `../auto-heal.ts` (the SINGLE web-UI
+// SPO: the auto-heal owner is `../intelligence/auto-heal.ts` (the SINGLE web-UI
 // owner of auto-heal detection). The safety trigger calls the REAL
 // auto-heal detection functions, not a mock.
 import { detectBrokenEdges, detectStaleIndex, type MtimeSnapshot } from "../intelligence/auto-heal.ts";

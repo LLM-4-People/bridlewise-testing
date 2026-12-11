@@ -44,7 +44,7 @@ import type { AsyncDbClient } from "../db/async-client.ts";
 import { MAX_PATH_LENGTH } from "../../shared/constants.ts";
 
 // (filesystem access owner): the allowed-roots gate is now owned
-// by `server/fs-gate.ts` (the single filesystem access owner). This route
+// by `server/filesystem/fs-gate.ts` (the single filesystem access owner). This route
 // re-exports `isWithinAllowedRoots` for backward compatibility + uses
 // `assertWithinAllowedRoots` (the throwing form) for the actual gate. The
 // boolean helper + the throwing helper are the SAME owner (fs-gate.ts) —
