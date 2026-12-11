@@ -17,9 +17,10 @@ import { safePercentDecode } from "../../privacy/data-policy.ts";
 import { canonicalJson, deepFreeze } from "../../kernel/integrity.ts";
 import { parseJsonExact } from "../../kernel/json-integrity.ts";
 import { debugLog } from "../../shared/debug/debug-system.ts";
-import { dispatchOutboundRequest, discardBody, isOutboundHttpError, outboundDeadline, outboundProgressDeadline, prepareOutboundRequest, readBody, readBodyBytes } from "../../shared/outbound-http.ts";
+import { dispatchOutboundRequest, discardBody, isOutboundHttpError, isOutboundTransportFailure, outboundDeadline, outboundProgressDeadline, prepareOutboundRequest, readBody, readBodyBytes } from "../../shared/outbound-http.ts";
 import { atomicWriteStream } from "../../filesystem/atomic-write.ts";
 import { ForgeError, type ForgeCode } from "./codes.ts";
+import { unansweredGithubRequest } from "./unavailability.ts";
 import { FORGE_REFUSAL_TEXT } from "./forge-config.ts";
 import {
   GITHUB_API_VERSION,
@@ -279,7 +280,7 @@ function parseBody(text: string, method: ForgeMethod, path: string): unknown {
 }
 
 /** A failure the door raised that is not a policy refusal: the network's. */
-function networkFailure(error: unknown, method: ForgeMethod, path: string): never {
+function networkFailure(error: unknown, method: ForgeMethod, path: string, cause?: "transport"): never {
   if (isOutboundHttpError(error)) {
     if (error.code === "outbound_redirect_refused") {
       throw new ForgeError("github_moved", `${method} ${path}: GitHub answered with a redirect (the repository was renamed or moved), which is never followed.`, { method, path, ...error.safeDetails });
@@ -287,7 +288,7 @@ function networkFailure(error: unknown, method: ForgeMethod, path: string): neve
     throw error;
   }
   if (isAbortError(error)) throw error;
-  throw new ForgeError("github_unavailable", `${method} ${path}: the request to GitHub failed before an answer (${error instanceof Error ? error.message : String(error)}).`, { method, path });
+  throw unansweredGithubRequest(cause, `${method} ${path}: the request to GitHub failed before an answer (${error instanceof Error ? error.message : String(error)}).`, method, path);
 }
 
 /**
@@ -302,7 +303,7 @@ export function githubClient(endpoint: ForgeEndpoint, credential: ForgeCredentia
   async function rest<T>(request: ForgeRequest): Promise<ForgeResponse<T>> {
     const { method, path } = request;
     const url = forgeRequestUrl(endpoint, path, request.query);
-    const lifetime = outboundDeadline(request.signal, endpoint.timeoutMs, () => new ForgeError("github_unavailable", `${method} ${path}: GitHub did not answer within ${String(endpoint.timeoutMs)} ms.`, { method, path }));
+    const lifetime = outboundDeadline(request.signal, endpoint.timeoutMs, () => unansweredGithubRequest("deadline", `${method} ${path}: GitHub did not answer within ${String(endpoint.timeoutMs)} ms.`, method, path));
     const accept = request.accept ?? GITHUB_JSON_MEDIA_TYPE;
     const cacheKey = canonicalJson([method, url.href, accept]);
     const cached = method === "GET" ? cache.get(cacheKey) : undefined;
@@ -320,11 +321,14 @@ export function githubClient(endpoint: ForgeEndpoint, credential: ForgeCredentia
         },
       });
       let response: Response;
+      let dispatched = false;
       try {
-        response = await dispatchOutboundRequest(prepared, request.body === undefined ? undefined : JSON.stringify(request.body), lifetime.signal);
+        const body = request.body === undefined ? undefined : JSON.stringify(request.body);
+        dispatched = true;
+        response = await dispatchOutboundRequest(prepared, body, lifetime.signal);
       } catch (error) {
-        if (lifetime.expired()) throw lifetime.signal.reason;
-        return networkFailure(error, method, path);
+        if (lifetime.signal.aborted) throw lifetime.signal.reason;
+        return networkFailure(error, method, path, dispatched && isOutboundTransportFailure(error) ? "transport" : undefined);
       }
       const rate = rateFactsOf(response.headers);
       const requestId = response.headers.get("x-github-request-id") ?? undefined;

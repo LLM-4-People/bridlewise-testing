@@ -5,14 +5,16 @@
  * classification of every refusal, GraphQL, and the path checks.
  */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 
 import { classifyGithubAnswer, forgeRequestUrl, githubClient, linkPaths } from "../../src/workflow/forge/github.ts";
-import { isForgeError, type ForgeCode } from "../../src/workflow/forge/codes.ts";
+import { ForgeError, isForgeError, type ForgeCode } from "../../src/workflow/forge/codes.ts";
 import { memoryCredential } from "../../src/workflow/forge/credentials.ts";
 import { GITHUB_API_VERSION, GITHUB_JSON_MEDIA_TYPE } from "../../src/workflow/forge/port.ts";
+import { githubUnavailableDiagnostic } from "../../src/workflow/forge/unavailability.ts";
 import { fakeGithub, type FakeGithub } from "./fake-github.ts";
-import { serve } from "../support/loopback-upstream.ts";
+import { mockDoorClock, serve } from "../support/loopback-upstream.ts";
 
 function client(fake: FakeGithub) {
   return githubClient(fake.endpoint(), memoryCredential("user:maintainer", fake.userToken("maintainer")));
@@ -160,6 +162,79 @@ test("GitHub's own words are carried in a refusal's text, its facts and its warn
   assert.ok(logged !== undefined && logged.includes("_scanning") && logged.includes("invalid") && logged.includes("Invalid request."), `the warning line names GitHub's words: ${String(logged)}`);
   // A refusal with no words of GitHub's adds none.
   assert.doesNotMatch(classifyGithubAnswer(503, new Headers(), "", "GET", "/x").message, /GitHub:/u);
+});
+
+test("GitHub outage diagnostics distinguish a server response from a dropped connection", async () => {
+  const fake = fakeGithub();
+  const forge = client(fake);
+  const path = "/private-fixture";
+  fake.refuseNext({ path: /^\/private-fixture$/u }, { status: 503, message: "deadline", headers: { "retry-after": "60" } });
+  await assert.rejects(forge.rest({ method: "GET", path }), (error) => {
+    assert.ok(isForgeError(error, "github_unavailable") && error.retryable);
+    assert.deepEqual(githubUnavailableDiagnostic(error), { cause: "http-response", status: 503 });
+    return true;
+  });
+  serve(() => { throw new Error("fixture drops the socket"); });
+  await assert.rejects(forge.rest({ method: "GET", path }), (error) => {
+    assert.ok(isForgeError(error, "github_unavailable") && error.retryable);
+    assert.deepEqual(githubUnavailableDiagnostic(error), { cause: "transport" });
+    return true;
+  });
+  assert.equal(githubUnavailableDiagnostic(new ForgeError("github_unavailable", "deadline")), undefined);
+  assert.equal(githubUnavailableDiagnostic(new ForgeError("github_unavailable", "", { status: 503, unavailableCause: "transport" })), undefined);
+  assert.equal(githubUnavailableDiagnostic(new ForgeError("github_forbidden", "", { status: 503 })), undefined);
+});
+
+test("a local payload or asset source failure carries no network diagnosis", async () => {
+  const fake = fakeGithub();
+  const forge = client(fake);
+  const localError = Object.assign(new Error("fixture failed locally"), { code: "ECONNRESET" });
+  const assertUnknown = (error: unknown): boolean => {
+    assert.ok(isForgeError(error, "github_unavailable") && error.retryable);
+    assert.equal(githubUnavailableDiagnostic(error), undefined);
+    return true;
+  };
+  await assert.rejects(forge.rest({ method: "POST", path: "/private-fixture", body: { toJSON() { throw localError; } } }), assertUnknown);
+  const bytes = Uint8Array.of(1, 2);
+  const chunks = (async function* () { yield bytes.subarray(0, 1); throw localError; })();
+  await assert.rejects(forge.upload({
+    path: "/repos/o/r/releases/1/assets", contentType: "application/octet-stream",
+    body: { chunks, size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") },
+  }), assertUnknown);
+  assert.equal(fake.requests.length, 0);
+});
+
+test("only GitHub's request deadline reports a deadline; caller cancellation retains its reason", async (t) => {
+  const fake = fakeGithub();
+  const endpoint = fake.endpoint();
+  mockDoorClock(t);
+  const forge = githubClient(endpoint, {
+    principal: "test",
+    authorization: (signal) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true })),
+  });
+  const timedOut = assert.rejects(forge.rest({ method: "GET", path: "/private-fixture" }), (error) => {
+    assert.ok(isForgeError(error, "github_unavailable") && error.retryable);
+    assert.deepEqual(githubUnavailableDiagnostic(error), { cause: "deadline" });
+    return true;
+  });
+  t.mock.timers.tick(endpoint.timeoutMs);
+  await timedOut;
+  const received = Promise.withResolvers<void>();
+  serve(async (_url, request) => {
+    received.resolve();
+    await new Promise<void>((resolve) => request.signal.addEventListener("abort", () => resolve(), { once: true }));
+    return new Response();
+  });
+  const caller = new AbortController();
+  const reason = new Error("deadline");
+  const cancelled = assert.rejects(client(fake).rest({ method: "GET", path: "/private-fixture", signal: caller.signal }), (error) => {
+    assert.equal(error, reason);
+    assert.equal(githubUnavailableDiagnostic(error), undefined);
+    return true;
+  });
+  await received.promise;
+  caller.abort(reason);
+  await cancelled;
 });
 
 test("a redirect (a renamed repository) is never followed: github_moved", async () => {
