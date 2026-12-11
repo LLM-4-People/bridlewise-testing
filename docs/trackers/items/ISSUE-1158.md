@@ -10,4 +10,6 @@ gh: issue-1158
 opened: 2026-12-03
 ---
 
-The memory-cap test in `engine/test/forge/projector.test.ts` expected the child process to exit with status 0. It received `null` on the protected b0d0fd84 push and on the checkout tested for pull request #892. The job logs do not identify a terminating signal or confirm an out-of-memory event. Pull request #1008 proposes additional observations. Capture how the child ended and use that evidence to investigate the cause in #1158.
+The memory test in `engine/test/forge/projector.test.ts` received `null` instead of exit status 0 on the push to `main` at `b0d0fd84` and on the checkout tested for pull request #892. Neither log identifies a signal or confirms that the child ran out of memory.
+
+Pull request #1161 adds the exit status, signal and error code to the parent’s failure message alongside stderr. Pull request #1008 proposes broader observations of the process and its memory use. Use the next failure to investigate what ended the child and report the findings in #1158.
