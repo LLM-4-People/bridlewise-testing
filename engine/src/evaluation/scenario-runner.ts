@@ -11,6 +11,8 @@ import {
   type TokenUsage,
   type ToolCall,
 } from "../runtime/provider-adapter.ts";
+import { compareOfflineTrial, type OfflineComparison, type OfflineTrial } from "./offline-trial.ts";
+export type { OfflineCheck, OfflineComparison, OfflineTrial } from "./offline-trial.ts";
 import type { TimelineRecorder } from "../timeline/timeline-recorder.ts";
 import { extractResponseHeaders } from "../shared/llm/client.ts";
 import { resolveResponsesTransportConfig } from "../shared/llm/config.ts";
@@ -69,8 +71,11 @@ import { handleError } from "../shared/debug/debug-system.ts";
 const PROBE_PROMPT = "Reply with exactly: IDENTITY_PROBE_OK";
 const IDENTITY_PROBE_MARKER = "IDENTITY_PROBE_OK";
 
-export function createScenarioRunner(options: ScenarioRunnerOptions = {}): ScenarioRunner {
+export function createScenarioRunner(options: ScenarioRunnerOptions = {}): ScenarioRunner & Readonly<{
+  compareOfflineTrial(trial: OfflineTrial): OfflineComparison;
+}> {
   return deepFreeze({
+    compareOfflineTrial: (trial: OfflineTrial) => compareOfflineTrial(trial, options),
     runCell: async (request: CellExecutionRequest, runOptions?: ScenarioRunnerOptions) =>
       runCellInternal(request, { ...options, ...(runOptions ?? {}) }),
   });
