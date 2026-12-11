@@ -5,6 +5,9 @@ description: "Straight answers about Bridlewise's readiness, providers, data han
 permalink: /faq/
 ---
 
+{% assign development_repo = site.testing_url | default: site.repository_url %}
+{% assign product_repo = site.product_repository_url | default: site.repository_url %}
+
 # Frequently asked questions
 
 Short answers, including the ones that are not flattering. If a question is missing, open an issue with the exact context; do not post secrets or private code.
@@ -49,18 +52,15 @@ It is not an open-core license with a proprietary "enterprise" edition, and ther
 
 ## How do I contribute?
 
-Start with the [contributor hub]({{ '/contribute/' | relative_url }}) and the [repository]({{ site.repository_url }}). It carries the product with its prevention suite, benchmarks, design records, and the decision log. Read [CONTRIBUTING.md](../CONTRIBUTING.md) and the [Code of Conduct](../CODE_OF_CONDUCT.md).
+Start with [How to help](floor/help.md), the [contributing guide]({{ development_repo }}/blob/main/CONTRIBUTING.md), and the [Code of Conduct]({{ development_repo }}/blob/main/CODE_OF_CONDUCT.md).
 
-Useful contributions include reproducible bug reports, a failing test for a real failure mode, documentation corrections, accessibility fixes, and provider compatibility evidence. Every change lands on `main` through a pull request with its evidence; the `product` branch is a projection of `main` and is never edited directly.
+Useful contributions include reproducible bug reports, failing tests, documentation corrections, accessibility fixes, and provider compatibility evidence. Submit changes to the development repository's `main` branch through a pull request with the checks you ran.
 
-## Why a `main` and a `product` branch?
+## Which repository should I clone?
 
-One repository, two views of it:
+To run the developer preview, clone the [product repository]({{ product_repo }}). A normal clone checks out its default `main` branch. For a tagged build and its checksums, use the [product releases]({{ product_repo }}/releases).
 
-- **`main`** is the source: the cockpit, server, engine, guardian, shared contracts, scripts, and documentation, plus the tests, benchmarks, verification tooling, design and decision records. It is where claims are checked and where development happens.
-- **[`product`]({{ site.repository_url }}/tree/product)** is the shipped tree, projected from `main` by the promotion tooling after each land, never hand-edited. Releases are tagged on it. It is what you clone (`git clone -b product`) and run.
-
-Keeping the test inventory and history out of the product tree keeps the shipped tree smaller, and each product commit names the `main` commit it was projected from. It also means a clone of `product` does **not** contain the full prevention suite.
+To work on the harness or run its prevention suite, clone the [development repository]({{ development_repo }}). Its `main` branch includes the tests, benchmarks, verification tools, and design records. See [Shipping](architecture.md#shipping) for how the private promotion workflow selects files for the product.
 
 ## What happens to my files? Can it delete them?
 

@@ -5,6 +5,9 @@ description: "How the Bridlewise cockpit, loopback server, engine, guardian, and
 permalink: /architecture/
 ---
 
+{% assign development_repo = site.testing_url | default: site.repository_url %}
+{% assign product_repo = site.product_repository_url | default: site.repository_url %}
+
 # Architecture
 
 Bridlewise is a local web application with four moving parts and one shared contract:
@@ -39,7 +42,7 @@ The browser never calls a model provider. It calls the server; the server calls 
 | Lifecycle scripts | `scripts/` | `sd.mjs` start/stop/restart/status, dev orchestration, database-key operations, probes. |
 | Static shell | `public/` | PWA manifest, service worker, icons. |
 
-Each domain folder has its own README. The product root's [README]({{ site.repository_url }}#readme) is the map; this page is the shape.
+Each domain folder has its own README. The [product README]({{ product_repo }}#repository-map) lists the directories shipped in the preview.
 
 ## The life of a run
 
@@ -121,9 +124,11 @@ That state is the reason for the warning at the top of this site. Architecture c
 
 ## Shipping
 
-Development happens on `main` of [`bridlewise`]({{ site.repository_url }}). The product tree (the `product` branch of the same repository) is a projection of `main`, computed by the promotion tooling, not a hand-edited fork: each product commit names the `main` commit it was projected from, and recomputing the projection from that commit gives the same tree. Releases are tagged on `product`; `main` carries the full test and design record.
+The [development repository]({{ development_repo }}) holds the source, tests, and design records. Its [contributing guide]({{ development_repo }}/blob/main/CONTRIBUTING.md) explains how to propose a change against `main`.
 
-For contributors, this has a practical consequence: a change lands on `main` through a pull request with its tests and evidence, then travels through promotion. The process guide is [CONTRIBUTING.md](../CONTRIBUTING.md).
+The [product repository]({{ product_repo }}) publishes the developer preview from its own `main` branch. The [releases page]({{ product_repo }}/releases) provides tagged builds and their checksums.
+
+The [promotion profile]({{ development_repo }}/blob/main/promotion/main-to-product.json) describes the private workflow that selects files from `main` for a `product` branch. Each projection records its source commit and leaves out internal tests and evidence.
 
 ## What this architecture does not claim
 
