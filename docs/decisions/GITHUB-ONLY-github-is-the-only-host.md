@@ -6,7 +6,7 @@ group: github
 status: in-force
 implementation: partial
 route: P2.1
-acted_in: [.github/workflows/ci.yml, .github/workflows/test-shards.yml, .github/workflows/pages.yml]
+acted_in: [.github/workflows/ci.yml, .github/workflows/test-shards.yml, .github/workflows/pages.yml, tests/public/workflow-policy.test.mjs]
 ---
 # GitHub is the only host
 
@@ -31,12 +31,25 @@ anything not properly done."
 - CI and docs are generated from the harness's own sources.
 - Anything not done properly may be redone.
 
-Done so far: this repository is on GitHub, its CI runs on GitHub Actions
-(`.github/workflows/ci.yml`, with the sharded full suite in
-`.github/workflows/test-shards.yml`) and its docs site is published from it
-(`.github/workflows/pages.yml`).
+A workflow that runs on merge groups must cover every pull request and merge
+group it qualifies. If it lists pull-request activity types, it includes
+opening, updates, reopening and marking a draft ready for review. CI also
+handles a return to draft. On a draft, CI defers substantive jobs before allocating a runner. Marking
+the pull request ready starts qualification under its required check names.
+Merge groups always run qualification.
 
-Still missing: the workflow files are written by hand, not generated from the
-harness's sources; repository settings and rulesets are not yet kept as code
-(the forge, P2.1); the GitHub App door does not exist yet (P3); the earlier
-host is not yet retired (P7).
+A label change can rejudge the visual result for the same commit. GitHub
+treats a skipped job as successful, so a workflow that runs on auxiliary
+events such as applying or removing a label must keep required jobs out of
+those runs. The policy test reads the forge ruleset declarations and checks
+job names, required-check caller names and jobs in a locally called reusable
+workflow. It refuses a computed job name when it cannot determine whether the
+job provides a required result. [Workflow policy](../../tests/public/workflow-policy.test.mjs)
+
+The October 2026 migration record covered hosting this repository on GitHub,
+running CI in Actions and publishing its documentation. It also recorded work
+still to do on workflow generation, rulesets, the GitHub App and retirement of
+the former host. Current implementations are recorded in the
+[CI workflow](../../.github/workflows/ci.yml),
+[forge declarations](../../engine/src/workflow/forge/declarations.ts) and
+[App registry](../../engine/src/workflow/forge/app-registry.ts).

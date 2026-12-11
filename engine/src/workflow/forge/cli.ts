@@ -9,6 +9,10 @@
  *   harness forge apply (--token-env <VAR> | --token-stdin) [--accept-loosening <kind:scope:key>]…
  *                                                             send the whole plan, tighten first, then verify it
  *   harness forge audit (--token-env <VAR> | --token-stdin)   the plan judged: any drift fails
+ *   harness forge project items --id <nativeID> (--token-env <VAR> | --token-stdin)
+ *   harness forge project membership plan --target <local-source-target> --source <S> --id <ProjectID> --item <source-key> [--item <source-key>]... --allowance <N> --foreign-edit <approval|auto|manual> (--token-env <VAR> | --token-stdin)
+ *   harness forge project membership apply <same operands> --plan-digest <reviewed-plan-digest>
+ *   harness forge project membership inspect|settle --target <local-source-target> --id <ProjectID> (--token-env <VAR> | --token-stdin)
  *
  * The credential of plan, apply and audit is never an argument or a file:
  * `--token-env` names the environment variable a workflow set (the
@@ -23,7 +27,8 @@
  * (`forge_not_configured` otherwise).
  */
 import { admitHarnessKeyHome, type AdmittedKeyHome } from "../../filesystem/self-protection/key-home.ts";
-import { deepFreeze } from "../../kernel/integrity.ts";
+import { HarnessError } from "../../kernel/errors.ts";
+import { canonicalHash, deepFreeze } from "../../kernel/integrity.ts";
 import { guarded } from "../../process/fault-policy.ts";
 import { wrapResult, type CommandAnswer } from "../command-result.ts";
 import { readIntake } from "../community/sources.ts";
@@ -43,6 +48,8 @@ import { githubClient } from "./github.ts";
 import { forgeApply, forgePlan } from "./plan.ts";
 import { maintainerCli, type MaintainerCli } from "./maintainer-cli.ts";
 import type { ForgeCredential, ForgeEndpoint } from "./port.ts";
+import { readProjectItems } from "./project-reads.ts";
+import { configuredProjectMembership, parseProjectMembershipRequest } from "./projector/membership-command.ts";
 
 /**
  * What every `harness forge` verb reaches: the forge section, the endpoint
@@ -61,6 +68,8 @@ export type ForgeCliWiring = Readonly<{
   maintainerCli: (settings: ForgeSettings) => MaintainerCli;
   /** The Apps page server (production: `serveAppsPage`; a test records what it was given). */
   appsPage: (options: AppsPageOptions) => Promise<AppsPage>;
+  /** Normal membership host; omitted custom wiring never falls through to production configuration. */
+  membership?: (root: string, credential: ForgeCredential, target: string) => ReturnType<typeof configuredProjectMembership>;
 }>;
 
 const CONFIGURED: ForgeCliWiring = Object.freeze({
@@ -69,9 +78,10 @@ const CONFIGURED: ForgeCliWiring = Object.freeze({
   keyHome: () => admitHarnessKeyHome([]),
   maintainerCli: (settings: ForgeSettings) => maintainerCli(settings.webUrl, settings.maintainerCli),
   appsPage: serveAppsPage,
+  membership: configuredProjectMembership,
 });
 
-const USAGE = "harness forge takes: apps manifests [--check] | apps create | apps audit [--role <agent|verifier|door|publisher>]... | plan|audit (--token-env <VAR> | --token-stdin) | apply (--token-env <VAR> | --token-stdin) [--accept-loosening <kind:scope:key>]...";
+const USAGE = "harness forge takes: apps manifests [--check] | apps create | apps audit [--role <agent|verifier|door|publisher>]... | plan|audit (--token-env <VAR> | --token-stdin) | apply (--token-env <VAR> | --token-stdin) [--accept-loosening <kind:scope:key>]... | project items --id <nativeID> (--token-env <VAR> | --token-stdin) | project membership plan --target <local-source-target> --source <S> --id <ProjectID> --item <source-key> [--item <source-key>]... --allowance <N> --foreign-edit <approval|auto|manual> (--token-env <VAR> | --token-stdin) | project membership apply <same operands> --plan-digest <reviewed-plan-digest> | project membership inspect|settle --target <local-source-target> --id <ProjectID> (--token-env <VAR> | --token-stdin)";
 
 function usage(): never {
   throw new ForgeError("forge_usage", USAGE, {});
@@ -143,6 +153,59 @@ async function settingsCredential(rest: readonly string[], onProgress: (line: st
   return usage();
 }
 
+/** One explicit existing Project, with the same credential/client/settings owner as the other reads. */
+async function projectItems(rest: readonly string[], onProgress: (line: string) => void, wiring: ForgeCliWiring): Promise<CommandAnswer> {
+  const id = rest[1];
+  if (rest[0] !== "--id" || id === undefined || id.length === 0 || id.trim() !== id) return usage();
+  const credential = await settingsCredential(rest.slice(2), onProgress);
+  const settings = wiring.settings();
+  const context = { client: githubClient(wiring.endpoint(settings), credential), organization: settings.organization, maxPages: settings.request.maxPages };
+  const report = await readProjectItems(context, id, settings.project.title);
+  return { result: wrapResult("forge", deepFreeze({ verb: "project items", ...report }), { status: report.semanticComplete ? "pass" : "fail" }) };
+}
+
+async function membershipVerb(root: string, verb: string | undefined, rest: readonly string[], onProgress: (line: string) => void, wiring: ForgeCliWiring): Promise<CommandAnswer> {
+  if (!["plan", "apply", "inspect", "settle"].includes(verb ?? "") || wiring.membership === undefined) usage();
+  const scalar = new Map<string, string>();
+  const items: string[] = [];
+  const credentials: string[] = [];
+  const names = ["--target", "--source", "--id", "--allowance", "--foreign-edit", "--plan-digest"];
+  for (let index = 0; index < rest.length; index++) {
+    const argument = rest[index]!;
+    if (argument === "--item" || names.includes(argument)) {
+      const value = rest[++index];
+      if (value === undefined || value.startsWith("--")) usage();
+      if (argument === "--item") items.push(value);
+      else { if (scalar.has(argument)) usage(); scalar.set(argument, value); }
+    } else credentials.push(argument);
+  }
+  const id = scalar.get("--id");
+  const target = scalar.get("--target");
+  if (id === undefined || target === undefined) usage();
+  const host = wiring.membership(root, await settingsCredential(credentials, onProgress), target);
+  if (verb === "inspect" || verb === "settle") {
+    if (scalar.size !== 2 || items.length > 0) usage();
+    const inspection = await host.inspect(id);
+    if (verb === "inspect") return { result: wrapResult("forge", deepFreeze({ verb: "project membership inspect", ...inspection }), { status: "pass" }) };
+    const { status, ...outcome } = await host.settle(inspection.scope);
+    return { result: wrapResult("forge", deepFreeze({ verb: "project membership settle", ...outcome }), { status }) };
+  }
+  const source = scalar.get("--source");
+  const foreignEdit = scalar.get("--foreign-edit");
+  const allowance = scalar.get("--allowance");
+  const acceptedPlan = scalar.get("--plan-digest");
+  if (source === undefined || foreignEdit === undefined || allowance === undefined || items.length === 0 ||
+      (verb === "apply" ? acceptedPlan === undefined : acceptedPlan !== undefined)) usage();
+  // The host's ONE strict request schema validates native source, policy and keys.
+  const request = parseProjectMembershipRequest({ source, projectId: id, keys: items, policy: { foreignEdit, allowance: Number(allowance) } });
+  const plan = await host.plan(request);
+  const planDigest = canonicalHash(plan);
+  if (verb === "plan") return { result: wrapResult("forge", deepFreeze({ verb: "project membership plan", planDigest, plan }), { status: "pass" }) };
+  if (acceptedPlan !== planDigest) throw new HarnessError("The supplied plan digest is not this current source/config/native identity and observed membership plan.", "projection_membership_plan_changed");
+  const { status, ...outcome } = await host.apply(plan);
+  return { result: wrapResult("forge", deepFreeze({ verb: "project membership apply", planDigest, ...outcome }), { status }) };
+}
+
 /** `harness forge plan|apply|audit`. */
 async function settingsVerb(root: string, verb: "plan" | "apply" | "audit", rest: readonly string[], onProgress: (line: string) => void, wiring: ForgeCliWiring): Promise<CommandAnswer> {
   const settings = wiring.settings();
@@ -201,6 +264,8 @@ export async function runForgeCli(root: string, argv: readonly string[], onProgr
   if (group === "apps" && verb === "manifests") return appsManifests(root, rest, wiring);
   if (group === "apps" && verb === "create") return appsCreate(root, rest, onProgress, wiring);
   if (group === "apps" && verb === "audit") return appsAudit(rest, wiring);
+  if (group === "project" && verb === "items") return projectItems(rest, onProgress, wiring);
+  if (group === "project" && verb === "membership") return membershipVerb(root, rest[0], rest.slice(1), onProgress, wiring);
   if (group === "plan" || group === "apply" || group === "audit") return settingsVerb(root, group, argv.slice(1), onProgress, wiring);
   return usage();
 }
