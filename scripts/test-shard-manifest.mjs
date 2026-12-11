@@ -34,6 +34,7 @@ import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { isEntryPoint } from "../engine/src/runtime/entry-point.ts";
 import { TEST_INCLUDE } from "../tests/test-include.ts";
 import { readSourceView } from "../engine/scripts/verification/source-view.ts";
+import { packSuiteFiles, validShardCount } from "../engine/src/workflow/gates/packing.ts";
 
 export const WEIGHTS_SCHEMA = "bridlewise-test-shard-weights/v1";
 /** The weights file, repository-relative: written only by `measure`. */
@@ -490,20 +491,11 @@ export function shardJobOf({ root, file, weightsPath = undefined }) {
 
 /** Deterministic longest-processing-time assignment by measured weights. */
 export function assignShards(files, shardCount) {
-  if (!Number.isSafeInteger(shardCount) || shardCount < 1 || shardCount > files.length) {
+  if (!validShardCount(files.length, shardCount)) {
     fail("shardCount must be between 1 and the supported file count");
   }
-  const bins = Array.from({ length: shardCount }, (_, index) => ({ index: index + 1, weightMs: 0, files: [] }));
-  const ordered = [...files].sort((a, b) =>
-    b.weightMs - a.weightMs || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  for (const file of ordered) {
-    let target = bins[0];
-    for (const bin of bins) if (bin.weightMs < target.weightMs) target = bin;
-    target.files.push(file.path);
-    target.weightMs += file.weightMs;
-  }
-  for (const bin of bins) bin.files.sort();
-  return bins;
+  return packSuiteFiles("web-suite", files.map((file) => ({ path: file.path, weight: file.weightMs })), shardCount)
+    .map((bin) => ({ index: bin.index, weightMs: bin.weight, files: [...bin.files] }));
 }
 
 export function assignmentHash(shards) {
