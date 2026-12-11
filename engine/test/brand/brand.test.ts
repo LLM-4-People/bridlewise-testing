@@ -37,7 +37,7 @@ const SOURCE: Messaging = {
 /** The words a surface renders: the source plus the addresses package.json declares. */
 const MESSAGING: Words = { ...SOURCE, repositoryUrl: "https://github.com/o/r", siteUrl: "https://o.github.io/r/" };
 
-test("The homepage description mentions the guided demo only when a preview site is configured", () => {
+test("The homepage offers the guided demo before setup only when a preview site is configured", () => {
   const metadata = FRONT_DOORS.find((door) => door.path === "docs/index.md" && door.begin.startsWith("# BEGIN"));
   assert.ok(metadata);
   const render = (words: Words) => metadata.render(words, [], new Map());
@@ -46,12 +46,27 @@ test("The homepage description mentions the guided demo only when a preview site
   assert.equal(render(MESSAGING), noPreview);
   assert.equal(render({ ...MESSAGING, previewPagesUrl: "" }), noPreview);
 
+  const fallback = siteFront(MESSAGING);
+  assert.equal(siteFront({ ...MESSAGING, previewPagesUrl: "" }), fallback);
+  assert.ok(!fallback.includes("run-preview/"));
+  const setup = `href="{{ '/quickstart/' | relative_url }}"`;
+  assert.ok(fallback.includes(`class="button primary" ${setup}`));
+
   const demo = `${SOURCE.description} Follow a fix from its failing test to its passing check in the guided demo.`;
   for (const previewPagesUrl of ["https://preview.example.test/", "https://elsewhere.example.test/renamed/"]) {
     assert.equal(render({ ...MESSAGING, previewPagesUrl }), `${title}\ndescription: ${JSON.stringify(demo)}`);
+    const hero = siteFront({ ...MESSAGING, previewPagesUrl });
+    const action = `<a class="button primary" href="{{ site.preview_pages_url | append: 'run-preview/' | escape }}">`;
+    assert.equal(hero.indexOf(action), hero.indexOf("<a "));
+    assert.ok(hero.indexOf(action) >= 0 && hero.indexOf(action) < hero.indexOf('class="lede"'));
+    assert.ok(hero.includes(`class="button" ${setup}`));
+    assert.equal(hero.split('class="button primary"').length, 2);
+    assert.ok(!hero.includes(previewPagesUrl));
   }
   const identity = JSON.parse(readFileSync(join(REPOSITORY_ROOT, ".github/forge/repository-identity.json"), "utf8"));
   assert.equal(readWords(REPOSITORY_ROOT).previewPagesUrl, identity.preview?.pagesUrl ?? "");
+  const home = readFileSync(join(REPOSITORY_ROOT, "docs/index.md"), "utf8");
+  assert.equal(home.split("run-preview/").length - 1, identity.preview?.pagesUrl ? 1 : 0);
 });
 
 const CLAIMS: Claim[] = [

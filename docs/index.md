@@ -12,19 +12,20 @@ page_class: home
 <!-- BEGIN GENERATED: the site's front door, from docs/brand/ (harness sync; engine/scripts/brand/cli.ts) -->
   <p class="eyebrow">Bridlewise <span class="dot" aria-hidden="true"></span> AGPL-3.0 <span class="dot" aria-hidden="true"></span> Developer preview</p>
   <h1>Every claim comes with a receipt.</h1>
+  <div class="actions">
+    <a class="button primary" href="{{ site.preview_pages_url | append: 'run-preview/' | escape }}">Try the guided demo</a>
+  </div>
+  <p>Follow a recorded code change from the failing test to the fix and the passing check. No installation or model key required.</p>
   <p class="lede">Bridlewise is a free, open-source, local-first cockpit for AI coding runs. Every claim it makes about itself links to the check that backs it, and a claim whose check fails is struck out automatically.</p>
   <p class="lede">This repository is the development floor: the source of Bridlewise together with every test, prevention guard, benchmark and decision record. The product repository is projected from it.</p>
   <div class="actions">
-    <a class="button primary" href="{{ '/quickstart/' | relative_url }}">Start with a disposable copy</a>
+    <a class="button" href="{{ '/quickstart/' | relative_url }}">Start with a disposable copy</a>
     <a class="button" href="{{ '/floor/claims/' | relative_url }}">Check every claim</a>
     <a class="button" href="{{ '/floor/roadmap/' | relative_url }}">Read the roadmap</a>
     <a class="button" href="{{ site.repository_url }}">Read the source</a>
   </div>
   <p class="hero-note">Developer preview. Not production-ready, not audited, not for sensitive code.</p>
 <!-- END GENERATED: the site's front door -->
-  {% if site.preview_pages_url and site.preview_pages_url != empty %}
-  <p><a class="button" href="{{ site.preview_pages_url | append: 'run-preview/' | escape }}">Try the guided coding demo</a> Follow a recorded fix from the failing test through the patch to the passing check.</p>
-  {% endif %}
 
   <figure class="hero-figure">
     <img src="{{ '/assets/hero.png' | relative_url }}" alt="The Bridlewise cockpit: a run rendered as a causal stream of turns, tool calls, file effects, checks, and findings">
