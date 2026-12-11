@@ -17,7 +17,7 @@
  * judge.ts `site`). A row that does not hold on a surface YET says why in
  * `pending`, and is not run there until the owner of that surface flips it.
  *
- * Every page row runs in every RENDER STATE of its surface (the second table,
+ * Every page row runs in every applicable RENDER STATE (the second table,
  * below): a mark hidden only at a narrow width, a family only in print, a
  * remote sheet only under reduced motion are each a state of their own. Each
  * state is judged once the page is READY (judge.ts `ready`): no request in
@@ -662,6 +662,7 @@ export type RenderState = Readonly<{
    * need one here).
    */
   viewport?: Readonly<{ width: number; height: number }>;
+  homeOnly?: boolean;
   colorScheme?: "light" | "dark";
 }>;
 
@@ -671,7 +672,7 @@ const NARROW = { width: 390, height: 844 } as const;
 
 /**
  * THE STATES, in the order a page goes through them. Every page row of a
- * surface runs in each of that surface's states. A state without a viewport or
+ * surface runs in each state for that page. A state without a viewport or
  * scheme keeps the one before it (the cockpit's come from the capture walk's
  * surfaces: desktop and mobile, Carbon and Logbook).
  */
@@ -682,7 +683,14 @@ export const RENDER_STATES: readonly RenderState[] = [
   { id: "reduced-motion", surfaces: ["cockpit", "site"], media: "screen", reducedMotion: "reduce" },
   { id: "print", surfaces: ["cockpit", "site"], media: "print", reducedMotion: "no-preference" },
   { id: "narrow", surfaces: ["site"], media: "screen", reducedMotion: "no-preference", viewport: NARROW, colorScheme: "light" },
+  // Exercise the shared header below the width where its tools fit on one line.
+  { id: "small-phone", surfaces: ["site"], homeOnly: true, media: "screen", reducedMotion: "no-preference", viewport: { width: 320, height: 640 }, colorScheme: "light" },
 ];
+
+export function statesOf(surface: Surface, path?: string, baseurl = ""): readonly RenderState[] {
+  const home = path === `${scopeBase(baseurl)}/`;
+  return RENDER_STATES.filter((state) => state.surfaces.includes(surface) && (!state.homeOnly || home));
+}
 
 /**
  * THE FUTURE a page is judged through before it is left, in page time on the

@@ -1520,6 +1520,11 @@ body.search-open {
 /* ── Narrow screens ─────────────────────────────────────────────────────── */
 
 @media (max-width: 960px) {
+  .site-header-inner {
+    flex-wrap: wrap;
+    row-gap: var(--sp-1);
+  }
+
   .site-nav,
   .tool-wide {
     display: none;
