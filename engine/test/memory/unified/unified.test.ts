@@ -183,9 +183,124 @@ test("unified/conversation-summary: hierarchical block fits token budget", () =>
   for (let i = 1; i <= 1000; i += 1) summary.recordTurn(i, i % 7 === 0 ? "search" : "edit");
   const block = summary.buildBlock();
   const tokens = estimateTokens(block);
-  assert.ok(tokens <= 220, `block ${tokens} tokens exceeds 220`);
-  assert.ok(block.includes("T1000"));
+  assert.ok(tokens <= summary.config_.tokenBudget, `block ${tokens} tokens exceeds its budget`);
+  assert.match(block, /(?:\n| )T1000:edit(?:\s|$)/);
   assert.ok(block.includes("refactor babel-traverse"));
+});
+
+test("unified/conversation-summary: tight budgets preserve the newest topic first", () => {
+  const summary = new ConversationSummary({ tokenBudget: 32 });
+  for (let turn = 1; turn <= 100; turn += 1) summary.recordTurn(turn, `topic_${turn}`);
+  const block = summary.buildBlock();
+  assert.match(block, /\nT100:topic_100(?:\s|$)/);
+  assert.match(block, /^\[Conversation summary: T1\.\.T100, 100 turns\]/);
+  assert.ok(estimateTokens(block) <= 32);
+  assert.equal(summary.isTurnInSummary(100), true);
+  assert.equal(summary.isTurnInSummary(1), false, "recorded but omitted turns are absent");
+});
+
+test("unified/conversation-summary: optional main topic leaves room for a complete newest topic", () => {
+  const summary = new ConversationSummary({ tokenBudget: 32, maxMainTopicChars: 1000 });
+  summary.setMainTopic("MiXeD external topic ".repeat(50));
+  for (let turn = 99991; turn <= 100000; turn += 1) summary.recordTurn(turn, "latest_topic_abcdefghijk");
+  const block = summary.buildBlock();
+  assert.ok(estimateTokens(block) <= 32);
+  assert.match(block, /\nT100000:latest_topic_abcdefghijk(?:\s|$)/);
+  assert.equal(summary.isTurnInSummary(100000), true);
+});
+
+test("unified/conversation-summary: reported turns exactly match distinct rendered topics", () => {
+  const summary = new ConversationSummary({ tokenBudget: 200 });
+  for (let turn = 1; turn <= 10000; turn += 1) summary.recordTurn(turn, `topic_${turn}`);
+  const block = summary.buildBlock();
+  const rendered = [...block.matchAll(/(?:\n| )T(\d+):topic_\d+(?=\s|$)/g)].map((match) => Number(match[1]));
+  assert.ok(rendered.length > 0);
+  assert.equal(new Set(rendered).size, rendered.length, "levels must not repeat a turn");
+  assert.deepEqual(summary.pickContinuityProbeTurns(300, 10000), rendered);
+  assert.deepEqual(summary.pickContinuityProbeTurns(3, 10000), rendered.slice(0, 3));
+  assert.deepEqual(summary.pickContinuityProbeTurns(300, 9990), rendered.filter((turn) => turn <= 9990));
+  assert.deepEqual(summary.pickContinuityProbeTurns(0, 10000), []);
+  assert.deepEqual(summary.pickContinuityProbeTurns(-1, 10000), []);
+  assert.deepEqual(summary.pickContinuityProbeTurns(Number.NaN, 10000), []);
+  assert.deepEqual(summary.pickContinuityProbeTurns(300, Number.NaN), []);
+  const included = new Set(rendered);
+  for (let turn = 1; turn <= 10000; turn += 1) {
+    assert.equal(summary.isTurnInSummary(turn), included.has(turn), `membership for T${turn}`);
+  }
+  assert.ok(estimateTokens(block) <= 200, "count the serialized block, including line separators");
+});
+
+test("unified/conversation-summary: out-of-order updates and clear refresh the rendered selection", () => {
+  const summary = new ConversationSummary({ tokenBudget: 64 });
+  summary.recordTurn(100, "first");
+  summary.recordTurn(90, "older");
+  summary.recordTurn(99, "previous");
+  assert.ok(summary.buildBlock().includes("T100:first"));
+  summary.recordTurn(100, "Updated API");
+  summary.recordTurn(101, "latest");
+  summary.setMainTopic("MiXeD API");
+  assert.equal(summary.size(), 4, "updating a turn must not duplicate it");
+  const block = summary.buildBlock();
+  assert.match(block, /main: MiXeD API\]/, "external main topic keeps its case");
+  assert.match(block, /\nT101:latest T100:updated_api T99:previous/);
+  assert.equal(block.includes("T100:first"), false);
+  assert.deepEqual(summary.pickContinuityProbeTurns(10, 101), [101, 100, 99, 90]);
+  summary.clear();
+  assert.equal(summary.buildBlock(), "");
+  assert.equal(summary.isTurnInSummary(101), false);
+  assert.deepEqual(summary.pickContinuityProbeTurns(10, 101), []);
+  summary.recordTurn(1, "new");
+  assert.equal(summary.isTurnInSummary(1), true);
+  assert.equal(summary.buildBlock().includes("MiXeD"), false);
+});
+
+test("unified/conversation-summary: configuration is a stable readonly snapshot", () => {
+  const levelSteps = [1];
+  const summary = new ConversationSummary({ tokenBudget: 200, levelSteps });
+  summary.recordTurn(7, "visible");
+  const block = summary.buildBlock();
+  levelSteps[0] = 100;
+  summary.recordTurn(8, "new");
+  assert.match(summary.buildBlock(), /T7:visible(?:\s|$)/);
+  assert.notEqual(summary.buildBlock(), block);
+  assert.deepEqual(summary.config_.levelSteps, [1]);
+  assert.ok(Object.isFrozen(summary.config_));
+  assert.ok(Object.isFrozen(summary.config_.levelSteps));
+});
+
+test("unified/conversation-summary: sparse levels add no history traversal", () => {
+  const measure = (levelSteps: number[]) => {
+    const summary = new ConversationSummary({ tokenBudget: 200, levelSteps });
+    for (let turn = 1; turn <= 1000; turn += 1) summary.recordTurn(turn, "topic");
+    let indexedReads = 0;
+    // Count work before the first projection without a wall-time threshold
+    // or a product-only instrumentation API. Preserve ordinary array reads.
+    const entries = Reflect.get(summary, "entries");
+    assert.ok(Array.isArray(entries));
+    assert.ok(Reflect.set(summary, "entries", new Proxy(entries, {
+      get(target, key, receiver) {
+        if (typeof key === "string" && /^\d+$/.test(key)) indexedReads += 1;
+        return Reflect.get(target, key, receiver);
+      },
+    })));
+    return { block: summary.buildBlock(), indexedReads };
+  };
+  const sparseLevels = new Array<number>(3);
+  sparseLevels[2] = 1;
+  const dense = measure([1]);
+  const sparse = measure(sparseLevels);
+  assert.notEqual(dense.block, "");
+  assert.ok(dense.indexedReads > 0, "measure a cold projection");
+  assert.equal(sparse.block, dense.block);
+  assert.equal(sparse.indexedReads, dense.indexedReads, "empty levels do not scan history");
+});
+
+test("unified/conversation-summary: fractional probe counts round down", () => {
+  const summary = new ConversationSummary();
+  for (let turn = 1; turn <= 10; turn += 1) summary.recordTurn(turn, "topic");
+  assert.deepEqual(summary.pickContinuityProbeTurns(0.5, 10), []);
+  assert.deepEqual(summary.pickContinuityProbeTurns(1.5, 10), [10]);
+  assert.deepEqual(summary.pickContinuityProbeTurns(2, 10), [10, 9]);
 });
 
 test("unified/conversation-summary: extractTopic deterministic", () => {
