@@ -1,0 +1,48 @@
+{
+  "code": {
+    "heading": "  <h1 title=\"Current &#x2014; status\">Current &mdash; status</h1>",
+    "javascriptMessage": "throw new Error(\"Save \\u2014 retry\"); console.log(\"Show &mdash; literally\");",
+    "literalMessage": "Show &mdash; literally",
+    "jsxParagraph": "<p title=\"Save &mdash; retry\">Show &amp;mdash; literally</p>;",
+    "jsxFirstLine": "<p>First &#10; same &amp;mdash;",
+    "jsxSecondLine": "second &unknown; &#x1F600;</p>;",
+    "cookedFirstLine": "First \n same &mdash;",
+    "cookedSecondLine": "second &unknown; 😀"
+  },
+  "css": {
+    "escapedContent": ".notice::before { content: \"Wait\\2014 proceed\" \"&mdash;\"; }",
+    "namedDash": "&mdash;"
+  },
+  "html": {
+    "documentTitle": "<html lang=\"fr\"><head><title>Build &amp; review</title></head>",
+    "button": "<button aria-label=\"Open&#32;project\" title=\"Next action\"><span>Open</span> project</button>",
+    "paragraph": "<p>First&#10;second &amp;mdash; &mdash;\nActual second line &amp;amp;.</p>",
+    "cookedParagraphFirstLine": "First\nsecond &mdash; —",
+    "cookedParagraphSecondLine": "\nActual second line &amp;.",
+    "attribute": "<button aria-label=\"First&#10;Second\nPhysical&#32;third\">Open</button>",
+    "escapedTitle": "<title>Fish &lt;em&gt; only</title>",
+    "inlineStyle": "<p style=\"color: red;&#10;text-transform: uppercase\">Visible text.</p>",
+    "encodedLineFeed": "&#10;"
+  },
+  "markdown": {
+    "templateParagraph": "  <p>{{ site.title }} Review &mdash; then submit.</p>"
+  },
+  "policy": {
+    "named": "Use &mdash; here.",
+    "decimal": "Use &#8212; here.",
+    "hexadecimal": "Use &#x2014; here.",
+    "decodedText": "Print &mdash; here."
+  },
+  "svelte": {
+    "paragraph": "<p>First&#10;second &amp;mdash;\nSecond &amp;amp;.</p>",
+    "cookedFirstLine": "First second &mdash;",
+    "cookedSecondLine": "\nSecond &amp;.",
+    "attribute": "<button aria-label=\"First&#10;second\nPhysical third\">Open</button>",
+    "expression": "<p>{\"&mdash;\"}</p>",
+    "literalDash": "&mdash;",
+    "inlineStyle": "<p style=\"color: red;&#10;text-transform: uppercase\">Visible text.</p>"
+  },
+  "svg": {
+    "descriptionElement": "<desc id=\"system-desc\">Use the cockpit &#x2014; locally.</desc>"
+  }
+}
