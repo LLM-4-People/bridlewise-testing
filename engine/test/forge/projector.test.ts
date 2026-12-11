@@ -111,7 +111,8 @@ test("memory is the admitted run's cgroup cap (the one memory-bounds owner): a p
     `process.stdout.write(\`\${ending} scope=\${scope} max=\${max}\\n\`);`,
   ].join("\n"));
   const ran = spawnSync(process.execPath, ["--experimental-strip-types", script], { cwd: ENGINE_ROOT, encoding: "utf8", env: process.env });
-  assert.equal(ran.status, 0, ran.stderr);
+  const errorCode = (ran.error as NodeJS.ErrnoException | undefined)?.code ?? null;
+  assert.equal(ran.status, 0, `${JSON.stringify({ status: ran.status, signal: ran.signal, errorCode })}\n${ran.stderr}`);
   // No swap under the cap: three times memory.max cannot be held, so the kernel ends the program and the admission owner refuses the run, typed.
   assert.match(ran.stdout, /^REFUSED projection_memory_exhausted scope=\/\S+\/bridlewise-run-[0-9a-f-]+\.scope max=[1-9]\d*$/mu, `${ran.stdout} ${ran.stderr}`);
 });
