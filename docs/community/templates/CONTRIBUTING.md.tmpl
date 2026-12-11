@@ -30,20 +30,28 @@ The issue forms:
 ## Your first contribution
 
 The whole path, end to end; each step links the section that has the detail.
+These steps use your own fork and a public pull request. They do not ask you
+to configure the project's GitHub App or join a private project.
 
 1. **Pick something small.** An issue labelled
    [`good first issue`]({{repositoryUrl}}/labels/good%20first%20issue), or a
-   docs page you found wrong. Say in the issue that you are taking it, so two
-   people do not do the same work.
+   docs page you found wrong. Check the assignees, current comments and linked
+   pull requests first, then describe your scope and acceptance check in the
+   issue and confirm with a maintainer that the work is available. If the starter
+   issues are already underway, [review an open, non-draft pull request]({{repositoryUrl}}/pulls?q=is%3Apr+is%3Aopen+draft%3Afalse):
+   say what you checked and what you could not.
 2. **Fork and clone** the repository, then follow [Setup](#setup).
 3. **Make one change on a branch,** with a test when it changes behavior
-   ([Test conventions](#test-conventions)), and run the local gate:
-   `cd engine && node src/cli.ts harness check`.
+   ([Test conventions](#test-conventions)), and run the local gates in
+   [Setup](#setup).
 4. **Commit with a sign-off:** `git commit -s` (the
    [commit style](#commit-and-pull-request-style) has the details).
-5. **Open a pull request against `main`** and fill in its template.
-6. **Wait for the first CI run.** A first-time contributor's first run waits
-   for a maintainer's one-time approval; after that, CI runs on every push.
+5. **Push your branch to your fork:** `git push --set-upstream origin HEAD`.
+   Open a pull request with this project's `main` as the base and your fork's
+   branch as the head, then fill in its template. Use a draft while checks or
+   verification are incomplete; see [GitHub's fork pull request guide](https://docs.github.com/en/pull-requests/how-tos/create-pull-requests/creating-a-pull-request-from-a-fork).
+6. **Check the CI result.** A fork run may need maintainer approval; see
+   [How your pull request lands](#how-your-pull-request-lands).
 7. **Answer the review.** Someone other than you verifies the change and says
    what they checked; push fixes to the same branch.
 8. **It lands** once the required checks and the review are green
@@ -54,27 +62,43 @@ the issue.
 
 ## Setup
 
-Requirements: Linux, Node `{{nodeRange}}`, npm, Git, `{{compiler}}` (the
-guardian's pinned compiler; on Debian or Ubuntu install it with
-`sudo apt-get install -y {{compiler}}`), and optionally Playwright Chromium for
+Requirements: Linux, Node `{{nodeRange}}`, npm, Git, Make and `{{compiler}}` (the
+guardian's pinned compiler; on Debian or Ubuntu install the build tools with
+`sudo apt-get install -y make {{compiler}}`), and optionally Playwright Chromium for
 the browser tests.
 
+Create your fork on GitHub and copy its clone URL. Replace
+`YOUR_FORK_CLONE_URL` below with that URL. Choose an unused local destination;
+the example uses `bridlewise-contribution`. The `upstream` remote points to
+the project; `origin` remains your fork.
+
 ```bash
-git clone {{repositoryUrl}}.git
-cd {{repositoryName}}
+git clone YOUR_FORK_CLONE_URL bridlewise-contribution
+cd bridlewise-contribution
+git remote add upstream {{repositoryUrl}}.git
+git fetch upstream main
+git switch --no-track -c my-first-change upstream/main
 npm ci
 npm --prefix engine ci
 npm run bootstrap:hooks
 chmod 600 engine/bridlewise.config.json
 make -C engine/guardian all
 npm --prefix engine run build:bundle
+npm --prefix engine run inventory:generate
 ```
 
-Before you open a pull request, run the local gate:
+Before you open a pull request, run the public gate and documentation links
+from the repository root, then the harness check:
 
 ```bash
-cd engine && node src/cli.ts harness check
+npm run verify:public
+npm run docs:links
+(cd engine && node src/cli.ts harness check)
 ```
+
+Run the suites affected by your change too. Record exact commands and any
+refusals in the pull request; a passing public gate does not qualify the full
+development floor.
 
 [docs/testing.md](docs/testing.md) owns the suites, their prerequisites and what
 CI runs.
@@ -101,15 +125,44 @@ bar](docs/process/AGENTS.md#evidence).
 
 ## Commit and pull request style
 
+Before committing, inspect the effective author and committer in your checkout:
+
+```bash
+git var GIT_AUTHOR_IDENT
+git var GIT_COMMITTER_IDENT
+```
+
+Git records these roles separately. To choose your identity for future commits
+in this repository, use:
+
+```bash
+git config --local user.name "Your Name"
+git config --local user.email "you@example.com"
+```
+
+These repository defaults are shared by linked worktrees; worktree-specific
+settings and environment variables can override them. Recheck both `git var`
+values after a change. Use `--global` instead of `--local` only to change your
+account's defaults for other repositories too; repository-local settings take
+precedence over global settings. These commands do
+not change existing commits. Agents must preserve both identities Git resolves
+and the original author's attribution, without adding agent co-author trailers
+or overriding signing settings.
+
 - **Sign off every commit** with the [Developer Certificate of
   Origin](https://developercertificate.org/): `git commit -s` adds
-  `Signed-off-by: Your Name <you@example.com>`, matching the commit's author. To
-  fix a pull request that lacks it, run `git rebase --signoff main` and push
-  again. {{feature:web-signoff}}
-- **Sign your commits** (SSH signing is three lines):
-  `git config gpg.format ssh`,
-  `git config user.signingkey ~/.ssh/id_ed25519.pub`,
-  `git config commit.gpgsign true`, then add the key to GitHub as a signing key.
+  your configured committer identity as a `Signed-off-by` trailer for a local
+  commit. Sign off only work you are entitled to submit under the DCO, and
+  preserve the original author's attribution. If Commit records refuses a
+  published commit, ask a maintainer for the repair appropriate to that
+  branch; do not rewrite shared history or certify work you are not entitled
+  to submit.
+  {{feature:web-signoff}}
+- **Cryptographic signing** follows the
+  [forge stage policy](engine/src/workflow/forge/forge-config.ts). It is separate
+  from the DCO sign-off; neither replaces the other. When a signature is required,
+  follow [GitHub's signing setup](https://docs.github.com/en/authentication/managing-commit-signature-verification/signing-commits)
+  and check that GitHub verifies it.
 - Conventional prefixes: `feat:`, `fix:`, `docs:`, `test:`, `ci:`, `refactor:`, `chore:`.
 - One logical change per pull request. Describe what changed, how it was
   verified and what could not be verified.
@@ -121,9 +174,13 @@ bar](docs/process/AGENTS.md#evidence).
 
 1. Fork the repository and open a pull request against `main`. `main` takes
    pull requests only: nobody pushes to it directly, maintainers included.
-2. CI runs on the `pull_request` event with a read-only token and no secrets,
-   for every author alike. A first-time contributor's first run waits for a
-   maintainer's one-time approval; after that, CI runs on every push.
+2. The [CI](.github/workflows/ci.yml),
+   [Full suite shards](.github/workflows/test-shards.yml) and
+   [Commit records](.github/workflows/commit-records.yml) workflows declare
+   read-only permissions. A fork run may wait for maintainer approval. If
+   GitHub shows **Awaiting approval**, ask on the pull request. Later pushes
+   may also need approval while GitHub treats the author or triggering actor
+   as requiring it; see [GitHub's fork-run approval guidance](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/approve-runs-from-forks).
 3. Someone other than the author verifies the change before it lands (see
    [GOVERNANCE.md](GOVERNANCE.md) for whose approval counts).
 4. It lands as a merge commit once the required checks and the review are
