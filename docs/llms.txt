@@ -34,9 +34,9 @@ tests are the authority.
 
 ## Repository facts
 
-- Product: {{ site.repository_url }}
+- Product: {{ site.product_repository_url }}
 - Development floor: {{ site.repository_url }}
-- Release: {{ site.repository_url }}/releases/tag/v0.0.3-preview
+- Release: {{ site.preview_repository_url }}/releases/tag/v0.0.3-preview
 - License: AGPL-3.0-only.
 - Runtime: Node.js >=24.18.0 <25.0.0. Linux-first; Landlock confinement is
   Linux-only. The cockpit server binds loopback by default.
