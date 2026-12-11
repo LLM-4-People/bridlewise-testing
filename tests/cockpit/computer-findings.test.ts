@@ -61,6 +61,7 @@ describe("turn rollup", () => {
     expect(() => assertDerivation(r.derivation, r.sentence)).not.toThrow();
     expect(r.derivation.steps[0]!.count).toBe(3);
     expect(r.derivation.asOf).toBe(999);
+    expect(r.derivation.kind).toBe("measured");
   });
 
   test("no measurements → the honest empty line, never zeros", () => {
@@ -122,6 +123,7 @@ describe("context projection", () => {
     expect(r!.sentence).toMatch(/~43 more messages/);
     expect(r!.derivation.window).toMatch(/last 3 runs/);
     expect(r!.derivation.asOf).toBe(100); // the OLDEST input
+    expect(r!.derivation.kind).toBe("projection");
     expect(() => assertDerivation(r!.derivation, r!.sentence)).not.toThrow();
   });
 
