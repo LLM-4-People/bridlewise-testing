@@ -199,8 +199,25 @@ test("the work-bounded run's bounds, each pinned by a test a mutation turns red 
   assert.equal(busy.ending, "exited");
   // P1: a child the leader forks in a group of its OWN (so no member sample ever sees it), which burns CPU, exits and is
   //     reaped by the leader, counts — only through the leader's reaped-child time (proc(5) cutime/cstime).
-  const reaped = await runCpuBounded(NODE, ["-e", `require("node:child_process").spawnSync(process.execPath, ["-e", ${JSON.stringify(burn(700))}], { stdio: "ignore", detached: true }); ${QUIET}`], { cwd: dir, env: ENV, bounds: { ...TIGHT, stallMs: 5_000 } });
-  assert.equal(reaped.ending, "cpu-exhausted", "the reaped child's 700 ms passed the 400 ms budget");
+  // Keep the leader reporting while it waits, since the group cannot see the detached child until it is
+  // reaped. SIGTERM can arrive between kernel reaping and the exit callback. Let that callback attest to a
+  // successful exit and report the leader's own CPU even in that order, then end the quiet wait.
+  const reaped = await runCpuBounded(NODE, ["-e", [
+    `let stopped = false, quiet;`,
+    `process.once("SIGTERM", () => { stopped = true; clearTimeout(quiet); });`,
+    `const child = require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(burn(700))}], { stdio: "ignore", detached: true });`,
+    `const waiting = setInterval(() => process.stderr.write("."), 500);`,
+    `child.once("exit", (code, signal) => {`,
+    `  clearInterval(waiting);`,
+    `  if (code !== 0) throw new Error("detached burner failed: " + (signal ?? code));`,
+    `  const cpu = process.cpuUsage();`,
+    `  console.log((cpu.user + cpu.system) / 1000);`,
+    `  if (!stopped) quiet = ${QUIET}`,
+    `});`,
+  ].join(" ")], { cwd: dir, env: ENV, bounds: { ...TIGHT, stallMs: 5_000 } });
+  assert.equal(reaped.ending, "cpu-exhausted", `the reaped child's 700 ms passed the 400 ms budget: ${reaped.stderr.toString()}`);
+  const leaderCpuMs = Number(reaped.stdout.toString());
+  assert.ok(leaderCpuMs > 0 && leaderCpuMs < TIGHT.cpuBudgetMs, "the leader reaped a successful child without exhausting the budget itself");
   // G1: two live grandchildren each burn under the budget (900 ms of work plus node's start, under 1,500 ms);
   //     their SUM is over it (a maximum per member would never see the budget spent).
   const pids = join(dir, "split");
