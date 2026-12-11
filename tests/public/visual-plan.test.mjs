@@ -3,7 +3,7 @@
 // rendered table's (scripts/rendered/rules.ts).
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -17,6 +17,17 @@ import { gate, PAGES, shotName, shots, THEMES, VIEWPORTS } from "../../scripts/v
 import { SITE_THEME_STORAGE as THEME_STORAGE } from "../../shared/site-page.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+
+function createVisualFixture(prefix) {
+  const dir = createTempDir(prefix);
+  const locations = createPathLocator();
+  assert.equal(
+    locations.atOrUnder(locations.locate(resolveLocation(dir)), locations.locate(resolveLocation(join(ROOT, "engine")))),
+    false,
+    "Visual fixtures stay outside the runtime configuration root",
+  );
+  return dir;
+}
 
 test("the matrix covers every key page in both themes at desktop, tablet and phone widths, one name per shot", () => {
   assert.deepEqual([...THEMES], ["logbook", "carbon"]);
@@ -36,6 +47,59 @@ test("the theme the shots choose is the one the site's own script reads", () => 
   assert.ok(script.includes(`"${THEME_STORAGE.key}"`) && prePaint.includes(`"${THEME_STORAGE.key}"`));
   assert.ok(prePaint.includes(`=== "${THEME_STORAGE.carbon}"`));
   assert.match(readFileSync(join(ROOT, "docs/_layouts/default.html"), "utf8"), /<script src="\{\{ '\/assets\/js\/theme\.js' \| relative_url \}\}"><\/script>/u);
+});
+
+test("a screenshot failure identifies the observation and preserves the browser error", async (t) => {
+  const { chromium } = await import("playwright");
+  const { run } = await import("../../scripts/visual/screens.ts");
+  const dir = createVisualFixture("visual-capture-");
+  writeFileSync(join(dir, "index.html"), "<title>Capture fixture</title>");
+  const captures = shots(["/"]);
+  const options = { base: dir, head: dir, baseurl: "", out: join(dir, "report"), changeDeclared: false, pages: ["/"] };
+  const error = new Error("Screenshot unavailable");
+  const message = t.mock.method(console, "error", () => {});
+  let failAt;
+  let attempts;
+  const page = {
+    goto: () => ({ ok: () => true }),
+    evaluate() {},
+    addStyleTag() {},
+    locator() {},
+    async screenshot() {
+      attempts += 1;
+      if (attempts === failAt) throw error;
+      return Buffer.from("same image");
+    },
+  };
+  t.mock.method(chromium, "launch", () => ({
+    newPage: () => page,
+    newContext: () => ({ addInitScript() {}, newPage: () => page, close() {} }),
+    close() {},
+  }));
+
+  for (const [attempt, observation, completed] of [[1, "first head", 0], [2, "second head", 0], [6, "base", 1]]) {
+    failAt = attempt;
+    attempts = 0;
+    message.mock.resetCalls();
+    await assert.rejects(run(options), (actual) => actual === error);
+    assert.equal(attempts, attempt);
+    assert.equal(existsSync(join(options.out, "result.json")), false);
+    const shot = captures[completed];
+    assert.deepEqual(message.mock.calls.map((call) => call.arguments), [[
+      "Screenshot capture failed", JSON.stringify({
+        shot: shotName(shot), observation, viewport: { width: shot.viewport.width, height: shot.viewport.height }, completedComparisons: completed,
+      }),
+    ]]);
+  }
+
+  attempts = 0;
+  failAt = undefined;
+  message.mock.resetCalls();
+  const result = await run(options);
+  assert.equal(result.pass, true);
+  assert.deepEqual(result.comparisons.map((entry) => entry.name), captures.map(shotName));
+  assert.equal(attempts, captures.length * 3);
+  assert.equal(message.mock.callCount(), 0);
 });
 
 const shot = (name, verdict) => ({ name, verdict, changedPixels: verdict === "changed" ? 10 : 0, totalPixels: verdict === "changed" ? 100 : 0 });
@@ -107,13 +171,7 @@ test("a reviewer's label re-judges the check: label events trigger it, and the l
     if [ "$READ_FAILED" = yes ]; then return 22; fi
     printf '%s' "$MATCHES"
   }`;
-  const dir = createTempDir("visual-label-step-");
-  const locations = createPathLocator();
-  assert.equal(
-    locations.atOrUnder(locations.locate(resolveLocation(dir)), locations.locate(resolveLocation(join(ROOT, "engine")))),
-    false,
-    "The shell fixture stays outside the runtime configuration root",
-  );
+  const dir = createVisualFixture("visual-label-step-");
   const output = join(dir, "output");
   function lookup(event, number, ref, matches, readFailed = false) {
     writeFileSync(output, "");
