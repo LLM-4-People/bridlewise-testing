@@ -2,26 +2,26 @@
 layout: default
 page_class: floor
 title: "The development floor"
-description: "The Bridlewise development floor: tests, prevention guards, benchmarks, decision records, and the promotion contract behind the product branch."
+description: "The Bridlewise development floor: tests, prevention guards, benchmarks, decision records, and the private projection contract and the public product repository."
 permalink: /floor/
 ---
 
 # The development floor
 
-The floor is the part of the repository where Bridlewise is verified before a change reaches the product. It carries the full test tree, prevention guards, benchmark harness, decision records, traceability artifacts, and the promotion profile. The `product` branch is a curated projection of `main`.
+The [development repository]({{ site.repository_url }}) holds the full test tree, prevention guards, benchmarks, decision records, traceability artifacts, and promotion profile. Use it to verify a change or contribute one.
 
 <div class="callout-warning" role="note">
 <p>Bridlewise is an experimental developer preview. It is not production-ready and it is not safe for sensitive, proprietary, regulated, or production code. The floor records verification work about Bridlewise. It does not turn Bridlewise into a supported product.</p>
 </div>
 
-## One repository, one direction
+## Which repository to use
 
-| Ref | Role | What it carries |
+| Public repository | Default branch | What to do there |
 |---|---|---|
-| [`main`]({{ site.repository_url }}) | Source | The product code plus the suites, fixtures, benchmarks, decisions, evidence records, and promotion machinery. Every change lands here through a pull request. |
-| [`product`]({{ site.repository_url }}/tree/product) | Product | Cockpit, loopback server, engine, guardian, and shared contracts, projected from `main` after each land. Releases are tagged on it. This is the tree a user clones. |
+| [Development]({{ site.repository_url }}) | `main` | Submit changes and their tests through a pull request. Inspect the fixtures, benchmarks, decisions, and evidence. |
+| [Product]({{ site.product_repository_url }}) | `main` | Clone the preview or download a [tagged release]({{ site.product_repository_url }}/releases) and its checksums. |
 
-The product branch does not carry the full test corpus or the private fixture root. Publishing an inventory without its fixtures would suggest a reproducibility the project does not have. The floor is public so the machinery can be inspected, not so the preview can be trusted with production code.
+The product repository omits the full test corpus and the private fixture root. The [promotion contract](promotion.md) explains the separate private projection from `main` to `product`. Publishing an inventory without its fixtures would suggest a reproducibility the project does not have. The floor is public so the machinery can be inspected, not so the preview can be trusted with production code.
 
 The floor is not the product, a staging environment, a hosted service, or a support channel. It is a working repository with incomplete suites, moving counts, and known gaps.
 
@@ -39,7 +39,7 @@ The floor is not the product, a staging environment, a hosted service, or a supp
 | Did the public gate pass? | [CI]({{ site.repository_url }}/actions/workflows/ci.yml) | Typechecks, secret scan, public smoke tests, cockpit and engine builds, guardian build and tests, the sharded web suite, and the engine suite on the pinned corpus subset (reported, not yet a required check), at one commit | The live provider suite, E2E on every change, or runtime correctness |
 | Which tests and records exist? | [Test atlas]({{ '/floor/atlas/' | relative_url }}) | Inventory entries, dispositions, prevention guards, and decision records | That any entry ran, passed, or applies to your checkout |
 | What rules govern a change? | [Decision records]({{ '/decisions/' | relative_url }}) | The rule, its state, and the paths where it was carried out | That the implementation is correct or complete |
-| How does code reach the product branch? | [Promotion contract]({{ '/floor/promotion/' | relative_url }}) | The projection boundary, deterministic gates, and the publication step | A security audit or a production release guarantee |
+| How does the private projection work? | [Promotion contract]({{ '/floor/promotion/' | relative_url }}) | The projection boundary, deterministic gates, and the publication step | A security audit or a production release guarantee |
 | What runs at each layer? | [Testing docs]({{ '/testing/' | relative_url }}) | The test map, prerequisites, commands, and known gaps | That a fresh clone can run the full suite |
 | What ships in a release? | [Shipping docs]({{ '/shipping/' | relative_url }}) | Build outputs, verification steps, release assets, and rollback | A production endorsement |
 | Can I rerun a claim? | [Evidence commands]({{ '/floor/evidence/' | relative_url }}) | Commands, expected output shapes, and explicit non-proofs | Anything the command did not observe |
