@@ -23,3 +23,13 @@ guard.
   false positive is fixed in the guard, never exempted one key at a time.
 - A verifier names the class of each finding, or proposes a new class; a
   class without a guard is a queue item.
+
+A target move or deletion is also a change to its surviving repository
+citations, even when the referring file is unchanged. The existing
+[record-link owner](../../engine/src/workflow/record-links.ts) and
+[fixed-tree judge](../../engine/scripts/verification/ratchet-baselines.ts)
+share extraction and resolution. The
+[reference-transition lesson](../trackers/workflow-lessons/2026-11-29-reference-claims-survive-target-moves.md)
+records the supported grammar and regression controls. The existing
+staged-index and commit-range checks apply this transition judge; ambiguous
+historical examples remain separately owned audit debt.

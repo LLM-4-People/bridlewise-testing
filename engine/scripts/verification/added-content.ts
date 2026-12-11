@@ -50,6 +50,12 @@ import { HarnessError, InputError } from "../../src/kernel/errors.ts";
 import { canonicalJson } from "../../src/kernel/integrity.ts";
 import { ROOT_POLICY } from "../../src/kernel/root-policy.ts";
 import { pendingCommitParents, repositoryToplevel } from "../../src/git/repository-ownership.ts";
+import { commitTreeReader, gitOutput, resolveRevision, writeTree, type TreeReader } from "../../src/git/tree-reader.ts";
+import { indexEntries, intentToAddPaths } from "../../src/git/index-entries.ts";
+import { userCacheFolder } from "../../src/filesystem/user-folders.ts";
+import { ensurePrivateStateDirectory } from "../../src/filesystem/private-state.ts";
+import { repositoryReferenceChanges } from "./ratchet-baselines.ts";
+import { configuredGitRepository } from "../../src/git/worktree-port.ts";
 import { bootstrapProcess, isEntryPoint } from "../../src/runtime/cli-debug.ts";
 import { collapsedPathText, HOME_PATH_PLACEHOLDERS, publicationPrivacyFindings } from "../../src/privacy/secret-signals.ts";
 import { COMMIT_GUARD_PATH, COMMIT_GUARD_REPOSITORY_PATH } from "./staged-move-loss.ts";
@@ -258,13 +264,23 @@ function addedLinesOf(root: string, parent: string, tree: Tree, path: string): C
   const patch = (tree.kind === "index" ? git(root, ["diff", "--cached", ...args, parent, "--", path]) : git(root, ["diff", ...args, parent, tree.commit, "--", path])).toString("utf8");
   const added: { line: number; text: string }[] = [];
   let next = 0;
+  let remaining = 0;
   for (const line of patch.split("\n")) {
-    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/u.exec(line);
+    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/u.exec(line);
     if (hunk !== null) {
       next = Number(hunk[1]);
+      remaining = hunk[2] === undefined ? 1 : Number(hunk[2]);
       continue;
     }
-    if (line.startsWith("+") && !line.startsWith("+++")) added.push({ line: next++, text: line.slice(1) });
+    // File headers are outside hunks; every in-hunk '+' is added source.
+    if (remaining === 0) continue;
+    if (line.startsWith("+")) {
+      added.push({ line: next++, text: line.slice(1) });
+      remaining--;
+    } else if (line.startsWith(" ")) {
+      next++;
+      remaining--;
+    }
   }
   return added;
 }
@@ -278,35 +294,93 @@ export function changedFiles(root: string, parents: readonly string[], tree: Tre
   const spec = (path: string): string => tree.kind === "index" ? `:${path}` : `${tree.commit}:${path}`;
   const [first, ...others] = parents;
   if (first === undefined) return treeFiles(root, tree.kind === "index" ? null : tree.commit);
-  const changed = [...changedPaths(root, first, tree)].filter((path) => others.every((parent) => changedPaths(root, parent, tree).has(path)));
+  let changed = [...changedPaths(root, first, tree)];
+  for (const parent of others) {
+    if (changed.length === 0) break;
+    const held = changedPaths(root, parent, tree);
+    changed = changed.filter((path) => held.has(path));
+  }
   return changed.map((path) => ({ path, bytes: git(root, ["cat-file", "blob", spec(path)]), addedLines: addedLinesOf(root, first, tree, path) }));
 }
 
 /** Every file of a commit's tree (or the index), every line counted as added: the retroactive judgement. */
 export function treeFiles(root: string, commit: string | null): readonly ChangedFile[] {
-  const listing = (commit === null ? git(root, ["ls-files", "-z"]) : git(root, ["ls-tree", "-r", "-z", "--name-only", commit])).toString("utf8");
-  return listing.split("\0").filter((path) => path.length > 0).map((path) => {
-    const bytes = git(root, ["cat-file", "blob", commit === null ? `:${path}` : `${commit}:${path}`]);
+  // A recorded tree uses the shared bounded blob batches. The hook's index
+  // retains its inherited Git environment, including an alternate index.
+  const reader = commit === null ? null : commitTreeReader(configuredGitRepository({}, root), commit);
+  const paths = reader === null ? git(root, ["ls-files", "-z"]).toString("utf8").split("\0").filter((path) => path.length > 0) : reader.paths();
+  reader?.prefetch(paths);
+  return paths.map((path) => {
+    const bytes = reader === null ? git(root, ["cat-file", "blob", `:${path}`]) : reader.bytes(path);
+    if (bytes === null) throw new HarnessError(`cannot judge ${path} in ${commit}: the tree entry has no blob in this repository`, "added_content_git_failed");
     const text = bytes.toString("utf8");
     return { path, bytes, addedLines: text.split("\n").map((line, index) => ({ line: index + 1, text: line })) };
   });
+}
+
+/** The actual inherited index as a fixed native tree, built in the existing writer's PRIVATE index. */
+function referenceIndexTree(root: string): TreeReader {
+  const records = indexEntries(root, "inherited");
+  if (records.some((entry) => entry.stage !== 0)) throw new InputError("repository references cannot be judged while the index is unmerged", "repository_reference_index_unmerged");
+  const intent = new Set(intentToAddPaths(root, "inherited"));
+  const entries = new Map(records.filter((entry) => !intent.has(entry.path)).map((entry) => [entry.path, { mode: entry.mode, oid: entry.objectId }]));
+  const repository = configuredGitRepository({}, root);
+  // No live write-tree or system-temp index: the existing tree writer owns
+  // its user-cache temporary and proves its returned tree before cleaning it.
+  return commitTreeReader(repository, writeTree(repository, entries, ensurePrivateStateDirectory(userCacheFolder())));
+}
+
+/** Public refusals name the referrer and typed failure, never the cited source spelling or target. */
+function referenceProblems(before: TreeReader, after: TreeReader): readonly string[] {
+  return repositoryReferenceChanges(before, after).map((finding) =>
+    finding.document + ":" + String(finding.line) + (finding.exactLine ? "" : " (prose start)") +
+    ": a repository citation failed verification (repository_reference_" + finding.kind + ")");
+}
+
+/** Resolve the one explicitly documented range once; no fetch or mutable-ref interpretation between judges. */
+function referenceRange(root: string, range: string): Readonly<{ base: string; head: string; common: string }> {
+  const parts = range.split("..");
+  if (parts.length !== 2 || parts.some((part) => part.length === 0 || part.startsWith("-") || part.includes("\0")) || range.includes("...")) {
+    throw new InputError("added-content requires an explicit <base>..<head> range", "added_content_usage");
+  }
+  const repository = configuredGitRepository({}, root);
+  const base = resolveRevision(repository, parts[0]!);
+  const head = resolveRevision(repository, parts[1]!);
+  if (base === null || head === null) throw new InputError("repository-reference range commits are unavailable", "repository_reference_base_missing");
+  const common = gitOutput(repository, ["merge-base", "--all", base, head], { allowed: [0, 1] }).stdout.toString("utf8").trim().split("\n").filter(Boolean);
+  if (common.length !== 1) throw new InputError("repository references require one available common base; ambiguous or absent ancestry cannot be guessed", "repository_reference_base_ambiguous");
+  return { base, head, common: common[0]! };
 }
 
 /** The `commit-msg` question: the staged change (parents `HEAD` and any `MERGE_HEAD`), judged with the running user's identity. */
 export function stagedChangeProblems(root: string, local: LocalIdentity = localIdentity()): readonly string[] {
   const throwaway = throwawayReading(root);
   if (throwaway !== null && "refusal" in throwaway) return [throwaway.refusal];
-  return changeProblems(changedFiles(root, pendingCommitParents(root, "inherited"), { kind: "index" }), { ...local, ...(throwaway === null ? {} : { references: throwaway.references }) });
+  const parents = pendingCommitParents(root, "inherited");
+  const problems = changeProblems(changedFiles(root, parents, { kind: "index" }), { ...local, ...(throwaway === null ? {} : { references: throwaway.references }) });
+  const repository = configuredGitRepository({}, root);
+  const candidate = referenceIndexTree(root);
+  const bases = parents.length > 0 ? parents : [writeTree(repository, new Map(), ensurePrivateStateDirectory(userCacheFolder()))];
+  const references = bases.flatMap((base) => referenceProblems(commitTreeReader(repository, base), candidate));
+  return [...problems, ...new Set(references)];
 }
 
 /** Every commit of `range` (`<base>..<head>`) whose changes are refused, each named with its refusals. CI knows no local identity. */
 export function rangeProblems(root: string, range: string): ReadonlyArray<Readonly<{ commit: string; problems: readonly string[] }>> {
-  const commits = git(root, ["rev-list", "--reverse", range, "--"]).toString("utf8").split("\n").filter((line) => line.length > 0);
-  return commits.flatMap((commit) => {
+  const identity = referenceRange(root, range);
+  const commits = git(root, ["rev-list", "--reverse", identity.base + ".." + identity.head, "--"]).toString("utf8").split("\n").filter((line) => line.length > 0);
+  const refused = commits.flatMap((commit) => {
     const parents = git(root, ["rev-list", "--parents", "-n", "1", commit]).toString("utf8").trim().split(" ").slice(1);
     const problems = changeProblems(changedFiles(root, parents, { kind: "commit", commit }), { home: null, accountName: null });
     return problems.length === 0 ? [] : [{ commit, problems }];
   });
+  const repository = configuredGitRepository({}, root);
+  const references = referenceProblems(commitTreeReader(repository, identity.common), commitTreeReader(repository, identity.head));
+  if (references.length === 0) return refused;
+  const current = refused.find((entry) => entry.commit === identity.head);
+  if (current !== undefined) current.problems = [...current.problems, ...references];
+  else refused.push({ commit: identity.head, problems: [...references] });
+  return refused;
 }
 
 if (isEntryPoint(import.meta.url)) {
