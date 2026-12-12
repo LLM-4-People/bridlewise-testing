@@ -116,18 +116,18 @@ function assertVitestDeadEnd(run: ReturnType<typeof runBoundedTestProcess>): voi
     },
     supervision: run.supervision,
   })}\n${output}`;
-  assert.equal(run.error, undefined, `vitest did not complete its native boundary: ${diagnostic}`);
-  assert.equal(run.supervision.timedOut, false, `vitest exceeded its native ceiling: ${diagnostic}`);
-  assert.equal(run.supervision.interrupted, false, `vitest was interrupted: ${diagnostic}`);
-  assert.equal(run.supervision.noOwnedChildren, true, `vitest left owned children: ${diagnostic}`);
+  assert.equal(run.supervision.timedOut, false, `Vitest timed out. ${diagnostic}`);
+  assert.equal(run.supervision.interrupted, false, `Vitest was interrupted. ${diagnostic}`);
+  assert.equal(run.error, undefined, `The Vitest process reported an error. ${diagnostic}`);
+  assert.equal(run.supervision.noOwnedChildren, true, `Vitest left child processes running. ${diagnostic}`);
   assert.equal(
     run.status,
     0,
-    `vitest rooted in the engine exited ${run.status} (expected 0 — a clean dead-end): ${diagnostic}`,
+    `Vitest exited with status ${run.status} in the engine directory. Expected 0. ${diagnostic}`,
   );
   assert.ok(
     /No test files found/i.test(output),
-    `the dead-end should report an empty suite, got: ${diagnostic}`,
+    `Expected Vitest to report an empty suite. ${diagnostic}`,
   );
 }
 
@@ -190,6 +190,13 @@ test("the vitest dead-end retains native attribution and complete output without
     error: new HarnessError("controlled native ceiling", "test_process_boundary_exceeded"),
     supervision: { ...natural143.supervision, timedOut: true },
   };
+  const timeoutZero = {
+    ...clean, error: timeout143.error, supervision: { ...clean.supervision, timedOut: true },
+  };
+  const interruptedZero = {
+    ...clean, error: new HarnessError("controlled interruption", "test_process_boundary_exceeded"),
+    supervision: { ...clean.supervision, interrupted: true },
+  };
   const signalled = {
     ...clean, status: null, signal: "SIGTERM" as const,
     supervision: { ...clean.supervision, status: -15 },
@@ -200,6 +207,8 @@ test("the vitest dead-end retains native attribution and complete output without
   for (const [name, run, fragments] of [
     ["natural 143", natural143, ['"status":143', '"error":null', '"timedOut":false']],
     ["timeout-marked 143", timeout143, ['"status":143', '"timedOut":true', '"code":"test_process_boundary_exceeded"']],
+    ["timeout with status zero", timeoutZero, ["Vitest timed out.", '"status":0', '"timedOut":true', '"code":"test_process_boundary_exceeded"']],
+    ["interruption with status zero", interruptedZero, ["Vitest was interrupted.", '"status":0', '"interrupted":true', '"code":"test_process_boundary_exceeded"']],
     ["signal termination", signalled, ['"status":null', '"signal":"SIGTERM"']],
     ["unclosed child", unclosed, ['"status":0', '"noOwnedChildren":false']],
   ] as const) {

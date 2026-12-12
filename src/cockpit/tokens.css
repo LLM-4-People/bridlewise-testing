@@ -59,26 +59,25 @@
 }
 
 :root {
-  /* ── §12.1 Ground (dark default — "carbon") ─────────────────────────── */
-  --ground-0: #101216; /* app ground — cool, hue ~250, chroma ≈ 0 */
-  --ground-1: #15181d; /* flow bleed rows, sweep housing */
-  --ground-2: #1b1f25; /* beats, cells, desk */
-  --ground-3: #232830; /* raised: sheets, grammar menu */
-  --line-1: #262b33; /* hairline */
-  --line-2: #39404b; /* structural rule, bezel */
+  /* Carbon theme surfaces (§12.1). */
+  --ground-0: #101216; /* Application background. */
+  --ground-1: #15181d; /* Flow rows and the Sweep housing. */
+  --ground-2: #1b1f25; /* Beats, cells and the Desk. */
+  --ground-3: #232830; /* Raised sheets and the command menu. */
+  --line-1: #262b33; /* Hairline dividers. */
+  --line-2: #39404b; /* Borders and structural rules. */
 
-  /* ── §12.2 Ink, beam, alarm ─────────────────────────────────────────── */
+  /* Text and status colors (§12.2). */
   --ink-1: #e8ebef;
   --ink-2: #a6adb8;
   --ink-3: #79818d;
-  --ink-4: #4d545e; /* disabled only */
+  --ink-4: #4d545e; /* Lowest-contrast ink in the text scale. */
 
-  /* THE one live hue — electron-beam blue. Spent ONLY on: streaming caret,
-   * the bead, sweep head + now edge, causal ribbons, the registration
-   * caret, live chips. Its rarity is the meaning. There is no "info" blue. */
+  /* The blue beam marks live activity, including the streaming caret,
+   * Sweep playhead, causal ribbons and live status chips. */
   --beam: #8fd3ff;
-  /* Shared expressive accents: primary actions, saved captures and active
-   * selection. Outcome warnings/errors retain their distinct semantics. */
+  /* Primary actions and selections use the accent. Saved captures use
+   * their own accent, and warnings and errors keep their status colors. */
   --accent: var(--beam);
   --accent-secondary: var(--cat-heal);
   --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
@@ -90,138 +89,44 @@
   --warn: #d9a84e;
   --alarm: #e26a5f;
 
-  /* Interaction states — luminance layers, never hue (§12.2). */
+  /* Hover, selection and press states change the brightness of the surface (§12.2). */
   --layer-hover: rgba(232, 235, 239, 0.05);
   --layer-select: rgba(232, 235, 239, 0.08);
   --layer-press: rgba(232, 235, 239, 0.13);
-  /* THE REFUSED/UNAVAILABLE INK — the state a CONTROL wears when it cannot
-   * be used (disabled) or will not be used (refused). This used to be faked
-   * as `--ink-4`, and the first version of this token was declared AS
-   * `var(--ink-4)` — an alias of the thing it replaced, so the migration
-   * would have changed every spelling and no pixel. `--ink-4`'s job in this
-   * system is "the faintest ink that still reads" (placeholder text, canvas
-   * grid ink, retired rows); an unusable control is not faint text, it is a
-   * DIFFERENT promise — the affordance is withdrawn. So the disabled ink is
-   * deliberately a half-step DARKER than the faintest text ink: a disabled
-   * control reads as recessed, not as quiet writing. Still one step of the
-   * same achromatic ramp (never a hue — a refused control is not a warning),
-   * still consumed through the owned control recipe below, and re-derived by
-   * the logbook theme like every other ink. */
+  /* Disabled controls use a separate neutral ink. The Carbon theme makes
+   * them darker than the faintest text ink. Logbook sets its own value. */
   --layer-disabled: #454b53;
 
-  /* ── THE ANSWER AXIS — what a surface says when it has no content ───────
-   * The four states are declared in `response/grammar.ts`, which is the
-   * source of truth for the SET; these are their inks and nothing more. The
-   * contract that the two cannot drift is mechanical: the grammar exports
-   * `REQUIRED_STATE_TOKENS` derived from its own declaration and the token
-   * guard asserts every name in it is declared here, so adding a state
-   * without dressing it fails the suite.
-   *
-   * EVERY ONE IS A `var()` INTO AN EXISTING TOKEN, NOT A NEW HEX. That is
-   * the whole reason the light "logbook" theme needs no entry for any of
-   * them: it already re-derives `--ink-2/3`, `--warn` and `--alarm`, so
-   * these follow for free. A fifth hex here would have been a second place
-   * to remember at every theme change, which is how the eight `--on-cat-*`
-   * duplicates of `#101216` came to exist.
-   *
-   * WHY THESE PAIRINGS, since the ink is the only thing distinguishing four
-   * states a reader must tell apart:
-   *   pending  — brighter than absence, because something IS happening. Not
-   *              `--beam`: that hue is reserved for the handful of genuinely
-   *              live marks and spending it on every in-flight read would
-   *              destroy the rarity that is its meaning.
-   *   absent   — the settled quiet. There is nothing, the read succeeded,
-   *              and no one needs to act.
-   *   refused  — `--warn`, because a refusal is a DECISION this product made
-   *              on purpose. It is not a malfunction and must not wear the
-   *              alarm hue, or users learn to read our deliberate choices as
-   *              our failures.
-   *   failed   — `--alarm`. Something broke. */
+  /* When a response contains no result, the surface can show a pending,
+   * absent, refused or failed state. Pending and absent answers both use the secondary
+   * text color. A refused request uses the warning color. A failed request
+   * uses the alarm color. These aliases follow the active theme.
+   * The token check reads `REQUIRED_STATE_TOKENS` from `response/grammar.ts`. */
   --state-pending-ink: var(--ink-2);
   --state-absent-ink: var(--ink-2);
   --state-refused-ink: var(--warn);
   --state-failed-ink: var(--alarm);
 
-  /* ── THE CONTROL STATE VOCABULARY — the missing half, derived from the
-   * audit's measurement of what the tree actually spells ─────────────────
-   *
-   * The answer axis above dresses CONTENT that has nothing to say. A CONTROL
-   * has different states to wear: it can be at rest, hovered, focused, ARMED
-   * (a destructive or live control held one deliberate gesture away from
-   * acting), WORKING (its action is in flight), or REFUSED (unusable right
-   * now, with the reason on it). The states the task names — rest, hover,
-   * focus, armed, working, succeeded, refused, absent — partition across the
-   * two axes: hover/focus live in `--layer-*` and `--focus-ring-*`; succeeded
-   * is the outcome axis's `ok`; absent is the answer axis. The remaining
-   * declarations:
-   *
-   *   armed   — the confirm-before-it-fires state. Its treatment is the
-   *             alarm hue spent on the EDGE, never the fill: the control is
-   *             saying "I will destroy" the way a warning stripe on an
-   *             instrument says it — by framing the live region, not by
-   *             painting the whole control red. The edge is spent by the
-   *             delete confirmation (editor/DeleteConfirm.svelte); the
-   *             switch's armed landing wears the same grammar word with the
-   *             brightest ink instead — its arming is a fact to READ, not a
-   *             destruction to frame.
-   *   working — ONE name. The audit found one idea spelled three ways
-   *             (`pending` on the answer axis, `live` on the outcome axis,
-   *             `running` on the beat's data-state). The canonical name is
-   *             the outcome axis's `working` (response/grammar.ts owns the
-   *             set); the beat's `data-state` derives from it below, and the
-   *             answer axis's `pending` remains the CONTENT-side word for a
-   *             measurement in flight — a different question, deliberately
-   *             not merged.
-   *   refused — a control that cannot be used wears `--layer-disabled`
-   *             (declared above, beside the interaction layers it belongs
-   *             to). The owned control recipe at the foot of this file is
-   *             the ONE place it is applied: `.cockpit .verb:disabled`.
-   *
-   * `rest` is DELIBERATELY UNNAMED. Rest is the default declaration — a
-   * control at rest wears its base recipe and no state attribute, and a
-   * token named `--state-rest-*` would invite a surface to assert a state
-   * that means "nothing is true of me", which is not a state at all. The
-   * vocabulary names the departures from rest; rest is what remains.
-   *
-   * DOMINANCE IS A STATE, AND ITS DIMENSION IS THE INK RAMP. The task's
-   * "dominance is a state" needs no `--emphasis-*` scale: this system
-   * already has exactly one emphasis dimension with real range — the
-   * four-rung ink ramp (`--ink-1..4`) — and one luminance depth
-   * (`--layer-*`). A dominant element is one wearing a BRIGHTER RUNG of the
-   * same ramp (or the one live hue, when the dominance is earned by being
-   * in flight) — never a bespoke treatment. That is stated here so the next
-   * reach for an "emphasis scale" meets the answer that already exists. */
+  /* The delete confirmation uses the alarm color for its armed border and
+   * text. A working control has an action in flight. Disabled controls use
+   * `--layer-disabled`. A control at rest uses its base style. */
   --armed-edge: var(--alarm);
 
-  /* Opacity rungs — the ONLY three opacities the tree consumes. An opacity
-   * is a state, not a style: `off` is "present but not yet revealed" (the
-   * hover-reveal affordance below), `on` is fully revealed, and
-   * `ribbon-veil` is the causal ribbon's resting translucency (a connection
-   * that is visible but not shouting). Nothing else may spend an opacity. */
+  /* Hover controls use the off and on values to hide or reveal an action.
+   * Causal ribbons use the veil opacity at rest. */
   --opacity-off: 0;
   --opacity-on: 1;
   --opacity-ribbon-veil: 0.9;
 
-  /* Focus ring — one global rule at the bottom of this file consumes these. */
+  /* The cockpit focus ring uses the following color, width and offset. */
   --focus-ring-color: var(--ink-1);
   --focus-ring-width: 2px;
   --focus-ring-offset: 2px;
 
-  /* ── §12.3 Category hues — 8-hue wheel, equal lightness ─────────────────
-   * OKLCH L≈0.72 (dark) / 0.50 (light), chroma 0.10, hues ≥40° apart.
-   * THE single mapping table from the EVENT_KINDS + ledger category
-   * vocabulary (shared/event-types.ts) to a hue. Never chrome; only
-   * sweep bins, beat glyphs, scope headers. Each ships an --on-* pair.
-   *   turn      — your/model words          (ledger: turn)
-   *   tool      — tool calls                (ledger: tool)
-   *   effect    — file effects              (ledger: effect)
-   *   check     — check deltas              (ledger: check)
-   *   finding   — computed findings         (ledger: finding)
-   *   steer     — steering + ui_control     (EVENT_KINDS: steering, ui_control)
-   *   anomaly   — hallucination + bias      (EVENT_KINDS: hallucination, bias)
-   *   heal      — self-healing              (EVENT_KINDS: self-healing)
-   * (EVENT_KINDS "error" is NOT a category hue — errors are --alarm, always.)
-   */
+  /* Event category colors (§12.3). The eight colors share lightness and
+   * chroma within each theme. Sweep bins, beat glyphs and scope headers
+   * use these colors to distinguish events. `sweep/categories.ts` maps
+   * ledger categories to these tokens. Errors use the separate alarm color. */
   --cat-turn: oklch(0.72 0.1 250);
   --cat-tool: oklch(0.72 0.1 210);
   --cat-effect: oklch(0.72 0.1 160);
