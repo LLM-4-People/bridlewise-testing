@@ -46,18 +46,48 @@ import { buildOutputPaths } from "../../src/workflow/hash-binding-registry.ts";
 import { createRepositoryLocalTemporaryDirectory, createRepositoryWorkingCopy, removeRepositoryLocalTemporaryDirectory, TEST_REPOSITORY_ROOT } from "../support/repository-local-temporary.ts";
 import { journalPathFor } from "../../src/filesystem/journaled-commit.ts";
 
-type CliOutcome = Readonly<{ status: number | null; json: Record<string, unknown> }>;
+type CliOutcome = Readonly<{ status: number; json: Record<string, unknown> }>;
 
-function cli(sourceEngine: string, argv: readonly string[]): CliOutcome {
+function cli(sourceEngine: string, argv: readonly [string, ...string[]], timeout = 600_000): CliOutcome {
+  const started = performance.now();
   const result = spawnSync(process.execPath, [join(sourceEngine, "scripts", "tooling", "candidate-checkout.ts"), ...argv], {
-    cwd: sourceEngine, encoding: "utf8", timeout: 600_000, maxBuffer: 1 << 26,
+    cwd: sourceEngine, encoding: "utf8", timeout, maxBuffer: 1 << 26,
   });
+  if (result.status === null || result.error !== undefined) {
+    const errorCode = (result.error as NodeJS.ErrnoException | undefined)?.code ?? null;
+    const elapsedMs = Math.round(performance.now() - started);
+    assert.fail(`Candidate CLI ${argv[0]} returned status ${String(result.status)}, signal ${String(result.signal)}, error ${String(errorCode)}, elapsed ${elapsedMs} ms.`);
+  }
   // The result is the last JSON line of stdout, or (a refusal) of stderr —
   // central logging's audit lines share stderr with it.
   const lastJson = (text: string): string | undefined => text.trim().split("\n").reverse().find((line) => line.startsWith("{"));
   const line = lastJson(result.stdout) ?? lastJson(result.stderr) ?? "{}";
   return { status: result.status, json: JSON.parse(line) as Record<string, unknown> };
 }
+
+test("Candidate CLI reports the native process ending before parsing child output", () => {
+  const root = createRepositoryLocalTemporaryDirectory("candidate-cli-ending-");
+  try {
+    const tooling = join(root, "scripts", "tooling");
+    mkdirSync(tooling, { recursive: true });
+    writeFileSync(join(tooling, "candidate-checkout.ts"), [
+      'if (process.argv[2] === "create") console.log(JSON.stringify({created: true}));',
+      'if (process.argv[2] === "refresh") { console.error(JSON.stringify({error: "refused"})); process.exitCode = 1; }',
+      'if (process.argv[2] === "sync") { console.error("{private child output"); process.kill(process.pid, "SIGTERM"); }',
+      'if (process.argv[2] === "diff") setInterval(() => {}, 1000);',
+    ].join("\n"));
+    assert.deepEqual(cli(root, ["create"]), {status: 0, json: {created: true}});
+    assert.deepEqual(cli(root, ["refresh"]), {status: 1, json: {error: "refused"}});
+    assert.throws(() => cli(root, ["sync", "--target", "private argument"]),
+      {message: /^Candidate CLI sync returned status null, signal SIGTERM, error null, elapsed \d+ ms\.$/u});
+    assert.throws(() => cli(root, ["diff"], 100),
+      {message: /^Candidate CLI diff returned status null, signal SIGTERM, error ETIMEDOUT, elapsed \d+ ms\.$/u});
+    assert.throws(() => cli(join(root, "missing"), ["sync"]),
+      {message: /^Candidate CLI sync returned status null, signal null, error ENOENT, elapsed \d+ ms\.$/u});
+  } finally {
+    removeRepositoryLocalTemporaryDirectory(root);
+  }
+});
 
 /** sha256 of every owned file of `root` (the "nothing was written" witness). */
 function ownedFingerprint(root: string): string {
