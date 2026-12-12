@@ -42,7 +42,7 @@ your GitHub plan's included quota; it is not a free hosted deployment.
 From the repository root:
 
 ```bash
-git clone {{ site.repository_url }}.git
+git clone {{ site.repository_url }}.git bridlewise
 cd bridlewise
 
 npm ci
