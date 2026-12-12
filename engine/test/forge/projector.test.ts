@@ -87,32 +87,108 @@ test("D is the tracker's issues and labels, with permalinks at S and the project
   assert.notEqual(computeProjection(input(INPUT.items, "f".repeat(40)), CONFINEMENT).digest, digest);
 });
 
-test("memory is the admitted run's cgroup cap (the one memory-bounds owner): a program allocating three times its run's memory.max, read from the run's own cgroup, is refused typed projection_memory_exhausted", () => {
-  requireHost(resolveGuardianBinaryPath(ENGINE_ROOT) !== undefined, "the built guardian (make -C engine/guardian all)");
-  // Runs of this test's own registry, admitted at 1% of the host's memory with no swap, in a child process (admission moves its process into the run's scope).
+/** The caller moves into the scope it admits. Use a separate process and registry for each case. */
+function runAdmissionCase(source: string, body: readonly string[], perRun = CONFINEMENT.run.perRun): { stdout: string; stderr: string } {
   const directory = createTempDir("projector-memory-");
   const entry = join(directory, "allocate.ts");
-  // The input is how many bytes to touch, a MiB at a time: 0 for the probe.
-  writeFileSync(entry, "export function projectText(input: string): string { const bytes = Number(input); const kept: Uint8Array[] = []; for (let done = 0; done < bytes; done += 1 << 20) kept.push(new Uint8Array(1 << 20).fill(1)); return String(kept.length); }");
+  writeFileSync(entry, source);
   const script = join(directory, "memory.mjs");
   writeFileSync(script, [
     `const { confinedCall } = await import(${JSON.stringify(join(ENGINE_ROOT, "src/workflow/forge/projector/confined.ts"))});`,
     `const { ownCgroupFile, ownCgroupPath } = await import(${JSON.stringify(join(ENGINE_ROOT, "src/process/process-facts.ts"))});`,
     `const { emptyKeepOutFacts } = await import(${JSON.stringify(join(ENGINE_ROOT, "test/support/keep-out-facts.ts"))});`,
     `const module = { entry: ${JSON.stringify(entry)}, roots: [${JSON.stringify(directory)}], exportName: "projectText" };`,
-    `const confinement = { harnessRoot: ${JSON.stringify(ENGINE_ROOT)}, keepOut: emptyKeepOutFacts(), cpuSeconds: 120, run: { lockPath: ${JSON.stringify(join(directory, "instrument.lock"))}, perRun: { memoryMaxPercent: 1, cpuWeight: 100 } } };`,
-    // The probe: an admitted run of these caps; this process stays in its scope after it, so the scope's own memory.max is the cap.
-    `confinedCall(module, "0", confinement);`,
-    `const scope = ownCgroupPath();`,
-    `const max = Number(ownCgroupFile("memory.max"));`,
-    `if (!Number.isSafeInteger(max) || max <= 0) { process.stdout.write(\`NO-CAP \${ownCgroupFile("memory.max")}\\n\`); process.exit(0); }`,
-    `let ending;`,
-    `try { confinedCall(module, String(3 * max), confinement); ending = "ANSWERED"; } catch (error) { ending = \`REFUSED \${error.code}\`; }`,
-    `process.stdout.write(\`\${ending} scope=\${scope} max=\${max}\\n\`);`,
+    `const { admittedRuns, borrowInstrumentLock } = await import(${JSON.stringify(join(ENGINE_ROOT, "src/process/instrument-lock.ts"))});`,
+    `const lockPath = ${JSON.stringify(join(directory, "instrument.lock"))};`,
+    `const confinement = { harnessRoot: ${JSON.stringify(ENGINE_ROOT)}, keepOut: emptyKeepOutFacts(), cpuSeconds: 120, run: { lockPath, perRun: ${JSON.stringify(perRun)} } };`,
+    ...body,
   ].join("\n"));
   const ran = spawnSync(process.execPath, ["--experimental-strip-types", script], { cwd: ENGINE_ROOT, encoding: "utf8", env: process.env });
   const errorCode = (ran.error as NodeJS.ErrnoException | undefined)?.code ?? null;
   assert.equal(ran.status, 0, `${JSON.stringify({ status: ran.status, signal: ran.signal, errorCode })}\n${ran.stderr}`);
+  return ran;
+}
+
+const echoSource = "export function projectText(input: string): string { return input; }\n";
+
+test("a confined call is admitted before module linking, and a failed link releases its run", () => {
+  const { stdout } = runAdmissionCase(echoSource, [
+    'import nodeModule, { syncBuiltinESMExports } from "node:module";',
+    'const snapshot = () => ({ scope: ownCgroupPath(), max: ownCgroupFile("memory.max"), current: ownCgroupFile("memory.current"), events: ownCgroupFile("memory.events") });',
+    'const original = nodeModule.stripTypeScriptTypes;',
+    'const sentinel = new Error("projector link admission sentinel");',
+    'let observed, ending;',
+    'nodeModule.stripTypeScriptTypes = (code, ...options) => {',
+    '  if (code !== ' + JSON.stringify(echoSource) + ') return original(code, ...options);',
+    '  observed = { admitted: borrowInstrumentLock(lockPath, "projector link admission control") !== undefined, ...snapshot() };',
+    '  throw sentinel;',
+    '};',
+    'syncBuiltinESMExports();',
+    'try {',
+    '  confinedCall(module, "0", confinement);',
+    '} catch (error) { ending = error === sentinel ? "same-sentinel" : "unexpected"; }',
+    'finally { nodeModule.stripTypeScriptTypes = original; syncBuiltinESMExports(); }',
+    'console.log(JSON.stringify({ observed, ending, after: snapshot(), remaining: admittedRuns(lockPath).length }));',
+  ]);
+  const result = JSON.parse(stdout);
+  assert.equal(result.ending, "same-sentinel", "the original link failure is preserved");
+  assert.equal(result.observed.admitted, true, "the linker must run inside this call's real admitted registry hold");
+  assert.match(result.observed.scope, /\/bridlewise-run-[0-9a-f-]+\.scope$/u);
+  assert.equal(result.after.scope, result.observed.scope, "the released run's own scope remains observable while its helper lives");
+  assert.match(result.observed.max, /^[1-9]\d*$/u);
+  assert.equal(result.after.max, result.observed.max);
+  assert.match(result.observed.current, /^\d+$/u);
+  assert.match(result.after.current, /^\d+$/u);
+  assert.equal(typeof result.observed.events, "string");
+  assert.equal(typeof result.after.events, "string");
+  assert.equal(result.remaining, 0, "a failed link must release its admitted registry record");
+});
+
+// Verify the guardian can start under the same limits before testing exhaustion.
+const memoryTestCaps = { memoryMaxPercent: 1, cpuWeight: 100 } as const;
+
+// Read the cap only after the caller has entered the scope that will run the program.
+const measuredInput = [
+  'let calls = 0, scope, max;',
+  'const input = () => {',
+  '  if (++calls !== 1 || !borrowInstrumentLock(lockPath, "projector input")) throw new Error("expected one admitted input");',
+  '  scope = ownCgroupPath();',
+  '  max = Number(ownCgroupFile("memory.max"));',
+  '  if (!Number.isSafeInteger(max) || max <= 0 || !Number.isSafeInteger(3 * max)) throw new Error("invalid memory cap");',
+  '  return String(3 * max);',
+  '};',
+] as const;
+
+test("the projector prepares input once in the active scope and preserves input failures", () => {
+  requireHost(resolveGuardianBinaryPath(ENGINE_ROOT) !== undefined, "the built guardian (make -C engine/guardian all)");
+  const { stdout } = runAdmissionCase(echoSource, [
+    ...measuredInput,
+    'const answer = confinedCall(module, input, confinement);',
+    'const sameScope = scope === ownCgroupPath() && max === Number(ownCgroupFile("memory.max"));',
+    'const sentinel = Object.assign(new Error("input failure"), { code: "run_memory_cap_exceeded" });',
+    'let preserved = false;',
+    'try { confinedCall(module, () => { throw sentinel; }, confinement); } catch (error) { preserved = error === sentinel; }',
+    'console.log(JSON.stringify({ calls, sameScope, answer, max, preserved, remaining: admittedRuns(lockPath).length }));',
+  ], memoryTestCaps);
+  const result = JSON.parse(stdout);
+  assert.equal(result.calls, 1);
+  assert.equal(result.sameScope, true);
+  assert.equal(result.answer, String(3 * result.max));
+  assert.equal(result.preserved, true);
+  assert.equal(result.remaining, 0);
+});
+
+test("memory is the admitted run's cgroup cap (the one memory-bounds owner): a program allocating three times its run's memory.max, read from the run's own cgroup, is refused typed projection_memory_exhausted", () => {
+  requireHost(resolveGuardianBinaryPath(ENGINE_ROOT) !== undefined, "the built guardian (make -C engine/guardian all)");
+  // Runs of this test's own registry, admitted at 1% of the host's memory with no swap, in a child process (admission moves its process into the run's scope).
+  const source = "export function projectText(input: string): string { const bytes = Number(input); const kept: Uint8Array[] = []; for (let done = 0; done < bytes; done += 1 << 20) kept.push(new Uint8Array(1 << 20).fill(1)); return String(kept.length); }";
+  const ran = runAdmissionCase(source, [
+    ...measuredInput,
+    'let ending;',
+    'try { confinedCall(module, input, confinement); ending = "ANSWERED"; } catch (error) { ending = `REFUSED ${error.code}`; }',
+    'if (calls !== 1 || scope !== ownCgroupPath() || max !== Number(ownCgroupFile("memory.max"))) throw new Error("admission changed");',
+    'process.stdout.write(`${ending} scope=${scope} max=${max}\\n`);',
+  ], memoryTestCaps);
   // No swap under the cap: three times memory.max cannot be held, so the kernel ends the program and the admission owner refuses the run, typed.
   assert.match(ran.stdout, /^REFUSED projection_memory_exhausted scope=\/\S+\/bridlewise-run-[0-9a-f-]+\.scope max=[1-9]\d*$/mu, `${ran.stdout} ${ran.stderr}`);
 });
