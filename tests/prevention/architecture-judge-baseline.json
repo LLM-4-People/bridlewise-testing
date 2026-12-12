@@ -243,10 +243,6 @@
       "reason": "#563"
     },
     {
-      "key": "architecture-effect-boundary:src/memory/unified/content-store.ts:pure:filesystem-read,filesystem-write",
-      "reason": "#563"
-    },
-    {
       "key": "architecture-effect-boundary:src/modules/tasks-agents/domain/handoff-protocol-authority.ts:pure:filesystem-read",
       "reason": "#563"
     },
@@ -880,10 +876,6 @@
     },
     {
       "key": "architecture-effect-owner:src/memory/scale/memory-store-1b.ts:node:sqlite:filesystem-read,filesystem-write",
-      "reason": "#563"
-    },
-    {
-      "key": "architecture-effect-owner:src/memory/unified/content-store.ts:node:fs:filesystem-read,filesystem-write",
       "reason": "#563"
     },
     {
@@ -3180,10 +3172,6 @@
     },
     {
       "key": "production-effect-api:memory/scale/memory-store-1b.ts:rmSync",
-      "reason": "#563"
-    },
-    {
-      "key": "production-effect-api:memory/unified/content-store.ts:unlinkSync",
       "reason": "#563"
     },
     {
