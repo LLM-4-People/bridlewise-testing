@@ -62,7 +62,7 @@ import { ROOT_POLICY } from "../kernel/root-policy.ts";
 export const WORKTREE_PORT_SCHEMA_VERSION = schemaId("worktree-port", 2);
 
 const GIT_EXECUTABLE_TARGET_DESCRIPTOR = 4;
-import { DEFAULT_MAXIMUM_ERROR_BYTES, DEFAULT_MAXIMUM_ERROR_OUTPUT_CHARACTERS, DEFAULT_MAXIMUM_INPUT_BYTES, DEFAULT_MAXIMUM_OUTPUT_BYTES } from "./git-config.ts";
+import { DEFAULT_MAXIMUM_ERROR_BYTES, DEFAULT_MAXIMUM_ERROR_OUTPUT_CHARACTERS, DEFAULT_MAXIMUM_INPUT_BYTES, DEFAULT_MAXIMUM_OUTPUT_BYTES, GIT_NO_AUTO_MAINTENANCE } from "./git-config.ts";
 import { schemaId } from "../kernel/product-identity.ts";
 const ALLOWED_SIGNALS: readonly NodeJS.Signals[] = [];
 
@@ -1042,7 +1042,7 @@ export function createWorktreeGitPort(options: WorktreeGitPortOptions): Worktree
       assertRemoteName(remote);
       for (const refspec of refspecs) assertRefspec(refspec, "fetch", remote);
       return refusable("fetch", {
-        args: ["-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", repoRoot, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", remote, ...refspecs],
+        args: [...GIT_NO_AUTO_MAINTENANCE, "-C", repoRoot, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", remote, ...refspecs],
         cwd: repoRoot, timeoutMs, allowedExitCodes: [0], network: true,
       });
     },
