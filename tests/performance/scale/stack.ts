@@ -43,13 +43,15 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import {
+  defaultFixtureDirectory,
   prepareFixture,
   DEFAULT_SCRATCH_ROOT,
   scratchRootParentOrRefuse,
+  scratchEntry,
   type PreparedFixture,
 } from "./prepare-fixture.ts";
 
@@ -192,26 +194,26 @@ function killAndWait(child: ChildProcess, label: string): Promise<void> {
  * 2GB fixture does not announce itself, it just makes the next run's numbers
  * quietly wrong.
  */
-const LEDGER_PATH = join(SCRATCH_ROOT, "running-stacks.json");
+function ledgerPath(): string {
+  return scratchEntry(scratchRootParentOrRefuse(), "running-stacks.json");
+}
 
 type LedgerEntry = { profile: string; pgids: number[]; ports: StackPorts; at: string };
 
 function readLedger(): LedgerEntry[] {
-  if (!existsSync(LEDGER_PATH)) return [];
+  const path = ledgerPath();
+  if (!existsSync(path)) return [];
   try {
-    return JSON.parse(readFileSync(LEDGER_PATH, "utf8")) as LedgerEntry[];
+    return JSON.parse(readFileSync(path, "utf8")) as LedgerEntry[];
   } catch {
     return [];
   }
 }
 
 function writeLedger(entries: readonly LedgerEntry[]): void {
-  // `recursive` would also create the scratch root's PARENT, and that parent is
-  // the retired sibling-checkout tree — see `scratchRootParentOrRefuse`. Ask
-  // first, so a deleted tree stays deleted and says so instead of reappearing.
-  mkdirSync(scratchRootParentOrRefuse(SCRATCH_ROOT), { recursive: true });
-  if (entries.length === 0) rmSync(LEDGER_PATH, { force: true });
-  else writeFileSync(LEDGER_PATH, JSON.stringify(entries, null, 2) + "\n", "utf8");
+  const path = ledgerPath();
+  if (entries.length === 0) rmSync(path, { force: true });
+  else writeFileSync(path, JSON.stringify(entries, null, 2) + "\n", "utf8");
 }
 
 /**
@@ -237,9 +239,10 @@ export function reapStacks(): readonly number[] {
 export async function startStack(profile: string): Promise<RunningStack> {
   // Never start beside a leftover: a crashed previous run's server would
   // still hold its port (and its fixture) and contend for the same CPU.
+  const fixtureDirectory = defaultFixtureDirectory(profile);
   reapStacks();
 
-  const fixture = await prepareFixture(profile, join(scratchRootParentOrRefuse(SCRATCH_ROOT), profile));
+  const fixture = await prepareFixture(profile, fixtureDirectory);
 
   // The API binds port 0 — the kernel assigns a free port atomically — and
   // announces the assigned number on its readiness line. The allowed origin
