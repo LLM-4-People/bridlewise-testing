@@ -20,7 +20,8 @@
     if (!value) return "unknown";
     var date = new Date(value);
     if (Number.isNaN(date.getTime())) return "unknown";
-    return date.toISOString().replace("T", " ").replace(".000Z", "Z");
+    // Keep the inline clock the same width when milliseconds reach zero.
+    return date.toISOString().replace("T", " ");
   }
 
   function duration(value) {
