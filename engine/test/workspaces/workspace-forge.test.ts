@@ -43,11 +43,12 @@ function forgeRev(bare: string, ref: string): string {
 const NO_VALIDATION_AT_PUBLICATION = "No `ws validate` result was available for this tree at publication.";
 
 function assertPublicationNotice(body: string, workspaceId: string): void {
+  const prefix = "<!-- bridlewise:workspace ";
   assert.deepEqual(body.split("\n", 2), [
-    `<!-- bridlewise:workspace ${workspaceId} -->`,
+    `${prefix}${workspaceId} -->`,
     "<!-- Each run of `ws publish` replaces this description. -->",
   ]);
-  assert.equal(body.match(/<!-- bridlewise:workspace /gu)?.length, 1);
+  assert.equal(body.lastIndexOf(prefix), 0);
 }
 
 test("the first round publishes signed twins with the same trees, moves the local branch to them, and opens ONE draft pull request with a generated body", async () => {
