@@ -6,13 +6,15 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
 
 import { changeProblems, decodedForms, homePathFindings, identityOf, rangeProblems, stagedChangeProblems, throwawayReading, treeFiles, type ChangedFile } from "../../scripts/verification/added-content.ts";
 import { COMMIT_GUARD_PATH } from "../../scripts/verification/staged-move-loss.ts";
 import { ROOT_POLICY } from "../../src/kernel/root-policy.ts";
+import { directoryGitEnvironment } from "../../src/git/repository-ownership.ts";
+import { configuredGitRepository } from "../../src/git/worktree-port.ts";
 import { HOME_PATH_PLACEHOLDERS } from "../../src/privacy/secret-signals.ts";
 import { createTempDir } from "../support/temp-dir.ts";
 import { markThrowawayRepository } from "../support/throwaway-repository.ts";
@@ -127,9 +129,10 @@ test("a refusal names file, line and kind, never what it found", () => {
 });
 
 /** A scratch repository (hooks off INSIDE it only) with one committed file. */
-function repository(): Readonly<{ root: string; git: (...args: readonly string[]) => string; write: (path: string, text: string) => void }> {
+function repository(inherited: NodeJS.ProcessEnv = process.env): Readonly<{ root: string; environment: NodeJS.ProcessEnv; git: (...args: readonly string[]) => string; write: (path: string, text: string) => void }> {
   const root = createTempDir("added-content-");
-  const git = (...args: readonly string[]): string => execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd: root, encoding: "utf8" });
+  const environment = directoryGitEnvironment(inherited);
+  const git = (...args: readonly string[]): string => execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd: root, encoding: "utf8", env: environment });
   const write = (path: string, text: string): void => {
     mkdirSync(dirname(join(root, path)), { recursive: true });
     writeFileSync(join(root, path), text);
@@ -138,8 +141,73 @@ function repository(): Readonly<{ root: string; git: (...args: readonly string[]
   write("docs/readme.md", "base\n");
   git("add", "--", "docs/readme.md");
   git("commit", "-q", "-m", "base");
-  return { root, git, write };
+  return { root, git, write, environment };
 }
+
+test("the whole committed tree is read in bounded Git batches with exact bytes and unchanged privacy findings", () => {
+  const { root, git, write, environment } = repository();
+  const expected = new Map<string, Buffer>([["docs/readme.md", Buffer.from("base\n")]]);
+  for (let index = 0; index < 32; index += 1) {
+    const path = `docs/part-${String(index)}.md`;
+    const text = `part ${String(index)}\n`;
+    write(path, text);
+    expected.set(path, Buffer.from(text));
+  }
+  const binary = Buffer.concat([Buffer.from([0, 255, 254, 0x80]), Buffer.from(`${H}${PERSON}/fixture`, "utf16le")]);
+  writeFileSync(join(root, "binary.bin"), binary);
+  expected.set("binary.bin", binary);
+  symlinkSync("docs/readme.md", join(root, "link"));
+  expected.set("link", Buffer.from("docs/readme.md"));
+  git("add", "--", "docs", "binary.bin", "link");
+  git("commit", "-q", "-m", "whole tree fixture");
+  const before = readFileSync(join(root, ".git", "index"));
+  const traceRoot = createTempDir("added-content-git-calls-");
+  const calls = join(traceRoot, "calls");
+  const wrapper = join(traceRoot, "git");
+  const realGit = configuredGitRepository({}, root).executable;
+  writeFileSync(wrapper, '#!/bin/sh\nprintf "%s\\n" "$*" >> "$BRIDLEWISE_TEST_GIT_CALLS"\nexec "$BRIDLEWISE_TEST_REAL_GIT" "$@"\n');
+  chmodSync(wrapper, 0o755);
+  const script = `import { treeFiles, changeProblems } from ${JSON.stringify(new URL("../../scripts/verification/added-content.ts", import.meta.url).href)};\nconst files = treeFiles(process.argv[1], "HEAD");\nprocess.stdout.write(JSON.stringify({ files: files.map(file => ({ path: file.path, bytes: file.bytes.toString("hex"), addedLines: file.addedLines })), problems: changeProblems(files, { home: null, accountName: null }) }));`;
+  const answer = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script, root], {
+    cwd: root, encoding: "utf8", env: { ...environment, PATH: `${traceRoot}:${process.env["PATH"] ?? ""}`, BRIDLEWISE_TEST_GIT_CALLS: calls, BRIDLEWISE_TEST_REAL_GIT: realGit },
+  })) as { files: Array<{ path: string; bytes: string; addedLines: ChangedFile["addedLines"] }>; problems: string[] };
+  assert.deepEqual(answer.files.map((entry) => entry.path).toSorted(), [...expected.keys()].toSorted(), "every tracked entry remains in the scan");
+  for (const entry of answer.files) {
+    const bytes = expected.get(entry.path)!;
+    assert.equal(entry.bytes, bytes.toString("hex"), entry.path);
+    assert.deepEqual(entry.addedLines, bytes.toString("utf8").split("\n").map((text, index) => ({ line: index + 1, text })), entry.path);
+  }
+  assert.deepEqual(answer.problems, ["binary.bin: its binary content names an absolute home path [home-path] (added_content_private)"]);
+  assert.deepEqual(readFileSync(join(root, ".git", "index")), before, "reading never refreshes or changes the index");
+  const invocations = readFileSync(calls, "utf8").trim().split("\n");
+  assert.equal(invocations.filter((line) => line.includes("cat-file")).length, 1, "all fixture blobs fit the existing output bound and need one batch, not one process each");
+  assert.equal(invocations.filter((line) => line.includes("ls-tree")).length, 1);
+  git("update-index", "--add", "--cacheinfo", `160000,${git("rev-parse", "HEAD").trim()},nested`);
+  git("commit", "-q", "-m", "gitlink");
+  assert.throws(() => treeFiles(root, "HEAD"), { code: "added_content_git_failed" }, "a gitlink is refused, never silently omitted from the full scan");
+});
+
+test("the whole index question keeps an inherited alternate index while the committed question reads the named tree", () => {
+  const parentIndex = join(createTempDir("added-content-parent-index-"), "index");
+  const sentinel = Buffer.from("the calling process owns this file");
+  writeFileSync(parentIndex, sentinel);
+  const { root, write, environment } = repository({ ...process.env, GIT_INDEX_FILE: parentIndex });
+  const before = readFileSync(join(root, ".git", "index"));
+  const alternate = join(createTempDir("added-content-alternate-index-"), "index");
+  const env = { ...environment, GIT_INDEX_FILE: alternate };
+  execFileSync("git", ["read-tree", "HEAD"], { cwd: root, env });
+  write("docs/alternate.md", "staged only in the alternate index\n");
+  execFileSync("git", ["add", "--", "docs/alternate.md"], { cwd: root, env });
+  write("docs/alternate.md", "working bytes must not replace the staged blob\n");
+  const alternateBefore = readFileSync(alternate);
+  const script = `import { treeFiles } from ${JSON.stringify(new URL("../../scripts/verification/added-content.ts", import.meta.url).href)};\nconst view = commit => treeFiles(process.argv[1], commit).map(file => ({ path: file.path, bytes: file.bytes.toString("utf8") }));\nprocess.stdout.write(JSON.stringify({ index: view(null), committed: view("HEAD") }));`;
+  const answer = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script, root], { cwd: root, encoding: "utf8", env })) as { index: Array<{ path: string; bytes: string }>; committed: Array<{ path: string; bytes: string }> };
+  assert.deepEqual(answer.index, [{ path: "docs/alternate.md", bytes: "staged only in the alternate index\n" }, { path: "docs/readme.md", bytes: "base\n" }]);
+  assert.deepEqual(answer.committed, [{ path: "docs/readme.md", bytes: "base\n" }]);
+  assert.deepEqual(readFileSync(join(root, ".git", "index")), before);
+  assert.deepEqual(readFileSync(alternate), alternateBefore);
+  assert.deepEqual(readFileSync(parentIndex), sentinel, "the parent index survives fixture setup and both reads");
+});
 
 test("the range door refuses a commit that added a home path, names it without echoing it, and judges a merge only on what it adds beyond every parent", () => {
   const { root, git, write } = repository();
@@ -193,7 +261,7 @@ test("the throwaway marker is refused, typed, wherever the repository is not a t
   };
   const agent = repository();
   markThrowawayRepository(agent.root);
-  execFileSync("git", ["config", "--local", ROOT_POLICY.workflow.commitIdentity.agentCheckoutKey, "true"], { cwd: agent.root });
+  agent.git("config", "--local", ROOT_POLICY.workflow.commitIdentity.agentCheckoutKey, "true");
   assert.match(refusedFor(agent.root), /an agent's checkout/u);
 
   const project = repository();
