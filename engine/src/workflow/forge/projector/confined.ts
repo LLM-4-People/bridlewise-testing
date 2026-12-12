@@ -150,20 +150,25 @@ export function confinedModules(module: ConfinedModule): readonly string[] {
   return [...linkModules(module).keys()];
 }
 
+/** A trusted host caller can prepare the text once inside the admitted scope. */
+type ConfinedInput = string | (() => string);
+
 /**
  * The one program for `module` and `input`: every module of the program
  * linked into a `data:` URL, and a loader that calls `exportName(input)` and
  * writes its text answer to stdout.
  */
-function linkProgram(module: ConfinedModule, input: string): string {
+function linkProgram(module: ConfinedModule, input: ConfinedInput): string {
   const entry = linkModules(module).get(resolve(module.entry))!;
   const refuse = (message: string): never => { throw new HarnessError(`projection_import_refused: ${message}`, "projection_import_refused"); };
   const name = module.exportName;
   if (!/^[A-Za-z_$][\w$]*$/u.test(name)) refuse(`${name} is not an export name`);
+  const text = typeof input === "function" ? input() : input;
+  if (typeof text !== "string") throw new HarnessError("The confined program requires text input", "projection_failed");
   return [
     `import { ${name} } from ${JSON.stringify(entry)};`,
     `let answer;`,
-    `try { answer = ${name}(${JSON.stringify(input)}); }`,
+    `try { answer = ${name}(${JSON.stringify(text)}); }`,
     `catch (error) { process.stderr.write("projection_failed: " + (error && error.code ? error.code + ": " : "") + String(error && error.message !== undefined ? error.message : error) + "\\n"); process.exit(5); }`,
     `if (typeof answer !== "string") { process.stderr.write("projection_failed: ${name} answered " + typeof answer + ", not text\\n"); process.exit(5); }`,
     // Exit only once the whole answer is written: a pipe write may still be pending when write() returns.
@@ -172,26 +177,27 @@ function linkProgram(module: ConfinedModule, input: string): string {
 }
 
 /** `module.exportName(input)` computed in its confined process; its text answer, or a typed refusal. */
-export function confinedCall(module: ConfinedModule, input: string, confinement: ProjectorConfinement): string {
-  const program = linkProgram(module, input);
-  // The one runner door: admitted at once under the per-run caps (or borrowing the run this process is inside); the program is born in its scope.
-  // A run cut at its memory cap is the admission owner's own refusal at release (`run_memory_cap_exceeded`, read from the scope's memory.events).
+export function confinedCall(module: ConfinedModule, input: ConfinedInput, confinement: ProjectorConfinement): string {
   const hold = admitInstrumentRun(confinement.run.lockPath, `projection: ${module.exportName}`, confinement.run.perRun, configuredSubprocessBounds());
+  // Only the admission owner's release can report that the run hit its memory cap.
+  const release = (failure?: unknown): void => {
+    try {
+      hold.release(failure);
+    } catch (error) {
+      if ((error as { code?: unknown } | null)?.code !== "run_memory_cap_exceeded") throw error;
+      debugLog("forge", "warn", `confined ${module.exportName} refused: projection_memory_exhausted`, () => ({ entry: module.entry }));
+      throw new HarnessError(`projection_memory_exhausted: the admitted run's memory cap ended it (${(error as Error).message})`, "projection_memory_exhausted");
+    }
+  };
   let result: ReturnType<typeof runConfinedNode>;
   try {
-    try {
-      result = runConfinedNode({ harnessRoot: confinement.harnessRoot, keepOut: confinement.keepOut, program, cpuSeconds: confinement.cpuSeconds });
-    } catch (error) {
-      hold.release(error);
-      throw error;
-    }
-    // Released with the program's own ending, which a memory refusal carries.
-    hold.release(result.status === "ok" ? undefined : `the confined ${module.exportName} ended ${result.status === "refused" ? `refused (${result.code})` : `with status ${String(result.exitCode)}${result.signal === null ? "" : ` by ${result.signal}`}`}`);
+    const program = linkProgram(module, input);
+    result = runConfinedNode({ harnessRoot: confinement.harnessRoot, keepOut: confinement.keepOut, program, cpuSeconds: confinement.cpuSeconds });
   } catch (error) {
-    if ((error as { code?: unknown }).code !== "run_memory_cap_exceeded") throw error;
-    debugLog("forge", "warn", `confined ${module.exportName} refused: projection_memory_exhausted`, () => ({ entry: module.entry }));
-    throw new HarnessError(`projection_memory_exhausted: the admitted run's memory cap ended it (${(error as Error).message})`, "projection_memory_exhausted");
+    release(error);
+    throw error;
   }
+  release(result.status === "ok" ? undefined : `the confined ${module.exportName} ended ${result.status === "refused" ? `refused (${result.code})` : `with status ${String(result.exitCode)}${result.signal === null ? "" : ` by ${result.signal}`}`}`);
   if (result.status === "ok") return result.stdout;
   const fail = (code: string, message: string): never => {
     debugLog("forge", "warn", `confined ${module.exportName} refused: ${code}: ${message}`, () => ({ entry: module.entry }));
