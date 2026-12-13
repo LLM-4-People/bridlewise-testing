@@ -253,6 +253,7 @@ export async function buildSiteSource({ root, out, baseurl, versionsDir = null, 
     product_repository_url: coordinates.productRepositoryUrl,
     docs_url: coordinates.docsUrl,
     preview_repository_url: coordinates.previewRepositoryUrl,
+    preview_pages_url: coordinates.previewPagesUrl,
     versions_url: `${siteBase.replace(/\/$/u, "")}/${VERSIONS_FOLDER}/`,
     release_version: release ?? "",
   }));
