@@ -120,7 +120,6 @@ pre {
   font-weight: 560;
   line-height: 1.3;
   letter-spacing: 0.13em;
-  text-transform: uppercase;
   color: var(--muted);
 }
 
@@ -239,7 +238,6 @@ pre {
   font-size: 11px;
   font-weight: 560;
   letter-spacing: 0.14em;
-  text-transform: uppercase;
   color: var(--muted);
 }
 
@@ -316,7 +314,6 @@ h1 {
   font-family: var(--mono);
   font-size: 9px;
   letter-spacing: 0.08em;
-  text-transform: uppercase;
   color: var(--muted-dim);
 }
 
@@ -387,7 +384,6 @@ h1 {
   font-size: 10px;
   font-weight: 560;
   letter-spacing: 0.14em;
-  text-transform: uppercase;
   color: var(--muted);
 }
 
@@ -555,7 +551,6 @@ h1 {
   font-size: 9.5px;
   font-weight: 560;
   letter-spacing: 0.13em;
-  text-transform: uppercase;
   color: var(--muted);
 }
 
@@ -637,7 +632,6 @@ h1 {
   font-size: 9px;
   font-weight: 560;
   letter-spacing: 0.1em;
-  text-transform: uppercase;
   color: var(--muted-dim);
 }
 
@@ -908,7 +902,6 @@ h1 {
   font-size: 9px;
   font-weight: 560;
   letter-spacing: 0.12em;
-  text-transform: uppercase;
   color: var(--muted);
 }
 
@@ -950,7 +943,6 @@ h1 {
   font-size: 9px;
   font-weight: 560;
   letter-spacing: 0.12em;
-  text-transform: uppercase;
   color: var(--muted);
 }
 
@@ -1495,7 +1487,6 @@ h1 {
 .beat-decision {
   font-size: 9px;
   letter-spacing: 0.04em;
-  text-transform: uppercase;
 }
 
 .beat-decision[data-decision="allow"] {
@@ -1570,7 +1561,6 @@ h1 {
   font-size: 8.5px;
   font-weight: 560;
   letter-spacing: 0.12em;
-  text-transform: uppercase;
   color: var(--muted);
 }
 
@@ -1630,7 +1620,6 @@ h1 {
   font-size: 8px;
   font-weight: 560;
   letter-spacing: 0.12em;
-  text-transform: uppercase;
   color: var(--muted-dim);
 }
 
@@ -1676,7 +1665,6 @@ h1 {
   font-size: 8.5px;
   font-weight: 560;
   letter-spacing: 0.1em;
-  text-transform: uppercase;
   color: var(--muted-dim);
 }
 
