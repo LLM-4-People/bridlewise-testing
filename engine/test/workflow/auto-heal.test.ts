@@ -56,21 +56,60 @@ function readManifestEntries(root: string): readonly TestSurfaceDispositionEntry
 test("auto-heal: actual maintenance CLI preserves a no-op success without a test worker and a real refusal", async () => {
   const copy = createRepositoryWorkingCopy("auto-heal-cli-", { include: engineGeneratorPopulation });
   try {
+    // Observe incumbent entries without replacing their behavior. Invalid argv
+    // reaches none; valid suite and maintenance controls keep the probes live.
+    const observeEntry = (path: string, entry: string, marker: string): void => {
+      const target = join(copy.engineRoot, path);
+      const source = readFileSync(target, "utf8");
+      assert.equal(source.split(entry).length, 2, `instrument exactly the incumbent entry in ${path}`);
+      writeFileSync(target, source.replace(entry,
+        `${entry}\n  process.stderr.write(${JSON.stringify(`${marker}\n`)});`));
+    };
+    const treeRead = "[fixture-measured-tree-read]";
+    const cacheEntry = "[fixture-compile-cache-entry]";
+    const suiteAdmission = "[fixture-suite-admission]";
+    observeEntry("src/shared/tree-identity.ts",
+      "export function readMeasuredTree(directory: string): string | null {", treeRead);
+    observeEntry("scripts/tooling/compile-cache.ts",
+      "export function enableSharedCompileCache(policy: CompileCachePruningPolicy | undefined): void {", cacheEntry);
+    observeEntry("scripts/tooling/test-run-lock.ts", [
+      "export function enforceTestRunLock(",
+      "  runner: string,",
+      "  options: Readonly<{ testFileCount: number; inProcess?: boolean; lockDir?: string }>,",
+      "): TestRunLock {",
+    ].join("\n"), suiteAdmission);
     const manifestPath = join(copy.engineRoot, MANIFEST_REL_PATH);
     const manifestBefore = readFileSync(manifestPath, "utf8");
+    const fingerprintPath = join(copy.engineRoot, AUTO_HEAL_FINGERPRINT_PATH);
+    const fingerprintBefore = existsSync(fingerprintPath) ? readFileSync(fingerprintPath) : undefined;
     const untracked = join(copy.engineRoot, "test", "workflow", "maintenance-untracked-fixture.test.ts");
-    // A real maintenance refusal first, then exactly the covered copied tree.
-    // Those two commands need no worker; the final suite refusal still does.
-    for (const operation of ["refusal", "maintenance", "suite"] as const) {
-      const refuse = operation === "refusal";
+    const cases: readonly Readonly<{
+      name: string;
+      operation: "arguments" | "refusal" | "maintenance" | "suite";
+      args: readonly string[];
+    }>[] = [
+      { name: "positional file", operation: "arguments", args: ["test/verification/recursive-test-inventory.test.ts"] },
+      { name: "unknown flag", operation: "arguments", args: ["--unknown=argv-echo-canary"] },
+      { name: "test filter", operation: "arguments", args: ["--test-name-pattern=fixture"] },
+      { name: "missing prune value", operation: "arguments", args: ["--auto-add-dispositions", "--prune"] },
+      { name: "equals-form prune", operation: "arguments", args: ["--auto-add-dispositions", "--prune=path"] },
+      { name: "unknown maintenance flag", operation: "arguments", args: ["--auto-add-dispositions", "--unknown", "path"] },
+      { name: "prune without maintenance", operation: "arguments", args: ["--prune", "path"] },
+      { name: "real maintenance refusal", operation: "refusal", args: ["--auto-add-dispositions"] },
+      { name: "no-op maintenance", operation: "maintenance", args: ["--auto-add-dispositions"] },
+      // Value positions remain raw path values, even when one resembles a flag.
+      { name: "repeated prune pairs", operation: "maintenance", args: [
+        "--auto-add-dispositions", "--prune", "test/workflow/absent-prune-fixture.test.ts", "--prune", "--fixture-prune-value",
+      ] },
+      { name: "bounded suite refusal", operation: "suite", args: [] },
+    ];
+    for (const row of cases) {
+      const refuse = row.operation === "refusal";
       if (refuse) writeFileSync(untracked, 'import test from "node:test"; test("fixture", () => {});\n');
-      else if (operation === "maintenance") rmSync(untracked);
-      if (operation === "suite") {
-        // The owned-file copy intentionally excludes external, ignored full
-        // suite corpora. Prove that precondition before launching this real
-        // pre-worker refusal; never launch a full suite inside its owner test.
-        assert.equal(checkRequiredFixtureRoots(copy.engineRoot).ok, false);
-      }
+      else if (row.operation === "maintenance" && existsSync(untracked)) rmSync(untracked);
+      // Every case can regress to suite intent. Prove external corpora absent
+      // before each real launch, so even the old classifier stops before a worker.
+      assert.equal(checkRequiredFixtureRoots(copy.engineRoot).ok, false);
       const stdout: string[] = [];
       const stderr: string[] = [];
       const environment = { ...process.env };
@@ -78,18 +117,37 @@ test("auto-heal: actual maintenance CLI preserves a no-op success without a test
       delete environment.HARNESS_RUN_INVOCATION;
       const command = await superviseCommand({
         supervisor: ensureTestProcessSupervisor(), command: process.execPath,
-        args: ["scripts/tooling/run-tests.ts", ...(operation === "suite" ? [] : ["--auto-add-dispositions"])],
+        args: ["scripts/tooling/run-tests.ts", ...row.args],
         cwd: copy.engineRoot, env: environment, hardCeilingMs: 60_000, killGraceMs: 500,
         onStdout: (chunk) => { stdout.push(chunk.toString()); },
         onStderr: (chunk) => { stderr.push(chunk.toString()); },
       });
       const output = stdout.join("") + stderr.join("");
-      assert.equal(supervisedCommandOutcome(command, "actual maintenance CLI").kind, "pass", output);
-      assert.equal(readFileSync(manifestPath, "utf8"), manifestBefore, "refusal and no-op preserve disposition bytes");
-      if (refuse) {
+      assert.equal(supervisedCommandOutcome(command, "actual maintenance CLI").kind, "pass", `${row.name}: ${output}`);
+      assert.equal(readFileSync(manifestPath, "utf8"), manifestBefore, "every CLI case preserves disposition bytes");
+      assert.deepEqual(existsSync(fingerprintPath) ? readFileSync(fingerprintPath) : undefined, fingerprintBefore,
+        "no case reaches inventory auto-heal or changes its fingerprint");
+      for (const [marker, expected] of [
+        [treeRead, row.operation === "suite" ? 1 : 0],
+        [cacheEntry, row.operation === "arguments" ? 0 : 1],
+        [suiteAdmission, row.operation === "suite" ? 1 : 0],
+      ] as const) {
+        assert.equal(stderr.join("").split(marker).length - 1, expected, `${row.name}: unexpected ${marker}: ${output}`);
+      }
+      if (row.operation === "arguments") {
+        assert.equal(command.exitCode, 1, output);
+        assert.equal(stdout.join(""), "", "argument refusal has no success payload");
+        const refusal = JSON.parse(stderr.join("")) as { error: string; message: string };
+        assert.equal(refusal.error, "test_runner_arguments_invalid");
+        assert.match(refusal.message, /full engine suite takes no arguments/u);
+        assert.match(refusal.message, /test:unit/u);
+        assert.doesNotMatch(output, /argv-echo-canary/u, "untrusted argument values are not echoed");
+        assert.doesNotMatch(output, /engine test command has no terminal proof/u,
+          "an argument refusal is never classified as a suite with missing proof");
+      } else if (refuse) {
         assert.equal(command.exitCode, 1, output);
         assert.match(output, /test_surface_source_untracked/u);
-      } else if (operation === "maintenance") {
+      } else if (row.operation === "maintenance") {
         assert.deepEqual(JSON.parse(stdout.join("")), {
           status: "current", addedCount: 0, addedPaths: [], prunedCount: 0, prunedPaths: [],
         }, "actual maintenance result is complete without a test execution");
