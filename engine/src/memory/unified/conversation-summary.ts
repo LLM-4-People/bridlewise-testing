@@ -15,11 +15,12 @@
  * 3. Block rebuilt every turn (deterministic, no LLM call) and
  * injected as a "summary" message kind (always in context).
  *
- * Recent-first: when the block exceeds the budget, ancient levels are
- * truncated first; the recent level is always included.
+ * Recent-first: newest topics are admitted before older topics, and only
+ * complete topic records that fit the serialized block are represented.
  */
 import { estimateTokens, tokenize } from "./tokenizer.ts";
 import { InputError } from "../../kernel/errors.ts";
+import { deepFreeze } from "../../kernel/integrity.ts";
 
 export type SummaryConfig = Readonly<{
   /** Token budget for the summary block (default 200). */
@@ -44,20 +45,23 @@ export interface SummaryEntry {
   readonly topic: string;
 }
 
+type SummaryProjection = Readonly<{ block: string; turns: ReadonlySet<number> }>;
+
 export class ConversationSummary {
   private readonly entries: SummaryEntry[] = [];
   private readonly turnIndex: Map<number, number> = new Map();
   private sorted = true;
   private readonly config: SummaryConfig;
   private mainTopic = "";
+  private projection: SummaryProjection | undefined;
 
   constructor(config: Partial<SummaryConfig> = {}) {
-    this.config = {
+    this.config = deepFreeze({
       tokenBudget: config.tokenBudget ?? DEFAULT_SUMMARY_CONFIG.tokenBudget,
-      levelSteps: config.levelSteps ?? DEFAULT_SUMMARY_CONFIG.levelSteps,
+      levelSteps: [...(config.levelSteps ?? DEFAULT_SUMMARY_CONFIG.levelSteps)],
       maxTopicChars: config.maxTopicChars ?? DEFAULT_SUMMARY_CONFIG.maxTopicChars,
       maxMainTopicChars: config.maxMainTopicChars ?? DEFAULT_SUMMARY_CONFIG.maxMainTopicChars,
-    };
+    });
     if (this.config.tokenBudget < 32 || !Number.isFinite(this.config.tokenBudget)) {
       throw new InputError("summary.tokenBudget must be >= 32 and finite");
     }
@@ -72,9 +76,11 @@ export class ConversationSummary {
 
   setMainTopic(topic: string): void {
     this.mainTopic = topic.slice(0, this.config.maxMainTopicChars);
+    this.projection = undefined;
   }
 
   recordTurn(turn: number, topic: string): void {
+    this.projection = undefined;
     const cleanTopic = topic.slice(0, this.config.maxTopicChars).replace(/\s+/g, "_").toLowerCase();
     const existingIdx = this.turnIndex.get(turn);
     if (existingIdx !== undefined) {
@@ -106,64 +112,70 @@ export class ConversationSummary {
    * Lines are packed multiple-per-line to save tokens.
    */
   buildBlock(): string {
-    if (this.entries.length === 0) return "";
+    return this.project().block;
+  }
+
+  /** The renderer and continuity queries share one budgeted selection. */
+  private project(): SummaryProjection {
+    if (this.projection !== undefined) return this.projection;
+    const turns = new Set<number>();
+    if (this.entries.length === 0) {
+      this.projection = { block: "", turns };
+      return this.projection;
+    }
     this.ensureSorted();
     const maxTurn = this.entries[this.entries.length - 1]!.turn;
-    const lines: string[] = [];
-    const mainTopicStr = this.mainTopic ? ` — main: ${this.mainTopic}` : "";
-    lines.push(`[CONVERSATION SUMMARY — T1..T${maxTurn} — ${this.entries.length} turns${mainTopicStr}]`);
+    const candidates = this.candidates(maxTurn);
+    let next = candidates.next();
+    let block = this.buildHeader(maxTurn, next.done ? undefined : next.value);
+    for (; !next.done; next = candidates.next()) {
+      const entry = next.value;
+      if (turns.has(entry.turn)) continue;
+      // Price each record, including its separator, so a partially fitting
+      // row still retains its newest topics. Repeated levels cost nothing.
+      const candidate = `${block}${turns.size % 6 === 0 ? "\n" : " "}T${entry.turn}:${entry.topic}`;
+      if (estimateTokens(candidate) > this.config.tokenBudget) break;
+      block = candidate;
+      turns.add(entry.turn);
+    }
+    this.projection = { block, turns };
+    return this.projection;
+  }
 
-    // Build hierarchical levels, RECENT FIRST (most recent at top, ancient
-    // at bottom). Truncate ancient levels first when budget exceeded.
-    const levels = this.config.levelSteps;
-    const levelLines: string[][] = [];
-    for (let levelIdx = 0; levelIdx < levels.length; levelIdx += 1) {
-      const step = levels[levelIdx];
+  private *candidates(maxTurn: number): Generator<SummaryEntry> {
+    for (const step of this.config.levelSteps) {
       if (step === undefined) continue;
-      const levelEntries: string[] = [];
-      const windowSize = step * 10;
-      const windowStart = Math.max(1, maxTurn - windowSize + 1);
-      for (const e of this.entries) {
-        if (e.turn < windowStart) continue;
-        if (step === 1 || e.turn % step === 0) {
-          levelEntries.push(`T${e.turn}:${e.topic}`);
-        }
+      const windowStart = Math.max(1, maxTurn - step * 10 + 1);
+      for (let index = this.entries.length - 1; index >= 0; index -= 1) {
+        const entry = this.entries[index]!;
+        if (entry.turn < windowStart) break;
+        if (step === 1 || entry.turn % step === 0) yield entry;
       }
-      levelLines.push(levelEntries);
     }
+  }
 
-    // Concatenate levels, most recent FIRST (so truncation hits oldest).
-    const orderedLevels = levelLines;  // already recent-first
-    const allLines: string[] = [];
-    for (const level of orderedLevels) {
-      if (level.length === 0) continue;
-      // Pack lines multiple per row to save tokens (~6 entries per line).
-      const packed: string[] = [];
-      for (let i = 0; i < level.length; i += 6) {
-        packed.push(level.slice(i, i + 6).join(" "));
-      }
-      allLines.push(...packed);
+  private buildHeader(maxTurn: number, newest: SummaryEntry | undefined): string {
+    const prefix = `[Conversation summary: T1..T${maxTurn}, ${this.entries.length} turns`;
+    const header = (length: number): string => `${prefix}${length > 0 ? `; main: ${this.mainTopic.slice(0, length)}` : ""}]`;
+    const newestRecord = newest === undefined ? "" : `\nT${newest.turn}:${newest.topic}`;
+    // The optional main topic must leave space for the newest complete
+    // record. Its configured maximum is an upper bound, not a reservation.
+    let low = 0;
+    let high = this.mainTopic.length;
+    while (low < high) {
+      const middle = Math.ceil((low + high) / 2);
+      if (estimateTokens(header(middle) + newestRecord) <= this.config.tokenBudget) low = middle;
+      else high = middle - 1;
     }
-
-    // Truncate to token budget.
-    let tokens = estimateTokens(lines[0] ?? "");
-    const finalLines: string[] = [...lines];
-    for (const line of allLines) {
-      const lineTokens = estimateTokens(line);
-      if (tokens + lineTokens > this.config.tokenBudget) break;
-      finalLines.push(line);
-      tokens += lineTokens;
-    }
-
-    return finalLines.join("\n");
+    return header(low);
   }
 
   /**
    * Check if a turn is represented in the summary at any level.
-   * Used by continuity probes. O(1) via the turn index.
+   * Used by continuity probes. O(1) after the shared projection is built.
    */
   isTurnInSummary(turn: number): boolean {
-    return this.turnIndex.has(turn);
+    return this.project().turns.has(turn);
   }
 
   /**
@@ -190,13 +202,15 @@ export class ConversationSummary {
     return userTokens[0] ?? assistantTokens[0] ?? "topic";
   }
 
-  /** Pick N turns for continuity probes (turns that ARE in the summary). */
+  /** Pick up to n represented turns; fractional probe counts round down. */
   pickContinuityProbeTurns(n: number, maxTurn: number): number[] {
     const candidates: number[] = [];
-    const step = Math.max(1, Math.floor(maxTurn / (n * 2)));
-    for (let t = step; t <= maxTurn; t += step) {
-      if (this.isTurnInSummary(t)) candidates.push(t);
-      if (candidates.length >= n) break;
+    const limit = Math.floor(n);
+    if (!(limit > 0)) return candidates;
+    for (const turn of this.project().turns) {
+      if (!(turn <= maxTurn)) continue;
+      candidates.push(turn);
+      if (candidates.length >= limit) break;
     }
     return candidates;
   }
@@ -206,6 +220,7 @@ export class ConversationSummary {
     this.turnIndex.clear();
     this.sorted = true;
     this.mainTopic = "";
+    this.projection = undefined;
   }
 
   /**
