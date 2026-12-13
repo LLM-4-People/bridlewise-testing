@@ -158,7 +158,9 @@ test("Rate-limit token counts remain observable while secret echoes stay redacte
   assert.ok(!JSON.stringify(result.headers).includes("test-http-secret-value"));
 });
 
-test("Rejected target selection does not consume response ownership capacity", async () => {
+test("Rejected target selection does not consume response ownership capacity", async t => {
+  // This checks ownership across two calls. The operation deadline stays on the test clock.
+  mockDoorClock(t);
   const c = client(async () => responseJsonResponse({ content: "valid" }), { responses: { maximumTrackedResponses: 1, operationTimeoutMs: 100 } });
   await assert.rejects(c.create(request, { provider: "missing" }), { code: "llm_config_invalid" });
   assert.equal((await c.create(request)).content, "valid");
