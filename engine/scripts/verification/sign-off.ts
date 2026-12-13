@@ -1,6 +1,6 @@
 /**
  * EVERY COMMIT CARRIES ITS COMMITTER'S SIGN-OFF (the DCO, `git commit -s`),
- * AND AN AGENT COMMIT CARRIES NOBODY'S PERSONAL IDENTITY.
+ * WITH NATIVE ATTRIBUTION PRESERVED AND VERIFIED APP PUBLICATION JUDGED.
  *
  * The DCO rule is binding and was enforced by nothing: seven merge commits on
  * the design and marketing branches carried no `Signed-off-by`, and neither
@@ -19,9 +19,9 @@
  * `-by`, in any case (`Signed-off-by`, `signed-off-by`, `Co-authored-by`,
  * `Reviewed-BY`, …). One that carries an address must be exactly
  * `Name <address>`: a bare address, a missing name, or text after the `>` is
- * refused, never dropped. On a human's commit one without an address
- * (`Reported-by: Bob Smith`, `Reported-by: @octocat`) passes; on an agent's
- * it still names a person and is refused. Other keys keep their own grammar
+ * refused, never dropped. On a native commit one without an address
+ * (`Reported-by: Bob Smith`, `Reported-by: @octocat`) passes; on a verified
+ * project publication it still names a person and is refused. Other keys keep their own grammar
  * (`Flake-cause: … @ <commit>`, a `Link:` URL). An ADDRESS is recognised by
  * its shape (`local@label.label`, Unicode labels included) after the one
  * normalisation: NFKC (a fullwidth `＠` is one), default-ignorable code points
@@ -30,17 +30,13 @@
  * trailer whose key is `signed-off-by` in any case; one of them must be the
  * committer's.
  *
- * AN AGENT COMMIT IS THE PROJECT'S IDENTITY THROUGHOUT: its author, its
- * committer and EVERY identity trailer are the declared agent identity
- * (`ROOT_POLICY.workflow.commitIdentity.agent`, the one source). A commit is an
- * agent's when any identity on it is the agent identity or uses its address's
- * domain, when it is made in a checkout the harness made for an agent (the
- * `agentCheckoutKey` git config the workspace and candidate writers set beside
- * the agent identity, read by the hook), or when the pull request bringing it
- * was opened by a declared agent account (`agentAccounts`; the workflow passes
- * the pull request's author). A human outside contributor's commit carries none of
- * those marks and keeps the ordinary DCO. On an agent commit the WHOLE
- * message (subject, body, every trailer, every comment line — a comment is
+ * NATIVE ATTRIBUTION IS GIT'S OWN ANSWER: author and committer may differ;
+ * the actual committer signs off. A custody marker or a declared agent pull
+ * request does not substitute the project's identity for either role, and
+ * sharing the project's email domain grants no exception or substitution.
+ * GitHub's verified web-flow publication is a separate contract: its project
+ * author and signature verdict come from the shared verification reader. Its
+ * WHOLE message (subject, body, every trailer, every comment line — a comment is
  * recorded under `--cleanup=verbatim`; only the `-v` diff git always cuts is
  * not judged), normalised, names no address but the agent's:
  * a body-paragraph `Signed-off-by`, a `Signed off by:` spelled with spaces, a
@@ -87,8 +83,6 @@ const AGENT_ACCOUNTS: readonly string[] = ROOT_POLICY.workflow.commitIdentity.ag
 /** The git config key a harness-made agent checkout carries (the one declared source). */
 const AGENT_CHECKOUT_KEY: string = ROOT_POLICY.workflow.commitIdentity.agentCheckoutKey;
 
-const domainOf = (email: string): string => email.slice(email.lastIndexOf("@") + 1).toLowerCase();
-
 /** Is a pull request opened by `login` an agent's (a declared agent account)? */
 export function isAgentAccount(login: string): boolean {
   return AGENT_ACCOUNTS.includes(login);
@@ -106,7 +100,7 @@ function normalised(text: string): string {
 
 /** `Name <address>` and nothing else, as a sign-off or an ident spells it (normalised); `null` when the text is not exactly one. */
 function parseIdentity(text: string): Identity | null {
-  const match = /^([^<>@]*[^<>@\s])\s*<([^<>\s@]+@[^<>\s@]+)>$/u.exec(normalised(text).trim());
+  const match = /^([^<>\r\n]*[^<>\r\n\s])[^\S\r\n]*<([^<>\s@]+@[^<>\s@]+)>$/u.exec(normalised(text).trim());
   return match === null ? null : { name: match[1]!.trim(), email: match[2]! };
 }
 
@@ -162,9 +156,8 @@ export type JudgedCommit = Readonly<{ author: Identity; committer: Identity; tra
 const WEB_FLOW_COMMITTER: Identity = ROOT_POLICY.workflow.commitIdentity.webFlowCommitter;
 
 /**
- * THE judge: the refusals of one commit, each named. `agentMarked` says the
- * context made it an agent's whatever its identities say (a declared agent
- * account's pull request; a harness-made agent checkout).
+ * THE judge: the refusals of one commit, each named. `agentMarked` records
+ * custody context in a refusal; it never supplies or replaces attribution.
  */
 export function commitRecordProblems(recorded: JudgedCommit, agentMarked = false): readonly string[] {
   // The one normalisation, applied HERE to the idents too, so the hook (git var) and the range reader (the
@@ -183,15 +176,16 @@ export function commitRecordProblems(recorded: JudgedCommit, agentMarked = false
   const webFlow = sameIdentity(commit.committer, WEB_FLOW_COMMITTER) && recorded.signedByGitHub === true;
   const signer = webFlow ? { role: "author", identity: commit.author } : { role: "committer", identity: commit.committer };
   const dco = signOffs.some((signOff) => sameIdentity(signOff, signer.identity)) ? [] :
-    [`it has no "${SIGN_OFF_TRAILER}" trailer naming its ${signer.role} ${shown(signer.identity)} (${signOffs.length === 0 ? "it carries none" : `it carries ${signOffs.map(shown).join(", ")}`}); commit with -s (a merge: git merge --signoff, or git commit -s after resolving)`];
+    [`${agentMarked ? "the custody-marked commit" : "the commit"} has no "${SIGN_OFF_TRAILER}" trailer naming its ${signer.role} ${shown(signer.identity)} (${signOffs.length === 0 ? "it carries none" : `it carries ${signOffs.map(shown).join(", ")}`}); commit with -s (a merge: git merge --signoff, or git commit -s after resolving)`];
   // GitHub's verified web-flow committer is GitHub, not a person: the author is the identity judged, and it must be
   // the project's agent identity (an App-published commit is the project's, never a person's through GitHub's door).
   const webFlowAuthor = webFlow && !sameIdentity(commit.author, AGENT_IDENTITY)
     ? [`it is a GitHub-signed web-flow commit and its author is ${shown(commit.author)}, not the project's agent identity ${AGENT_SPELLED}`]
     : [];
   const identities = [{ role: "author", identity: commit.author }, ...(webFlow ? [] : [{ role: "committer", identity: commit.committer }]), ...people];
-  const agent = agentMarked || identities.some(({ identity }) => sameIdentity(identity, AGENT_IDENTITY) || domainOf(identity.email) === domainOf(AGENT_IDENTITY.email));
-  if (!agent) return [...unreadable, ...dco, ...webFlowAuthor];
+  // Native Git records keep their actual per-role attribution and ordinary
+  // committer DCO, including when an agent owns their checkout or PR.
+  if (!webFlow) return [...unreadable, ...dco];
   const agentProblems = identities.filter(({ identity }) => !sameIdentity(identity, AGENT_IDENTITY))
     .map(({ role, identity }) => `it is an agent commit and its ${role} is ${shown(identity)}, not the project's agent identity ${AGENT_SPELLED}`);
   // A -by trailer with no address still names a person (`Co-authored-by: A Name`): on an agent commit, refused.
@@ -252,7 +246,7 @@ export function messageSignOffProblem(
   const recorded = verbose === null ? message : message.slice(0, verbose.index);
   const problems = commitRecordProblems({ ...idents, trailers: messageTrailers(root, recorded), message: recorded }, agentCheckout);
   if (problems.length === 0) return null;
-  const repair = agentCheckout ? ` (this checkout is an agent's: its ${AGENT_CHECKOUT_KEY} is set, so user.name and user.email are ${AGENT_SPELLED})` : "";
+  const repair = agentCheckout ? ` (${AGENT_CHECKOUT_KEY} records custody; sign off with Git's configured committer identity)` : "";
   return `${problems.join("; ")}${repair}`;
 }
 
@@ -336,14 +330,14 @@ if (isEntryPoint(import.meta.url)) {
     const client = configuredForgeClient(environmentCredential("sign-off:GH_TOKEN", "GH_TOKEN"));
     return (sha: string) => commitSignedByGitHub(client, githubRepository, sha);
   })());
-  // A pull request a declared agent account opened brings agent commits only, whatever their marks say.
+  // A declared agent account is custody context, not a replacement identity.
   const unsigned = unsignedCommits(process.cwd(), range, {
     agentPullRequest: login !== undefined && isAgentAccount(login),
     ...(groupRef === undefined || remote === undefined ? {} : { mergeGroup: { ref: groupRef, remote } }),
     signedByGitHub,
   });
   if (unsigned.length === 0) {
-    process.stdout.write(`sign-off: every commit of ${range} carries its committer's sign-off, every identity trailer is readable, and every agent commit is the project identity\n`);
+    process.stdout.write(`sign-off: every commit of ${range} carries its required DCO, native attribution is preserved, identity trailers are readable, and verified publications retain the project's attribution\n`);
   } else {
     process.stderr.write(`sign-off: ${String(unsigned.length)} refusal(s) over ${range}:\n${unsigned.map((line) => `  - ${line}`).join("\n")}\n`);
     process.exitCode = 1;
