@@ -3,7 +3,7 @@
  * share (the `Lesson:` and `Test-deleted:` trailers, the DCO's `Signed-off-by:`
  * and every identity trailer).
  *
- * The values are git's own parse (`git interpret-trailers --parse` of a raw
+ * The values are git's own parse (`git interpret-trailers --parse --no-divider` of a raw
  * message, `%(trailers:only,unfold)` of a recorded commit), never a regular
  * expression over the body: a `Key: value` line inside the body, or above a
  * `git commit -v` scissors line, is not a trailer. A decision trailer's key
@@ -25,20 +25,22 @@ export function trailersOf(parsed: string): ReadonlyArray<Readonly<{ key: string
   });
 }
 
-/** Every trailer of a raw commit message, as git parses them. */
+/** A literal divider in a commit message can precede its final trailers. */
+function parsedMessageTrailers(root: string, message: string): string {
+  return gitText(root, ["interpret-trailers", "--parse", "--no-divider"], message);
+}
+
+/** Every trailer of a raw commit message, as git parses it. */
 export function messageTrailers(root: string, message: string): ReadonlyArray<Readonly<{ key: string; value: string }>> {
-  return trailersOf(gitText(root, ["interpret-trailers", "--parse"], message));
+  return trailersOf(parsedMessageTrailers(root, message));
 }
 
-/** The values of `key` in git's parsed trailer lines (`Key: value`, one per line; the key exact). */
+/** The values of the exact key in Git's parsed trailer lines. */
 export function trailerValuesOf(parsed: string, key: string): readonly string[] {
-  return parsed.split("\n").flatMap((line) => {
-    const colon = line.indexOf(":");
-    return colon > 0 && line.slice(0, colon).trim() === key ? [line.slice(colon + 1).trim()] : [];
-  });
+  return trailersOf(parsed).filter((trailer) => trailer.key === key).map((trailer) => trailer.value);
 }
 
-/** The values of `key` among a raw commit message's trailers, as git parses them. */
+/** The values of the exact key among a raw commit message's trailers. */
 export function messageTrailerValues(root: string, message: string, key: string): readonly string[] {
-  return trailerValuesOf(gitText(root, ["interpret-trailers", "--parse"], message), key);
+  return trailerValuesOf(parsedMessageTrailers(root, message), key);
 }

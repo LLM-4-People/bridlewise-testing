@@ -1,61 +1,52 @@
 ---
 id: GH-IDENTITY
-date: 2026-10-28
+date: 2026-11-13
 by: coordinator
 group: github
 status: in-force
 implementation: partial
 route: P3.2
-acted_in: [engine/src/kernel/root-policy.ts, engine/scripts/verification/sign-off.ts, engine/src/workflow/forge/repository-reads.ts, engine/src/workflow/workspace-manager.ts, engine/scripts/tooling/candidate-checkout.ts, .github/workflows/commit-records.yml]
+acted_in: [engine/scripts/verification/sign-off.ts, engine/test/verification/sign-off.test.ts]
 ---
-# An agent commit carries no personal identity
+# Native attribution and verified project publication
 
-GitHub publishes every name and address a commit carries: its author, its
-committer and every identity trailer (`Signed-off-by`, `Co-authored-by`,
-`Reviewed-by` and the like, whatever the spelling of the key). A commit an
-agent makes is the project's work, so each of those is the project's
-declared agent identity, `ROOT_POLICY.workflow.commitIdentity.agent` (the one
-source; nothing else spells it), and never a person's own name or address.
+The standing user rule to preserve configured Git author and committer
+supersedes this decision's former forced-project identity rule for native
+commits. Custody and attribution are separate facts. This clarification
+preserves main's existing verified GitHub-publication contract and the ordinary
+committer DCO; it does not admit human web-editor commits.
 
-- **Which commits are an agent's.** A commit is an agent's when any identity
-  on it is the agent identity or uses its address's domain; when it is made
-  in a checkout the harness made for an agent (a workspace, a candidate),
-  which carries the `agentCheckoutKey` git config beside the agent identity;
-  or when the pull request bringing it was opened by a declared agent account
-  (`agentAccounts`). A human outside contributor's commit carries none of
-  those marks and keeps the ordinary DCO: their own sign-off as committer.
-- **The writers set it, from the one source.** `ws create` writes the agent
-  identity and the marker into the workspace worktree's own config
-  (`config --worktree`, never the shared config), the candidate tool into the
-  candidate's, and the workspace integrator commits under it. No harness
-  writer takes `user.name`/`user.email` from the host.
-- **Every identity trailer is judged by its key.** A trailer whose key ends
-  in `-by`, in any case, names a person. One that carries an address is
-  exactly `Name <address>`, or it is refused by name, never dropped. On an
-  agent commit, any `-by` trailer that is not the agent identity is refused,
-  a name-only one (`Co-authored-by: A Name`) included; a human's commit keeps
-  its own co-authors.
-- **The whole message is judged.** On an agent commit the subject, the body,
-  every trailer and every comment line git records name no address but the
-  agent's; only the `git commit -v` diff, which git always cuts, is not.
-- **One normalisation, at both doors.** Every judged text, the idents
-  included, is NFKC-normalised, its default-ignorable code points removed and
-  its ideographic full stops read as `.`; an address is recognised by the one
-  bounded address grammar (`engine/src/privacy/identity-grammars.ts`), with
-  Unicode labels. So a homoglyph or a hidden character hides nothing, and a
-  human whose name has a ZWNJ, an NFD accent or fullwidth letters passes the
-  DCO at the hook and in CI alike.
-- **No name is an exemption.** A committer name is anyone's to set, so no
-  commit passes because of who it says committed it. The only unjudged
-  commits are the merge queue's own first-parent merges in a merge group,
-  which live on a ref only GitHub writes.
-- **Where it is judged.** One judge (`engine/scripts/verification/sign-off.ts`)
-  at the `commit-msg` hook and in the `Commit records` check
-  (`.github/workflows/commit-records.yml`). A refusal names the role and the
-  trailer key, and an address only as a token keyed by the run's random,
-  never-printed key: two addresses are told apart within one log, and nothing
-  of a person — name, mailbox or domain — is printed, because the log is
-  public.
+## Native attribution and custody
+
+- **Git resolves the roles.** Native commits preserve the configured author
+  and committer independently, including when they differ, use a project's
+  domain or belong to an agent's workspace. The actual committer supplies
+  `Signed-off-by` through `git commit -s` (a merge: `git merge --signoff`).
+  A sign-off naming only a different author does not satisfy this requirement.
+- **Custody supplies no identity.** The `agentCheckoutKey` marker and
+  `agentAccounts` classification record who owns a checkout or pull request.
+  They neither replace a configured role nor excuse its DCO. Workspace and
+  candidate writers must capture the effective roles before creating effects,
+  preserve their exact native values, and refuse an unresolved role rather
+  than invent one. Their integration remains part of the partial workstream.
+- **Contributors retain their attribution.** Native commits keep the
+  contributor's authored identity trailers and message. No project or Codex
+  co-author is injected to substitute for configured native attribution.
+- **Identity trailers are parsed by key.** Any case of a `-by` trailer that
+  carries an address must be exactly `Name <address>`; unreadable identity
+  trailers are refused rather than dropped. Other trailer keys retain their
+  own grammar. Git's trailer reader, not a match over a body paragraph,
+  determines whether a sign-off is a trailer. A line containing only `---`
+  can precede a dependency record in a commit body. The reader checks the
+  final trailer block after that record and compares both the signer's name
+  and address with the required identity.
+- **One canonical comparison.** The judge NFKC-normalises comparison text,
+  removes default-ignorable code points and reads ideographic full stops as
+  `.`. Its bounded address grammar supports Unicode labels. These comparison
+  rules do not rewrite Git's recorded identity bytes.
+
+## Verified project publication
+
 - **A commit GitHub creates and signs.** A commit made through GitHub's API so
   that GitHub signs it (an App-published branch, such as the IssueOps record)
   always has the committer `GitHub <noreply@github.com>`, who signs nothing
@@ -71,16 +62,43 @@ source; nothing else spells it), and never a person's own name or address.
   sign-off and is refused. Every other commit keeps requiring the committer's
   sign-off. The `Commit records` check asks GitHub, with its read-only token,
   only about commits whose committer is GitHub.
-- **The merge queue.** In a merge group the judge verifies the group's ref is
-  in GitHub's `refs/heads/gh-readonly-queue/` namespace and held at the
-  group's head; that namespace and the event's ref name are what is trusted,
-  and only the queue's first-parent merges then go unjudged.
 
-**What is not yet guaranteed, at landing.** `Commit records` is not a
-required check yet: GH-1 declares it in the trunk ruleset (#537), and it
-counts only once that is applied. A `pull_request` run uses the branch's copy
-of the workflow, so a branch can change what runs under the check's name,
-and a ruleset requiring a workflow from main is Enterprise-only (the plan is
-Team). The lasting boundary is the door App (#67, route P3.2): main's code
-run out-of-band, posting the check, with the ruleset accepting it only from
-that App.
+For a verified publication, every identity trailer and every address in the
+whole recorded message must retain project attribution. Name-only identity
+trailers are refused too. This requirement covers subject, body, trailers
+and comments retained under verbatim cleanup; Git's actual verbose-commit
+diff is cut because Git does not record it. Native commits keep their own
+contributor attribution and actual committer DCO.
+
+## One judge and its evidence
+
+`engine/scripts/verification/sign-off.ts` judges both the `commit-msg` hook
+and the `Commit records` workflow. Refusals name the role and trailer key;
+personal identities appear only as tokens keyed by a random, never-printed
+per-process key. No person's name, mailbox or domain is echoed into public
+failure output.
+
+The tests resolve real per-role Git configuration, preserve the custody
+marker, create actual native commits, and exercise both the pending-hook
+and range-reader questions. Missing, author-only and body-paragraph DCO
+remain refusals. Publication tests retain main's existing signature-verdict, foreign-identity
+and whole-message privacy controls, simulating only GitHub's answer where an
+actual GitHub signature is unavailable locally.
+
+In a merge group, the judge first verifies the remote holds the group's
+head at a GitHub queue-namespace ref. Only its first-parent merges are
+unjudged; each must actually be a merge, and the contributed commits remain
+judged.
+
+## Landing boundary still incomplete
+
+The current pre-door Forge phase does not make `Commit records` a required
+trusted check or mechanically require an independent approval. The standing
+user rule still requires independent verification before every merge.
+A `pull_request` run uses the branch's copy of its workflow; a required
+context name alone cannot establish that main's unchanged judge produced it.
+The lasting boundary remains the door App and the separately admitted Forge
+phase transition (P3.2/P3.7), with main's code posting the exact-tree verdict
+out of band and the ruleset binding that verdict to its App. This component
+is not proof that the unavoidable self-evolution gate or full landing path
+is complete.
