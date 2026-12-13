@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { rmSync } from "node:fs";
+import { existsSync, readSync, rmSync, statSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -25,7 +25,8 @@ import {
   semanticHash,
   estimateTokens,
 } from "../../../src/memory/unified/index.ts";
-import { InputError } from "../../../src/kernel/errors.ts";
+import { HarnessError, InputError } from "../../../src/kernel/errors.ts";
+import { ContentOffsets } from "../../../src/memory/unified/content-store.ts";
 import { createTempDir } from "../../support/temp-dir.ts";
 
 function mkTempFile(prefix: string): string {
@@ -120,6 +121,206 @@ test("unified/content-store: includes finds substring", () => {
     store.destroy();
   } finally {
     rmSync(path, { force: true });
+  }
+});
+
+test("unified/content-store: preserves every JavaScript code unit before and after flush", () => {
+  const path = mkTempFile("cs-unicode");
+  const store = new ContentStore(path, 2);
+  const values = ["plain ASCII", "漢字 🙂 café e\u0301\u0000", "\ud800 lone high and lone low \udfff"];
+  try {
+    const ids = values.map(value => store.add(value));
+    for (const [index, id] of ids.entries()) assert.equal(store.get(id), values[index]);
+    assert.equal(store.includes(ids[1]!, "漢字 🙂"), true);
+    store.flush();
+    for (const [index, id] of ids.entries()) assert.equal(store.get(id), values[index]);
+    assert.equal(store.fileSize, statSync(path).size);
+  } finally {
+    store.destroy();
+  }
+});
+
+test("unified/content-store: an entry larger than the write buffer survives adjacent entries and flushes", () => {
+  const path = mkTempFile("cs-large");
+  const store = new ContentStore(path, 2);
+  // The two halves of a surrogate pair fall in different 4 MiB encoding blocks.
+  const content = "x".repeat(2 * 1024 * 1024 - 1) + "🙂" + "y".repeat(1024 * 1024 - 1);
+  try {
+    const prefix = store.add("before");
+    const large = store.add(content);
+    assert.equal(store.get(prefix), "before");
+    // Compare without printing megabytes of fixture text on a failure.
+    assert.equal(store.get(large).length, content.length, "large entry must not be truncated");
+    assert.ok(store.get(large) === content, "large entry bytes must round-trip before explicit flush");
+    const suffix = store.add("after");
+    assert.ok(store.get(large) === content, "reading an older entry must preserve the buffered suffix");
+    assert.equal(store.get(suffix), "after");
+    store.flush();
+    assert.equal(store.get(prefix), "before");
+    assert.ok(store.get(large) === content, "large entry bytes must round-trip from disk");
+    assert.equal(store.get(suffix), "after");
+    assert.equal(store.fileSize, statSync(path).size);
+  } finally {
+    store.destroy();
+  }
+});
+
+type TestTransfer = (fd: number, bytes: Buffer, offset: number, length: number, position: number) => number;
+type FileControls = { read?: TestTransfer; write?: TestTransfer; rollBackAppend?: (fd: number, end: number) => void };
+
+/** All fault injection remains local to this fixture's descriptor. */
+class ControlledContentStore extends ContentStore {
+  private readonly controls: FileControls;
+
+  constructor(path: string, capacity: number, controls: FileControls) {
+    super(path, capacity);
+    this.controls = controls;
+  }
+
+  protected override transferChunk(operation: "read" | "write", fd: number, bytes: Buffer, offset: number, length: number, position: number): number {
+    const control = this.controls[operation];
+    return control === undefined
+      ? super.transferChunk(operation, fd, bytes, offset, length, position)
+      : control(fd, bytes, offset, length, position);
+  }
+
+  protected override rollBackAppend(fd: number, end: number): void {
+    if (this.controls.rollBackAppend === undefined) super.rollBackAppend(fd, end);
+    else this.controls.rollBackAppend(fd, end);
+  }
+}
+
+test("unified/content-store: positional short reads and writes retain exact code units", () => {
+  const path = mkTempFile("cs-short");
+  const reads: number[] = [];
+  const writes: number[] = [];
+  const store = new ControlledContentStore(path, 1, {
+    read(fd, buffer, offset, length, position) {
+      reads.push(position);
+      return readSync(fd, buffer, offset, Math.min(3, length), position);
+    },
+    write(fd, buffer, offset, length, position) {
+      writes.push(position);
+      return writeSync(fd, buffer, offset, Math.min(3, length), position);
+    },
+  });
+  try {
+    const first = store.add("x");
+    const second = store.add("漢\ud800🙂");
+    store.flush();
+    assert.deepEqual(writes, [0, 3, 6, 9]);
+    assert.equal(store.get(second), "漢\ud800🙂");
+    assert.deepEqual(reads, [2, 5, 8]);
+    assert.equal(store.get(first), "x");
+    assert.equal(statSync(path).size, 10);
+  } finally { store.destroy(); }
+});
+
+test("unified/content-store: partial EOF and invalid transfers refuse without returning content or losing a buffered entry", () => {
+  const path = mkTempFile("cs-incomplete");
+  let writeLimit = 3;
+  let readLimit = 2;
+  const incomplete = (err: unknown) => err instanceof HarnessError && err.code === "content_store_incomplete_io";
+  const store = new ControlledContentStore(path, 1, {
+    write(fd, buffer, offset, length, position) {
+      const count = Math.min(writeLimit, length);
+      writeLimit -= count;
+      return writeSync(fd, buffer, offset, count, position);
+    },
+    read(fd, buffer, offset, length, position) {
+      const count = Math.min(readLimit, length);
+      readLimit -= count;
+      return readSync(fd, buffer, offset, count, position);
+    },
+  });
+  try {
+    const id = store.add("12345");
+    assert.throws(() => store.flush(), incomplete);
+    assert.equal(store.get(id), "12345");
+    assert.equal(statSync(path).size, 3);
+    writeLimit = 10;
+    store.flush();
+    assert.equal(statSync(path).size, store.fileSize);
+    assert.throws(() => store.get(id), incomplete);
+    readLimit = 10;
+    assert.equal(store.get(id), "12345");
+  } finally { store.destroy(); }
+
+  for (const invalid of [0.5, -1, Number.NaN, 3]) {
+    const invalidStore = new ControlledContentStore(mkTempFile("cs-invalid-count"), 1, { write: () => invalid });
+    try {
+      invalidStore.add("x");
+      assert.throws(() => invalidStore.flush(), incomplete);
+    } finally { invalidStore.destroy(); }
+  }
+});
+
+test("unified/content-store: failed large append rolls back only its own bytes and retains published ids", () => {
+  const path = mkTempFile("cs-rollback");
+  let failNextBlock = true;
+  const store = new ControlledContentStore(path, 1, {
+    write(fd, bytes, offset, length, position) {
+      if (failNextBlock && position >= 11) throw new Error("fixture write interrupted");
+      return writeSync(fd, bytes, offset, failNextBlock ? Math.min(11, length) : length, position);
+    },
+  });
+  try {
+    const prefix = store.add("prior");
+    assert.throws(() => store.add("z".repeat(3 * 1024 * 1024)), /fixture write interrupted/u);
+    assert.equal(statSync(path).size, 10);
+    assert.equal(store.fileSize, 10);
+    assert.equal(store.size, 1);
+    assert.equal(store.get(prefix), "prior");
+    assert.throws(() => store.get(1), InputError);
+    failNextBlock = false;
+    assert.equal(store.add("new"), 1);
+    store.flush();
+    assert.equal(store.get(1), "new");
+    assert.equal(statSync(path).size, store.fileSize);
+  } finally { store.destroy(); }
+});
+
+test("unified/content-store: failed rollback closes access through the store", () => {
+  const path = mkTempFile("cs-rollback-error");
+  const store = new ControlledContentStore(path, 1, {
+    write() { throw new Error("fixture write error"); },
+    rollBackAppend() { throw new Error("fixture truncate error"); },
+  });
+  try {
+    assert.throws(() => store.add("z".repeat(3 * 1024 * 1024)), AggregateError);
+    assert.equal(store.size, 0);
+    assert.throws(() => store.add("new"), /unavailable/u);
+    assert.throws(() => store.get(0), /unavailable/u);
+    store.close();
+  } finally { store.destroy(); }
+  assert.equal(existsSync(path), false);
+});
+
+test("unified/content-store: compact index retains offsets beyond 4 GiB and refuses inexact positions before writing", () => {
+  const index = new ContentOffsets(1);
+  const positions: number[] = [];
+  const record = (position: number) => { positions.push(position); };
+  const fourGiB = 2 ** 32;
+  index.append(fourGiB / 2 - 1, record);
+  index.append(2, record);
+  index.append(0, record);
+  assert.deepEqual(positions, [0, fourGiB - 2, fourGiB + 2]);
+  assert.deepEqual(index.range(1), [fourGiB - 2, fourGiB + 2]);
+  assert.deepEqual(index.range(2), [fourGiB + 2, fourGiB + 2]);
+  index.append((Number.MAX_SAFE_INTEGER - 1 - index.byteLength) / 2, record);
+  assert.equal(index.byteLength, Number.MAX_SAFE_INTEGER - 1);
+  assert.throws(() => index.append(1, record), InputError);
+  assert.equal(positions.length, 4);
+  assert.equal(index.size, 4);
+  const nested = new ContentOffsets(1);
+  assert.throws(() => nested.append(1, () => { nested.append(1, record); }), /append already in progress/u);
+  assert.equal(nested.size, 0);
+  assert.equal(nested.append(2, record), 0);
+  assert.deepEqual(nested.range(0), [0, 4]);
+  for (const capacity of [0.5, 0, -1, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    const path = mkTempFile("cs-capacity");
+    assert.throws(() => new ContentStore(path, capacity), InputError);
+    assert.equal(existsSync(path), false);
   }
 });
 
@@ -334,6 +535,24 @@ test("unified/drift-detector: no original task → skipped", async () => {
 });
 
 // ========== 10. Unified memory store ==========
+
+test("unified/memory-store: getContent and retrieval preserve Unicode content", async () => {
+  const cfg = resolveUnifiedConfig();
+  const path = mkTempFile("ms-unicode");
+  const store = createUnifiedMemoryStore({ ...cfg, embeddings: { ...cfg.embeddings, enabled: false } }, { contentPath: path });
+  const content = "the quasar value is 漢字 🙂 e\u0301 \ud800";
+  try {
+    const entry = store.add({ turn: 1, role: "user", content, kind: "fact" });
+    assert.ok(entry);
+    assert.equal(store.getContent(entry), content);
+    store.finalize();
+    assert.equal(store.getContent(entry), content);
+    const results = await store.retrieve("quasar value", 5, 0, 2);
+    assert.equal(results[0]?.content, content);
+  } finally {
+    store.destroy();
+  }
+});
 
 test("unified/memory-store: add + retrieve finds fact", async () => {
   const cfg = resolveUnifiedConfig({ embeddings: { enabled: false } as any });

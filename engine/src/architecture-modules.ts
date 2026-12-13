@@ -246,6 +246,7 @@ export const ARCHITECTURE_MODULES: readonly ArchitectureModuleEntry[] = [
   { path: "src/memory/memory-search.ts", id: "memory-memory-search", ports: {"requires":[],"provides":["memory-search"]} },
   { path: "src/memory/memory-store.ts", id: "memory-memory-store", ports: {"requires":["memory-search","memory-types"],"provides":["memory-store"]}, effects: ["cryptography"] },
   { path: "src/memory/memory-types.ts", id: "memory-memory-types", ports: {"requires":[],"provides":["memory-types"]} },
+  { path: "src/memory/unified/content-store.ts", executionBoundary: "effect-adapter", effects: ["filesystem-read","filesystem-write"] },
   { path: "src/modules/effect-boundary/domain/write-lease.ts", id: "effect-boundary-write-lease", ports: {"requires":[],"provides":["exact-logical-write-lease"]}, responsibilities: ["nonserializable-root-bound-exact-pre-effect-write-lease-authority"] },
   { path: "src/modules/effect-boundary/index.ts", id: "effect-boundary-index", responsibilities: ["exact-write-lease-public-api-projection"] },
   { path: "src/modules/tasks-agents/application/admit-handoff.ts", id: "admit-handoff" },
