@@ -6,7 +6,7 @@ import { canonicalizeLedgerJson } from "../kernel/ledger-canonical.ts";
 import { DEFAULT_TIMELINE_QUERY_LIMIT, type TimelineConfig } from "../kernel/config-contracts.ts";
 import { ROOT_POLICY } from "../kernel/root-policy.ts";
 import { debugLog, handleError } from "../shared/debug/debug-system.ts";
-import { createTimelineStore } from "../timeline/timeline-store.ts";
+import { assertTimelineIdentity, createTimelineStore } from "../timeline/timeline-store.ts";
 import { assertTimelineDocument } from "../timeline/ledger-primitives.ts";
 import {
   isTimelineOutcome,
@@ -58,6 +58,13 @@ export type WorkspaceShardImportResult = Readonly<{
 
 export function workspaceShardLedgerId(workspaceId: string): string {
   return `workspace-${workspaceId}`;
+}
+
+/** Refuse the exact lifecycle identities before reservation, snapshots, worktrees or setup. */
+export function assertWorkspaceTimelineIdentities(workspaceId: string, agentName: string): void {
+  assertTimelineIdentity(workspaceShardLedgerId(workspaceId), "timeline_ledger_id_invalid");
+  assertTimelineIdentity(workspaceId, "timeline_correlation_invalid");
+  assertTimelineIdentity(agentName, "timeline_correlation_invalid");
 }
 
 function workspaceShardDirectory(stateRootAbsolute: string, workspaceId: string): string {

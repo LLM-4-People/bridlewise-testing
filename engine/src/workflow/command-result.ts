@@ -181,3 +181,63 @@ function textLines(value: unknown, depth: number): string[] {
   return Object.entries(value).flatMap(([key, child]) =>
     isComposite(child) ? [`${indent}${key}:`, ...textLines(child, depth + 1)] : [`${indent}${key}: ${scalarText(child)}`]);
 }
+
+/**
+ * A prerequisite continuation gate owned by the command envelope.
+ * It gates a dependent callback; it does not supervise or execute a command.
+ * Native observations are the OUTERMOST prerequisite outcome from the existing
+ * supervisor. Nested child0 cannot replace wrapper1/drift. A printed pass or a
+ * diagnostic assertion's intent does not supply native success.
+ */
+export type CommandDependencyNative = Readonly<{
+  ending: string;
+  exitCode: number;
+  status: number | null;
+  signal: string | null;
+  outputComplete: boolean;
+  supervision: Readonly<{
+    timedOut: boolean;
+    interrupted: boolean;
+    noOwnedChildren: boolean;
+  }> | undefined;
+}>;
+
+export type CommandDependencyPublication =
+  | Readonly<{ kind: "direct" }>
+  | Readonly<{ kind: "capture"; accepted: boolean; complete: boolean }>;
+
+/** A nonzero native ending fails even when its stdout says pass. */
+export function requireSuccessfulCommandDependency(
+  native: CommandDependencyNative,
+  publication: CommandDependencyPublication,
+  envelope: unknown,
+  expectedCommand: string,
+): HarnessCommandResult {
+  const supervision = native.supervision;
+  if (native.ending !== "exited" || native.exitCode !== 0 || native.status !== 0 ||
+    native.signal !== null || native.outputComplete !== true ||
+    supervision === undefined || supervision.timedOut !== false || supervision.interrupted !== false ||
+    supervision.noOwnedChildren !== true) {
+    throw new InputError("The prerequisite command did not finish successfully", "command_dependency_native_failed");
+  }
+  if (publication.kind !== "direct" &&
+    (publication.kind !== "capture" || publication.accepted !== true || publication.complete !== true)) {
+    throw new InputError("The prerequisite capture was not completely published", "command_dependency_publication_failed");
+  }
+  const result = parseHarnessCommandResult(envelope);
+  if (result.command !== expectedCommand || result.status !== "pass") {
+    throw new InputError("The prerequisite command did not return the expected pass", "command_dependency_refused");
+  }
+  return result;
+}
+
+/** The dependent operation is constructed only inside this gated callback. */
+export function afterSuccessfulCommandDependency<Result>(
+  native: CommandDependencyNative,
+  publication: CommandDependencyPublication,
+  envelope: unknown,
+  expectedCommand: string,
+  use: (result: HarnessCommandResult) => Result,
+): Result {
+  return use(requireSuccessfulCommandDependency(native, publication, envelope, expectedCommand));
+}

@@ -4,6 +4,7 @@ The `engine/test/workspaces/` folder of the development surface.
 
 ## What each file does
 
+- `workspace-baseline-acquisition.test.ts` — real manager and supervised native commands compare two target executions with one eligible shared execution while both candidates run; controlled identities and synthetic numeric ledger rows also exercise exact refusal and cancellation contracts.
 - `conflict-detection.test.ts` — the static write-set conflict detection the admission check consumes.
 - `timeline-shard.test.ts` — the `timeline-shard.test` module.
 - `workspace-concurrency.test.ts` — one registry and lock pair per repository seen from every worktree, concurrent
@@ -32,6 +33,7 @@ The `engine/test/workspaces/` folder of the development surface.
   on every round, concurrent publishes, a deletion's mode, an adopted pull request's base, `ready`, and every refusal
   (no forge, read-only, dirty, unleased, empty, unsigned, each of the three wrong objects, a changed or missing
   upstream).
+- `workspace-edit-admission.test.ts` — the managed edit door: fresh lease and record identity, exact preimages and paths, refusals for readiness or moved native state, and serialization with lifecycle operations.
 - `workspace-integration.test.ts` — the flow on real git: create, validate (`--full`), the merge in the workspace,
   the land (fast-forward into a DIRTY checkout that keeps every entry, refusal on overlap or a moved target, the
   ref compare-and-swap, `merge.autostash` ignored, a refused land kept `validating`), land targets (the upstream
