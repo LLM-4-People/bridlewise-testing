@@ -50,6 +50,8 @@ import { HarnessError, InputError } from "../../src/kernel/errors.ts";
 import { canonicalJson } from "../../src/kernel/integrity.ts";
 import { ROOT_POLICY } from "../../src/kernel/root-policy.ts";
 import { pendingCommitParents, repositoryToplevel } from "../../src/git/repository-ownership.ts";
+import { commitTreeReader } from "../../src/git/tree-reader.ts";
+import { configuredGitRepository } from "../../src/git/worktree-port.ts";
 import { bootstrapProcess, isEntryPoint } from "../../src/runtime/cli-debug.ts";
 import { collapsedPathText, HOME_PATH_PLACEHOLDERS, publicationPrivacyFindings } from "../../src/privacy/secret-signals.ts";
 import { COMMIT_GUARD_PATH, COMMIT_GUARD_REPOSITORY_PATH } from "./staged-move-loss.ts";
@@ -284,9 +286,14 @@ export function changedFiles(root: string, parents: readonly string[], tree: Tre
 
 /** Every file of a commit's tree (or the index), every line counted as added: the retroactive judgement. */
 export function treeFiles(root: string, commit: string | null): readonly ChangedFile[] {
-  const listing = (commit === null ? git(root, ["ls-files", "-z"]) : git(root, ["ls-tree", "-r", "-z", "--name-only", commit])).toString("utf8");
-  return listing.split("\0").filter((path) => path.length > 0).map((path) => {
-    const bytes = git(root, ["cat-file", "blob", commit === null ? `:${path}` : `${commit}:${path}`]);
+  // A recorded tree uses the shared bounded blob batches. The hook's index
+  // retains its inherited Git environment, including an alternate index.
+  const reader = commit === null ? null : commitTreeReader(configuredGitRepository({}, root), commit);
+  const paths = reader === null ? git(root, ["ls-files", "-z"]).toString("utf8").split("\0").filter((path) => path.length > 0) : reader.paths();
+  reader?.prefetch(paths);
+  return paths.map((path) => {
+    const bytes = reader === null ? git(root, ["cat-file", "blob", `:${path}`]) : reader.bytes(path);
+    if (bytes === null) throw new HarnessError(`cannot judge ${path} in ${commit}: the tree entry has no blob in this repository`, "added_content_git_failed");
     const text = bytes.toString("utf8");
     return { path, bytes, addedLines: text.split("\n").map((line, index) => ({ line: index + 1, text: line })) };
   });
