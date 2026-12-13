@@ -16,12 +16,14 @@
  */
 import { describe, expect, test } from "vitest";
 import { deflateSync } from "node:zlib";
+import { buildStreamModelEvents } from "../../server/llm/fixtures.ts";
 
 import {
   badgeText,
   buildManifest,
   canonicalJson,
   DEFAULT_DEMO_ROOT,
+  DEMO_REPOSITORY,
   FIXTURE_REPLAY_LABEL,
   hostLeaks,
   maskedLabels,
@@ -30,6 +32,7 @@ import {
   plannedCaptures,
   recipeHash,
   REGION_MASKS,
+  RUN_PROMPT,
   SEQUENCE,
   STATE_ACTIONS,
   TEXT_MASKS,
@@ -61,6 +64,20 @@ describe("A. the fixed sequence", () => {
     const order = ["signUp", "signIn", "createProject", "saveProvider", "fixtureRun", "dirtyWorkingTree"].map(indexOfState);
     expect(order.every((index) => index >= 0)).toBe(true);
     expect(order).toEqual(order.toSorted((a, b) => a - b));
+  });
+
+  test("the fixture reply quotes the input check in the file the capture asks it to read", () => {
+    const files = DEMO_REPOSITORY.commits.flatMap((commit) => Object.entries(commit.files));
+    const requestedFile = files.find(([path]) => RUN_PROMPT.includes(path));
+    expect(requestedFile).toBeDefined();
+    const [path, handler] = requestedFile!;
+    const inputCheck = handler.split("\n").find((line) => line.includes("Array.isArray(body)"));
+    expect(inputCheck).toBeDefined();
+
+    const events = buildStreamModelEvents();
+    expect(events).toContainEqual(expect.objectContaining({ type: "tool_call_done", arguments: { path } }));
+    const reply = events.filter((event) => event.type === "text_delta").map((event) => event.delta).join("");
+    expect(reply).toContain(inputCheck!.trim());
   });
 
   test("every view of the run comes after the run and wears the fixture label; no other view does", () => {

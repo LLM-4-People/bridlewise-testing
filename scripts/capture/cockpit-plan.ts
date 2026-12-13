@@ -18,6 +18,7 @@
  * - the manifest and the recipe hash.
  */
 import { createHash } from "node:crypto";
+import { TIDEWATER_INPUT_CHECK } from "../../shared/tidewater-fixture.ts";
 
 const CAPTURE_MANIFEST_SCHEMA = "bridlewise.cockpit-capture/1";
 
@@ -98,7 +99,7 @@ const SERVER_INDEX = [
   "",
   "/** Parses a request body into readings at the trust boundary. */",
   "export function parseReadings(body: unknown): Reading[] {",
-  '  if (!Array.isArray(body)) throw new TypeError("readings must be an array");',
+  `  ${TIDEWATER_INPUT_CHECK.line}`,
   "  return body.map((r) => ({ at: new Date(String(r.at)), heightMeters: Number(r.heightMeters) }));",
   "}",
   "",
@@ -132,7 +133,7 @@ export const DEMO_REPOSITORY = {
     {
       message: "Add the request boundary",
       date: "2026-01-14T11:00:00Z",
-      files: { "server/index.ts": SERVER_INDEX },
+      files: { [TIDEWATER_INPUT_CHECK.path]: SERVER_INDEX },
     },
   ] satisfies readonly DemoCommit[],
   uncommitted: { path: "src/tides.ts", content: TIDES_HIGH + TIDES_LOW },
@@ -158,7 +159,7 @@ export const PROVIDER_PLACEHOLDER = {
 } as const;
 
 export const ACCOUNT_USERNAME = "demo";
-export const RUN_PROMPT = "Where does the server check its input? Read server/index.ts.";
+export const RUN_PROMPT = `Where does the server check its input? Read ${TIDEWATER_INPUT_CHECK.path}.`;
 
 // ── The fixed sequence ──
 
