@@ -1004,6 +1004,16 @@ export const MIGRATIONS: readonly Migration[] = [
       if (unreadable > 0 || orphaned > 0) webWarn("migration", "v20: unreadable or ownerless encrypted fields were kept as they are", () => ({ fields: unreadable, orphaned }));
     },
   },
+  {
+    version: 21,
+    description: "seek live project chats in pinned, updated_at and rowid order",
+    up: (db) => {
+      // The implicit final index column is rowid ASC. A backwards scan
+      // of the live project prefix supplies all three descending sort keys.
+      db.exec("CREATE INDEX IF NOT EXISTS idx_chats_project_order ON chats(project_id, trashed_at, pinned, updated_at)");
+      db.exec("DROP INDEX IF EXISTS idx_chats_project_id");
+    },
+  },
 ];
 
 /** The migrations in version order, as `runMigrations` applies them (the list's own order is not relied on). */

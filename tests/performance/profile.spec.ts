@@ -60,6 +60,7 @@ import { test, expect, type Response } from "@playwright/test";
 import { readdirSync, openSync, writeFileSync, closeSync } from "node:fs";
 import { resolve } from "node:path";
 
+import { awaitWithSignal } from "../../engine/src/shared/abort-signals.ts";
 import { readMeasuredSurfaceHash, readRepositoryHeadSha, readWorkingTreeDirty } from "../../engine/src/shared/tree-identity.ts";
 
 import {
@@ -73,6 +74,10 @@ import {
   profileApiRoutes,
   readPreparedProfileFixture,
   qualifyProjectRecovery,
+  PROFILE_CHATS_BATCH_PATH,
+  chatBatchRequest,
+  measureChatBatchReads,
+  type ObservedChatBatch,
   type ProfileReport,
   type TreeIdentity,
   type InteractiveProfile,
@@ -81,6 +86,9 @@ import {
   type RouteProfile,
   type ViewportProfile,
 } from "./lib/perf-harness";
+
+import type { BlockResponse } from "../../shared/block-contract.ts";
+import type { ProjectChatsBatch } from "../../shared/wire-types.ts";
 
 // The stack the one profile step started (scripts/testing/perf-profile.ts): its port is the kernel's, read back.
 const BASE = process.env["HARNESS_PERF_BASE_URL"] ?? (() => { throw new Error("set HARNESS_PERF_BASE_URL to the profiled stack's origin: run the profile through `npm run perf:profile`, which starts it"); })();
@@ -92,6 +100,8 @@ const SERVER_ROOT = "server";
 
 /** The cockpit's boot acknowledgement — the honest "usable" moment. */
 const REVEALED = '.cockpit[data-revealed="true"]';
+/** Bound diagnostic reads from a page that might no longer answer. */
+const STALLED_PAGE_READ_MS = 5_000;
 /** A room is on screen (rooms are kept alive and flipped, never unmounted). */
 const ACTIVE_ROOM = 'section.room[data-room-active="true"]';
 
@@ -267,7 +277,7 @@ test("profile the cockpit end to end", async ({ page, browserName }, testInfo) =
     try {
       const rafOK = await Promise.race([
         page.evaluate(() => new Promise((res) => requestAnimationFrame(() => res("fires")))),
-        new Promise<string>((res) => setTimeout(() => res("SILENT over 5s"), 5000)),
+        new Promise<string>((res) => setTimeout(() => res(`SILENT over ${STALLED_PAGE_READ_MS}ms`), STALLED_PAGE_READ_MS)),
       ]);
       const state = await page.evaluate(() => ({
         cockpitPresent: document.querySelector(".cockpit") !== null,
@@ -685,41 +695,77 @@ test("profile the cockpit end to end", async ({ page, browserName }, testInfo) =
   stamp("phase 7: complete real 10k projects");
   let manyProjectsResult: ProfileReport["realData"]["manyProjects"] = {
     retriedProjectIds: [],
-    projectCount: 0, completedProjects: 0, loadedProjects: 0, chatCount: 0,
+    projectCount: 0, completedProjects: 0, loadedProjects: null, chatCount: 0,
     mountedCaps: 0, mountedReels: 0, populationMatches: false, completionMs: NaN,
-    renderMs: NaN, ok: false, chatsFetches: 0, maxChatsInFlight: 0,
+    renderMs: NaN, ok: false, chatsFetches: 0, chatProjectsRequested: 0, maxChatProjectsPerRead: 0, chatFollowupReads: 0, maxChatsInFlight: 0,
   };
+  // One diagnostic window for all browser reads after a refused readiness wait.
+  let refusalWindow: AbortSignal | undefined;
+  const readObservation = <T>(operation: Promise<T>, unavailable: T): Promise<T> =>
+    refusalWindow === undefined ? operation : awaitWithSignal(operation, refusalWindow).catch(() => unavailable);
   const projectBodies = new Set<Promise<void>>();
   const completedProjects = new Set<string>(), wireChats = new Set<string>();
   const failedProjectRequests: { projectId: string; url: string; method: string; errorText: string | null; at: number }[] = [];
-  const projectRequests: string[] = [];
+  const projectRequests: ObservedChatBatch[] = [];
+  const byRequest = new Map<import("@playwright/test").Request, ObservedChatBatch>();
   const projectRequest = (request: import("@playwright/test").Request): void => {
-    if (request.method() === "GET" && /^\/api\/projects\/[^/]+\/chats$/.test(new URL(request.url()).pathname)) projectRequests.push(request.url());
+    if (request.method() !== "GET" || new URL(request.url()).pathname !== PROFILE_CHATS_BATCH_PATH) return;
+    const observed: ObservedChatBatch = { url: request.url(), followups: [] };
+    byRequest.set(request, observed);
+    projectRequests.push(observed);
   };
   const projectFailure = (request: import("@playwright/test").Request): void => {
-    const match = /^\/api\/projects\/([^/]+)\/chats$/.exec(new URL(request.url()).pathname);
-    if (request.method() !== "GET" || match === null) return;
-    const failure = { projectId: match[1]!, url: request.url(), method: request.method(), errorText: request.failure()?.errorText ?? null, at: Date.now() };
-    failedProjectRequests.push(failure);
-    recordPopulation({ phase: "many-projects-request-failed", ...failure });
+    const observed = byRequest.get(request);
+    if (!observed) return;
+    for (const projectId of chatBatchRequest(observed.url).projectIds) {
+      const failure = { projectId, url: observed.url, method: request.method(), errorText: request.failure()?.errorText ?? null, at: Date.now() };
+      failedProjectRequests.push(failure);
+      recordPopulation({ phase: "many-projects-request-failed", ...failure });
+    }
   };
   let wireProjects: string[] | undefined, populationError: unknown;
   const populationResponse = (response: Response): void => {
-    const url = new URL(response.url());
-    const match = /^\/api\/projects\/([^/]+)\/chats$/.exec(url.pathname);
-    if (response.request().method() !== "GET" || (url.pathname !== "/api/projects" && match === null)) return;
+    const pathname = new URL(response.url()).pathname;
+    const observed = byRequest.get(response.request());
+    if (response.request().method() !== "GET" || (pathname !== "/api/projects" && !observed)) return;
     const pending = (async () => {
-      const body = await response.json() as { id: string; projectId?: string }[];
+      const body: unknown = await response.json();
       recordPopulation({ phase: "many-projects", url: response.url(), status: response.status(), body });
       if (response.status() !== 200) throw new Error(`project population HTTP ${response.status()}: ${response.url()}`);
-      if (match === null) wireProjects = body.map(project => project.id);
-      else {
-        for (const chat of body) { if (chat.projectId !== match[1]) throw new Error(`chat ${chat.id} belongs to another project`); wireChats.add(chat.id); }
-        completedProjects.add(match[1]!);
+      if (!observed) {
+        wireProjects = (body as { id: string }[]).map(project => project.id);
+        return;
+      }
+      type Chat = { id: string; projectId: string };
+      const page = (body as BlockResponse<ProjectChatsBatch<Chat>>).data;
+      const named = new Set(chatBatchRequest(observed.url).projectIds);
+      const recordGroup = (id: string, rows: readonly Chat[], complete: boolean): void => {
+        if (!named.delete(id)) throw new Error(`unexpected or repeated project in chat batch: ${id}`);
+        for (const chat of rows) {
+          if (chat.projectId !== id) throw new Error(`chat ${chat.id} belongs to another project`);
+          wireChats.add(chat.id);
+        }
+        if (complete) completedProjects.add(id);
+      };
+      for (const [id, rows] of Object.entries(page.byProject)) recordGroup(id, rows, true);
+      if (page.partial !== null) {
+        const { projectId, rows, nextCursor } = page.partial;
+        recordGroup(projectId, rows, nextCursor === null);
+        if (nextCursor !== null) observed.followups.push({ projectIds: [projectId], cursor: nextCursor });
+      }
+      if (page.deferredProjectIds.length > 0) {
+        for (const id of page.deferredProjectIds) {
+          if (!named.delete(id)) throw new Error(`unexpected or repeated deferred project: ${id}`);
+        }
+        observed.followups.push({ projectIds: page.deferredProjectIds, cursor: null });
       }
     })().catch(error => { populationError = error; recordPopulation({ phase: "many-projects-failure", message: String(error) }); });
     projectBodies.add(pending);
     void pending.finally(() => projectBodies.delete(pending));
+  };
+  const measuredReadShape = () => {
+    const { initialProjectIds, ...physical } = measureChatBatchReads(projectRequests);
+    return { ...physical, chatProjectsRequested: new Set(initialProjectIds).size };
   };
   const feedReads = await harness.instrumentFeedChatsReads();
   // Bind the actual current population after all earlier phases. Additional
@@ -745,7 +791,7 @@ test("profile the cockpit end to end", async ({ page, browserName }, testInfo) =
       const path = "/src/cockpit/rooms/switch-feed.ts";
       return import(path) as Promise<typeof import("../../src/cockpit/rooms/switch-feed.ts")>;
     });
-    let loadedProjects: string[];
+    let loadedProjects: string[] | null;
     try {
       await page.waitForFunction(module => module.feedActiveCount() === 0, feed, { timeout: 240_000 });
       await Promise.allSettled(projectBodies);
@@ -767,10 +813,22 @@ test("profile the cockpit end to end", async ({ page, browserName }, testInfo) =
         if (populationError) throw populationError;
         const retried = projectRequests.slice(requestStart);
         recordPopulation({ phase: "many-projects-recovery", attempt: 1, failedProjectIds: failed, retried, completedProjects: completedProjects.size });
-        expect(retried.sort(), "the real close/reopen must retry only the failed project URLs").toEqual(failed.map(id => `${BASE}/api/projects/${id}/chats`).sort());
+        expect(measureChatBatchReads(retried).initialProjectIds.sort(), "the real close/reopen retries exactly the failed projects").toEqual([...failed].sort());
       }
-      loadedProjects = await feed.evaluate(module => [...module.chatsStates].filter(([, state]) => state === "loaded").map(([id]) => id));
-    } finally { await feed.dispose(); }
+    } catch (error) {
+      refusalWindow = AbortSignal.timeout(STALLED_PAGE_READ_MS);
+      throw error;
+    } finally {
+      try {
+        loadedProjects = await readObservation(
+          feed.evaluate(module => [...module.chatsStates].filter(([, state]) => state === "loaded").map(([id]) => id)), null,
+        );
+        manyProjectsResult = { ...manyProjectsResult, loadedProjects: loadedProjects?.length ?? null };
+      } finally {
+        await readObservation(feed.dispose(), undefined);
+      }
+    }
+    if (loadedProjects === null) throw new Error("the project feed did not supply a loaded-project census");
     await Promise.allSettled(projectBodies);
     if (populationError) throw populationError;
     const state = await page.evaluate(async () => {
@@ -779,9 +837,11 @@ test("profile the cockpit end to end", async ({ page, browserName }, testInfo) =
       return { ids: module.chatsSnapshot().map(chat => chat.id), mountedCaps: document.querySelectorAll(".switch .group").length, mountedReels: document.querySelectorAll(".switch .reel").length };
     });
     const fanOut = await feedReads.read();
-    manyProjectsResult = { ...manyProjectsResult, projectCount: expectedProjects.length, completedProjects: completedProjects.size, loadedProjects: loadedProjects.length, chatCount: state.ids.length, mountedCaps: state.mountedCaps, mountedReels: state.mountedReels, completionMs: round(Date.now() - t0), renderMs: round(renderMs), chatsFetches: fanOut.total, maxChatsInFlight: fanOut.peak };
+    manyProjectsResult = { ...manyProjectsResult, projectCount: expectedProjects.length, completedProjects: completedProjects.size, loadedProjects: loadedProjects.length, chatCount: state.ids.length, mountedCaps: state.mountedCaps, mountedReels: state.mountedReels, completionMs: round(Date.now() - t0), renderMs: round(renderMs), ...measuredReadShape(), chatsFetches: fanOut.total, maxChatsInFlight: fanOut.peak };
     recordPopulation({ phase: "many-projects-observed", result: manyProjectsResult, loadedProjectIds: loadedProjects, ingestedChatIds: state.ids });
+    expect(fanOut.total, "all feed reads use the observed batch route").toBe(projectRequests.length);
     const sortedExpected = expectedProjects.sort();
+    expect([...new Set(measureChatBatchReads(projectRequests).initialProjectIds)].sort()).toEqual(sortedExpected);
     expect(wireProjects?.sort()).toEqual(sortedExpected);
     expect([...completedProjects].sort()).toEqual(sortedExpected);
     expect(loadedProjects.sort()).toEqual(sortedExpected);
@@ -794,15 +854,16 @@ test("profile the cockpit end to end", async ({ page, browserName }, testInfo) =
   } catch (error) {
     console.warn("[profile] real 10k projects failed:", error);
     console.warn(`[profile] stall evidence at real 10k boot:\n${dumpStallEvidence()}`);
-    const fanOut = await feedReads.read().catch(() => ({ total: 0, peak: 0 }));
-    manyProjectsResult = { ...manyProjectsResult, projectCount: wireProjects?.length ?? 0, completedProjects: completedProjects.size, chatCount: wireChats.size, chatsFetches: fanOut.total, maxChatsInFlight: fanOut.peak };
+    refusalWindow ??= AbortSignal.timeout(STALLED_PAGE_READ_MS);
+    const fanOut = await readObservation(feedReads.read(), { total: NaN, peak: NaN });
+    manyProjectsResult = { ...manyProjectsResult, projectCount: wireProjects?.length ?? 0, completedProjects: completedProjects.size, chatCount: wireChats.size, ...measuredReadShape(), chatsFetches: fanOut.total, maxChatsInFlight: fanOut.peak };
     recordPopulation({ phase: "many-projects-refused", result: manyProjectsResult, message: String(error) });
   } finally {
     page.off("response", populationResponse);
     page.off("request", projectRequest);
     page.off("requestfailed", projectFailure);
     await Promise.allSettled(projectBodies);
-    await feedReads.uninstall();
+    await readObservation(feedReads.uninstall(), undefined);
     closeSync(evidenceFd);
     await testInfo.attach("real-population-evidence", { path: evidencePath, contentType: "application/x-ndjson" });
   }

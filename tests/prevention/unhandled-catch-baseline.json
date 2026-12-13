@@ -79,10 +79,6 @@
       "reason": "A web catch that answers what it caught in place, without a central handler (webHandleError, webWarn, webAuditEvent), a typed rethrow or a use of the error — tracker GUARD-WEB-CATCH-001 (a2-design M4)."
     },
     {
-      "key": "src/cockpit/rooms/switch-feed.ts: if (generation === epoch) patch(chatsStates, id, \" \");",
-      "reason": "A web catch that answers what it caught in place, without a central handler (webHandleError, webWarn, webAuditEvent), a typed rethrow or a use of the error — tracker GUARD-WEB-CATCH-001 (a2-design M4)."
-    },
-    {
       "key": "src/cockpit/settings/settings-feed.ts: reason += \" \";",
       "reason": "A web catch that answers what it caught in place, without a central handler (webHandleError, webWarn, webAuditEvent), a typed rethrow or a use of the error — tracker GUARD-WEB-CATCH-001 (a2-design M4)."
     },

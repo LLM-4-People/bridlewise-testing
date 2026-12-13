@@ -19,7 +19,7 @@
  * demands one, so this file could not start a run by writing the obvious
  * code. It does NOT cover a deliberate cast — measured, 6 of 10 planted
  * escapes compile — and those are refused at runtime by the warrant registry
- * instead. `server/router.ts` states the full table; the point of repeating
+ * instead. `server/router/router.ts` states the full table; the point of repeating
  * the limit here is that a reader of this file must not conclude the import
  * cone above is redundant, because it is what holds when a cast does not.
  *
@@ -88,7 +88,7 @@ export function registerRunStreamRoutes(router: Router, db: AsyncDbClient): void
     // has to be MEASURED against it, and something does: the retention window
     // is only meaningful if it outlasts a reconnect, and a window floored
     // against a number no one here owns is a threshold resting on a guess.
-    // Writing the cadence makes the floor derivable (`server/config.ts`).
+    // Writing the cadence makes the floor derivable (`server/kernel/config.ts`).
     const stream = await openSseStream(ctx.res, {
       req: ctx.req,
       db,

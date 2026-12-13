@@ -360,8 +360,14 @@ describe("C. the write path is structurally gated, not conditionally gated", () 
     const start = CLIENT.indexOf("async function loadLatestOnly");
     expect(start, "the loadLatestOnly gate must exist").toBeGreaterThan(-1);
     const body = CLIENT.slice(start, CLIENT.indexOf("\n}\n", start));
-    expect(body, "the gate must compare the load's generation against the lane's current one")
-      .toMatch(/laneGenerations\.get\(lane\)\s*!==\s*generation/);
+    // The lane comparison has ONE owner, `newestOnLane` (the batched chats read lands through the same lanes):
+    // the gate must ask it, and it must compare the load's generation against the lane's current one.
+    expect(body, "the gate must ask the lane owner whether this load is still the newest")
+      .toMatch(/!newestOnLane\(lane,\s*generation\)/);
+    const ownerStart = CLIENT.indexOf("function newestOnLane(");
+    expect(ownerStart, "the lane owner must exist").toBeGreaterThan(-1);
+    expect(CLIENT.slice(ownerStart, CLIENT.indexOf("\n}\n", ownerStart)), "the lane owner must compare the load's generation against the lane's current one")
+      .toMatch(/laneGenerations\.get\(lane\)\s*===\s*generation/);
     expect(body, "the gate must honour an isStillCurrent predicate when given one")
       .toContain("isStillCurrent");
     expect(body, "the gate must only call applyToStores after its checks")
@@ -381,7 +387,7 @@ describe("C. the write path is structurally gated, not conditionally gated", () 
       "applyToStores must be declared as returning void (a Promise-returning " +
         "callback would reopen the interleaving window)",
     ).toMatch(/applyToStores:\s*\(value:\s*T\)\s*=>\s*void/);
-    const afterCheck = body.slice(body.indexOf("laneGenerations.get(lane) !== generation"));
+    const afterCheck = body.slice(body.indexOf("newestOnLane(lane, generation)"));
     expect(
       afterCheck,
       "no await may appear between the currency check and the store writes",

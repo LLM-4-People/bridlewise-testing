@@ -143,12 +143,11 @@ function commitChats(
   // copies ONCE at the public boundary; map/filter/add already create theirs.
   if (indexMode !== "populated") {
     const previous = projectChatsFor(projectId);
-    if (indexMode === "move") {
-      for (const chat of previous) byId.delete(chat.id);
-    } else {
-      const retained = new Set<string>();
-      for (const chat of snapshot) retained.add(chat.id);
-      for (const chat of previous) if (!retained.has(chat.id)) byId.delete(chat.id);
+    const retained = indexMode === "retain" ? new Set<string>() : undefined;
+    if (retained) for (const chat of snapshot) retained.add(chat.id);
+    for (const chat of previous) {
+      // A different project may already have published this chat's new owner.
+      if (!retained?.has(chat.id) && byId.get(chat.id)?.projectId === projectId) byId.delete(chat.id);
     }
     for (const chat of snapshot) byId.set(chat.id, chat);
   }
@@ -206,9 +205,15 @@ export function removeChat(id: string): void {
 }
 
 export function replaceChatsForProject(projectId: string, list: readonly ChatSummary[]): void {
-  commitChats(projectId, list.slice(), "move");
+  replaceChatsForProjects([[projectId, list]]);
+}
+
+/** Several projects' lists replaced together (a batched read): one publication naming them all. */
+export function replaceChatsForProjects(lists: ReadonlyArray<readonly [projectId: string, list: readonly ChatSummary[]]>): void {
+  if (lists.length === 0) return;
+  for (const [projectId, list] of lists) commitChats(projectId, list.slice(), "move");
   chatsFromCache.set(false);
-  publishChatChanges([projectId]);
+  publishChatChanges(lists.map(([projectId]) => projectId));
 }
 
 export function removeChatsForProject(projectId: string): void {

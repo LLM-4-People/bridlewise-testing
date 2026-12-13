@@ -21,6 +21,7 @@ import {
   setSwitchReaders,
 } from "../../src/cockpit/rooms/switch-feed.ts";
 import { ClientError } from "../../src/data/errors.ts";
+import { CHATS_BATCH_MAX_PROJECTS } from "../../shared/constants.ts";
 
 const PULSE = {
   runs: { known: 2, withEvents: 2 },
@@ -139,20 +140,28 @@ describe("per-reel data — pending → measured, absence-first", () => {
   });
 });
 
-describe("chats per project — once per session, failed-only retry", () => {
-  test("pending → loaded; a second ensure does not refetch", async () => {
-    const chats = vi.fn(async () => []);
+describe("chats per project — one read per batch, once per session, failed-only retry", () => {
+  test("pending → loaded in ONE batched read; a second ensure does not refetch", async () => {
+    const chats = vi.fn(async (_ids: readonly string[]): Promise<readonly string[]> => []);
     setSwitchReaders({ chats });
     ensureChats(["p1", "p2"]);
     expect(Object.fromEntries(chatsStates)).toEqual({ p1: "pending", p2: "pending" });
     await vi.waitFor(() => expect(Object.fromEntries(chatsStates)).toEqual({ p1: "loaded", p2: "loaded" }));
     ensureChats(["p1", "p2"]);
-    expect(chats).toHaveBeenCalledTimes(2);
+    expect(chats).toHaveBeenCalledTimes(1);
+    expect(chats.mock.calls[0]![0]).toEqual(["p1", "p2"]);
   });
 
-  test("a large population publishes pending once and keeps completion work local through the whole queue", async () => {
+  test("a large population is read in bounded batches under the cap: each project once, one publication per batch, completion work local", async () => {
     const population = Array.from({ length: 5_000 }, (_, i) => `bulk-${i}`);
-    const chats = vi.fn(async (_id: string) => [] as readonly unknown[]);
+    let inFlight = 0, peak = 0;
+    const chats = vi.fn(async (_ids: readonly string[]): Promise<readonly string[]> => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await Promise.resolve();
+      inFlight -= 1;
+      return [];
+    });
     setSwitchReaders({ chats });
     const emissions: number[] = [];
     const completed = new Set<string>();
@@ -181,9 +190,14 @@ describe("chats per project — once per session, failed-only retry", () => {
       ensureChats(population);
       expect(emissions).toEqual([5000]);
       await vi.waitFor(() => expect(completed.size).toBe(5000));
-      expect(chats).toHaveBeenCalledTimes(5000);
-      expect(emissions).toHaveLength(5001);
-      expect(emissions.slice(1).every(count => count === 1)).toBe(true);
+      const batches = Math.ceil(population.length / CHATS_BATCH_MAX_PROJECTS);
+      expect(chats, "one read per batch, never one per project").toHaveBeenCalledTimes(batches);
+      const asked = chats.mock.calls.map(([ids]) => ids);
+      expect(asked.every(ids => ids.length <= CHATS_BATCH_MAX_PROJECTS), "no read names more than the bound").toBe(true);
+      expect(asked.flat(), "every project asked exactly once, in order").toEqual(population);
+      expect(peak, "the batches fill the available slots without exceeding the cap").toBe(Math.min(FEED_CONCURRENCY, batches));
+      expect(emissions).toHaveLength(1 + batches);
+      expect(emissions.slice(1).every(count => count === CHATS_BATCH_MAX_PROJECTS)).toBe(true);
       expect(scans, "a completion must not copy/iterate the containing feed Map").toBe(0);
       expect(shiftedReaders, "the full reader queue must not shift its remaining population").toBe(0);
       expect(chatsStates.size).toBe(5000);
@@ -191,20 +205,39 @@ describe("chats per project — once per session, failed-only retry", () => {
     } finally { Array.prototype.shift = originalShift; observe.mockRestore(); unsubscribe(); }
   });
 
-  test("a failed project retries on the next ensure; loaded ones do not", async () => {
-    let failP2 = true;
-    const chats = vi.fn(async (id: string) => {
-      if (id === "p2" && failP2) throw new Error("down");
+  test("a project the answer did not include fails alone and retries on the next ensure; loaded ones do not", async () => {
+    let dropP2 = true;
+    const chats = vi.fn(async (ids: readonly string[]): Promise<readonly string[]> => (dropP2 ? ids.filter(id => id === "p2") : []));
+    setSwitchReaders({ chats });
+    const emitted: (readonly string[])[] = [];
+    const stop = feedChanges.listen(change => { if (change.kind === "chats") emitted.push(change.ids); });
+    try {
+      ensureChats(["p1", "p2"]);
+      await vi.waitFor(() => expect(Object.fromEntries(chatsStates)).toEqual({ p1: "loaded", p2: "failed" }));
+      expect(emitted).toEqual([["p1", "p2"], ["p1", "p2"]]);
+    } finally { stop(); }
+    dropP2 = false;
+    ensureChats(["p1", "p2"]);
+    await vi.waitFor(() => expect(Object.fromEntries(chatsStates)).toEqual({ p1: "loaded", p2: "loaded" }));
+    expect(chats.mock.calls.map(([ids]) => ids)).toEqual([["p1", "p2"], ["p2"]]);
+  });
+
+  test("a batch whose read fails fails all its projects, and only they retry", async () => {
+    let fail = true;
+    const chats = vi.fn(async (ids: readonly string[]): Promise<readonly string[]> => {
+      if (fail && ids.includes("b1")) throw new Error("down");
       return [];
     });
     setSwitchReaders({ chats });
-    ensureChats(["p1", "p2"]);
-    await vi.waitFor(() => expect(Object.fromEntries(chatsStates)).toEqual({ p1: "loaded", p2: "failed" }));
-    failP2 = false;
-    ensureChats(["p1", "p2"]);
-    await vi.waitFor(() => expect(Object.fromEntries(chatsStates)).toEqual({ p1: "loaded", p2: "loaded" }));
-    expect(chats.mock.calls.filter(([id]) => id === "p1")).toHaveLength(1);
-    expect(chats.mock.calls.filter(([id]) => id === "p2")).toHaveLength(2);
+    const first = Array.from({ length: CHATS_BATCH_MAX_PROJECTS }, (_, i) => `a${i}`);
+    ensureChats([...first, "b1", "b2"]);
+    await vi.waitFor(() => expect(chatsStates.get("b2")).toBe("failed"));
+    expect(chatsStates.get("b1")).toBe("failed");
+    expect(first.every(id => chatsStates.get(id) === "loaded")).toBe(true);
+    fail = false;
+    ensureChats([...first, "b1", "b2"]);
+    await vi.waitFor(() => expect(chatsStates.get("b2")).toBe("loaded"));
+    expect(chats.mock.calls.map(([ids]) => ids).at(-1)).toEqual(["b1", "b2"]);
   });
 });
 
@@ -315,18 +348,17 @@ describe("warm reels — re-asked on show, never un-measured by a failure", () =
 
 describe("reset preserves concurrency ownership and refuses stale feed results", () => {
   test("old success/failure and queued readers cannot refill a new session", async () => {
-    const pending: Array<{ resolve: (value: unknown) => void; reject: (reason: Error) => void }> = [];
-    const old = vi.fn(() => new Promise((resolve, reject) => pending.push({ resolve, reject })));
+    // Fill every slot, then leave one more batch waiting for the old session.
+    const filler = Array.from({ length: FEED_CONCURRENCY * CHATS_BATCH_MAX_PROJECTS - 2 }, (_, i) => `filler-${i}`);
+    const pending: Array<{ resolve: (value: readonly string[]) => void; reject: (reason: Error) => void }> = [];
+    const old = vi.fn((_ids: readonly string[]) => new Promise<readonly string[]>((resolve, reject) => pending.push({ resolve, reject })));
     setSwitchReaders({ chats: old });
-    // Saturate the cap so the OLD session owns every slot the new session
-    // needs: that ownership is what the reset test is about, and its size is
-    // the constant's, never a number here.
-    const queued = Array.from({ length: Math.max(0, FEED_CONCURRENCY - 2) }, (_, i) => `queued-${i}`);
-    ensureChats(["__proto__", "constructor", ...queued]);
+    ensureChats(["__proto__", "constructor", ...filler, "never-started"]);
     const started = FEED_CONCURRENCY;
     expect(old).toHaveBeenCalledTimes(started);
+    expect(old.mock.calls.every(([ids]) => ids.length === CHATS_BATCH_MAX_PROJECTS)).toBe(true);
     resetSwitchFeed();
-    const next = vi.fn(async () => []);
+    const next = vi.fn(async (_ids: readonly string[]): Promise<readonly string[]> => []);
     setSwitchReaders({ chats: next });
     ensureChats(["__proto__", "new"]);
     expect(next).not.toHaveBeenCalled();
@@ -337,11 +369,13 @@ describe("reset preserves concurrency ownership and refuses stale feed results",
     });
     await vi.waitFor(() => expect(feedActiveCount()).toBe(0));
     expect(old).toHaveBeenCalledTimes(started);
-    expect(next).toHaveBeenCalledTimes(2);
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(next.mock.calls[0]![0]).toEqual(["__proto__", "new"]);
     expect(chatsStates.get("__proto__")).toBe("loaded");
     expect(chatsStates.get("new")).toBe("loaded");
     expect(chatsStates.has("constructor")).toBe(false);
-    for (const id of queued) expect(chatsStates.has(id)).toBe(false);
+    expect(chatsStates.has("never-started")).toBe(false);
+    expect(filler.some(id => chatsStates.has(id))).toBe(false);
   });
 
   test("old reel reads cannot publish after reset", async () => {

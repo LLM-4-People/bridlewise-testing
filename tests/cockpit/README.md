@@ -154,6 +154,7 @@ The `tests/cockpit/` folder of the development surface.
 - `sweep-spectrum.test.ts` — @vitest-environment node.
 - `sweep-store.test.ts` — @vitest-environment node.
 - `sweep-zoom.test.ts` — @vitest-environment node.
+- `switch-feed-http.test.ts` — Loads project conversations through the HTTP server and checks batched reads, deferred projects and pagination.
 - `switch-feed.test.ts` — @vitest-environment node.
 - `switch-landing-stub.svelte` — static Switch stand-in for the jsdom boot-owner landing assertion.
 - `switch-micro-bins.test.ts` — @vitest-environment node.
