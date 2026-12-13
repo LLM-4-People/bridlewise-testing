@@ -15,6 +15,7 @@
       ".github/workflows/reusable-workflow-failure.yml",
       ".github/workflows/scorecard.yml",
       ".github/workflows/secret-scan.yml",
+      ".github/workflows/seed-product.yml",
       ".github/workflows/test-shards.yml",
       ".github/workflows/workflow-failure-issue.yml"
     ],
@@ -57,6 +58,7 @@
         ".github/workflows/pages.yml",
         ".github/workflows/scorecard.yml",
         ".github/workflows/secret-scan.yml",
+        ".github/workflows/seed-product.yml",
         ".github/workflows/test-shards.yml"
       ],
       "drift": "This guard matches every `uses:` reference, its version comment, and its call sites against this entry. Dependabot's github-actions updates are configured but paused (open-pull-requests-limit: 0), so a moved tag or SHA is refused until this declaration moves with it."
@@ -76,6 +78,7 @@
         ".github/workflows/forge-apps-audit.yml",
         ".github/workflows/pages.yml",
         ".github/workflows/secret-scan.yml",
+        ".github/workflows/seed-product.yml",
         ".github/workflows/test-shards.yml"
       ],
       "drift": "This guard matches every `uses:` reference, its version comment, and its call sites against this entry. The Node tarball it installs is pinned by the node-runtime surface; a moved action SHA is refused until this declaration moves with it."
@@ -262,6 +265,7 @@
         ".github/workflows/community.yml",
         ".github/workflows/forge-apps-audit.yml",
         ".github/workflows/pages.yml",
+        ".github/workflows/seed-product.yml",
         ".github/workflows/test-shards.yml"
       ],
       "drift": "Local composite action, not an external action: the one engine setup (the engine's dependencies from its lockfile, and the configuration's 0600 mode), called by every job that runs the engine, directly or through site-build-setup. The guard reads its steps like a workflow's and requires its call sites to be declared here; tests/public/engine-setup.test.mjs refuses an engine install or a configuration chmod anywhere else."
@@ -297,6 +301,7 @@
         ".github/workflows/reusable-workflow-failure.yml",
         ".github/workflows/scorecard.yml",
         ".github/workflows/secret-scan.yml",
+        ".github/workflows/seed-product.yml",
         ".github/workflows/test-shards.yml"
       ],
       "drift": "The label is provider-managed and its image floats within the 24.04 line. The guard refuses any other runner label in the enumerated workflows, and the shard merge receipt records the runner class it ran on. A larger runner class or a different OS is a deliberate registry edit."
@@ -330,6 +335,7 @@
         ".github/workflows/forge-apps-audit.yml",
         ".github/workflows/pages.yml",
         ".github/workflows/secret-scan.yml",
+        ".github/workflows/seed-product.yml",
         ".github/workflows/test-shards.yml",
         ".node-version",
         ".nvmrc",
