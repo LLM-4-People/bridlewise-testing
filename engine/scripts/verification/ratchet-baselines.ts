@@ -34,10 +34,13 @@ import { ROOT_POLICY } from "../../src/kernel/root-policy.ts";
 import { VERIFICATION_PATHS } from "../../src/kernel/verification-paths.ts";
 import { bootstrapProcess, isEntryPoint } from "../../src/runtime/cli-debug.ts";
 import { declaredTreeKind } from "../../src/workflow/promotion/tree-kind.ts";
-import { deadMarkdownLinks } from "../../src/workflow/record-links.ts";
+import { deadMarkdownLinks, repositoryReferenceClaims, repositoryReferenceHoldings, repositoryReferenceReason, repositoryReferenceTarget, type RepositoryReference, type RepositoryReferenceFailure } from "../../src/workflow/record-links.ts";
+import type { TreeReader } from "../../src/git/tree-reader.ts";
+import { astNode, astNodeArray, bindingNames, parseSourceModule, type AstNode } from "../../src/quality-packs/prevention/ast-helpers.ts";
+import { ARCHITECTURE_SOURCE_EXTENSIONS } from "../../src/shared/source-extensions.ts";
 import { findCatchBlocks } from "./catch-blocks.ts";
 import { judgeRatchet, parseRatchetBaseline, RATCHET_SCHEMA, ratchetGrowthSince, type RatchetEntry } from "./ratchet.ts";
-import { readSourceView, type SourceView } from "./source-view.ts";
+import { isTemplateSource, readSourceView, sourceViewOf, type SourceView } from "./source-view.ts";
 import { experimentExclusion, walk } from "./source-walk.ts";
 
 /** One finding of a guard: its baseline key, and where it is (for the guard's message). */
@@ -128,6 +131,122 @@ function webUnhandledCatchFindings(repositoryRoot: string): readonly RatchetFind
 // The scan is the runtime's own (src/workflow/record-links.ts): every link of
 // every owned Markdown document names a file or folder of the tree, or a
 // recorded evidence path (`evidence:<path>`), keyed `<document>: <target>`.
+
+const sourcePath = (path: string): boolean => ARCHITECTURE_SOURCE_EXTENSIONS.some((extension) => path.endsWith(extension));
+const referenceDocument = (path: string): boolean => (path.endsWith(".md") || sourcePath(path) || isTemplateSource(path)) &&
+  !ROOT_POLICY.verification.frozenRecordRoots.some((root) => path.startsWith(root));
+const ordinaryFile = (tree: TreeReader, path: string): boolean => ["100644", "100755"].includes(tree.entry(path)?.mode ?? "");
+
+/** A fixed tree's claims and module bindings. Source strings never enter the prose parser. */
+function referenceTree(tree: TreeReader) {
+  const symbols = new Map<string, Readonly<{ names: ReadonlySet<string>; starExport: boolean }> | null>();
+  const holdings = repositoryReferenceHoldings(tree.paths(), (path, symbol) => {
+    if (!sourcePath(path) || !ordinaryFile(tree, path)) return undefined;
+    let found = symbols.get(path);
+    if (found === null) return undefined;
+    if (found === undefined) {
+      let program: AstNode;
+      try {
+        program = parseSourceModule(path, tree.text(path)!, { errorRecovery: false, attachComment: false, tokens: false });
+      } catch (error) {
+        // The parser may quote source identifiers in its error. Preserve an
+        // explicit unjudged result; public callers publish only its typed kind.
+        if (!(error instanceof InputError) || error.code !== "source_syntax_invalid") throw error;
+        symbols.set(path, null);
+        return undefined;
+      }
+      const names = new Set<string>();
+      let starExport = false;
+      for (const statement of astNodeArray(program.body)) {
+        const declaration = astNode(statement.declaration) ?? statement;
+        if (declaration.type === "VariableDeclaration") {
+          for (const binding of astNodeArray(declaration.declarations)) for (const name of bindingNames(astNode(binding.id))) names.add(name);
+        } else if (declaration.type === "ImportDeclaration") {
+          for (const specifier of astNodeArray(declaration.specifiers)) {
+            const local = astNode(specifier.local);
+            if (local?.type === "Identifier") names.add(String(local.name));
+          }
+        } else if (["FunctionDeclaration", "ClassDeclaration", "TSDeclareFunction", "TSInterfaceDeclaration",
+          "TSTypeAliasDeclaration", "TSEnumDeclaration", "TSModuleDeclaration", "TSImportEqualsDeclaration"].includes(declaration.type) && declaration.global !== true) {
+          const id = astNode(declaration.id);
+          if (id?.type === "Identifier") names.add(String(id.name));
+        }
+        if (statement.type === "ExportDefaultDeclaration") names.add("default");
+        if (statement.type === "ExportAllDeclaration") starExport = true;
+        if (statement.type === "ExportNamedDeclaration") for (const specifier of astNodeArray(statement.specifiers)) {
+          const exported = astNode(specifier.exported);
+          if (exported?.type === "Identifier" || exported?.type === "StringLiteral") names.add(String(exported.name ?? exported.value));
+        }
+      }
+      found = { names, starExport };
+      symbols.set(path, found);
+    }
+    return found.names.has(symbol) ? true : found.starExport ? undefined : false;
+  });
+  const claims = (path: string): readonly RepositoryReference[] => {
+    if (!referenceDocument(path) || !ordinaryFile(tree, path)) return [];
+    const text = tree.text(path)!;
+    return path.endsWith(".md") ? repositoryReferenceClaims(text) : sourceViewOf(text, path).markdownProse()
+      .flatMap((comment) => repositoryReferenceClaims(comment.text, comment.line - 1));
+  };
+  return { holdings, claims };
+}
+
+/**
+ * Judge actual tree transitions, never a blanket baseline of ambiguous historical prose.
+ * A base-resolved claim retains that exact target identity when the candidate removes
+ * or changes it, including an unchanged referrer. New explicit claims are judged in
+ * the candidate namespace. Existing dead prose stays separate from this regression gate.
+ * Markdown links retain their independent, empty-baseline whole-tree contract.
+ */
+export type RepositoryReferenceFinding = RatchetFinding & Readonly<{
+  document: string;
+  line: number;
+  exactLine: boolean;
+  kind: RepositoryReferenceFailure["kind"];
+}>;
+
+export function repositoryReferenceChanges(before: TreeReader, after: TreeReader): readonly RepositoryReferenceFinding[] {
+  const base = referenceTree(before);
+  const candidate = referenceTree(after);
+  const changed = (path: string): boolean => {
+    const previous = before.entry(path);
+    const next = after.entry(path);
+    if (previous === null || next === null || previous.mode !== next.mode) return true;
+    if (previous.oid !== null && next.oid !== null) return previous.oid !== next.oid;
+    return before.text(path) !== after.text(path);
+  };
+  const targetLossPossible = before.paths().some((path) => after.entry(path) === null ||
+    ((sourcePath(path) || !ordinaryFile(after, path)) && changed(path)));
+  const documents = after.paths().filter((path) => referenceDocument(path) && ordinaryFile(after, path) && (targetLossPossible || changed(path)));
+  after.prefetch(documents);
+  before.prefetch(documents.filter((path) => before.entry(path) !== null));
+  const findings: RepositoryReferenceFinding[] = [];
+  const identity = (claim: RepositoryReference): string => JSON.stringify([claim.kind, claim.target, claim.symbol ?? null]);
+  for (const document of documents) {
+    const previous = new Map<string, number>();
+    for (const claim of base.claims(document)) previous.set(identity(claim), (previous.get(identity(claim)) ?? 0) + 1);
+    for (const claim of candidate.claims(document)) {
+      const count = previous.get(identity(claim)) ?? 0;
+      const introduced = count === 0;
+      previous.set(identity(claim), Math.max(0, count - 1));
+      const oldTarget = repositoryReferenceTarget(document, claim, base.holdings);
+      const wasResolved = oldTarget !== undefined && repositoryReferenceReason(claim, oldTarget, base.holdings) === undefined;
+      if (!wasResolved && !introduced) continue;
+      const path = wasResolved && !introduced ? oldTarget : repositoryReferenceTarget(document, claim, candidate.holdings);
+      if (path === undefined) continue;
+      const previousKind = !introduced && wasResolved ? base.holdings.kind(path) : undefined;
+      const reason: RepositoryReferenceFailure | undefined = previousKind !== undefined && candidate.holdings.kind(path) !== previousKind
+        ? { kind: "changed-kind", description: `names ${path}, whose tracked ${previousKind} target was removed or changed kind` }
+        : repositoryReferenceReason(claim, path, candidate.holdings);
+      if (reason === undefined) continue;
+      const location = claim.exactLine ? `${document}:${String(claim.line)}` : `${document}: prose starting at line ${String(claim.line)}`;
+      findings.push({ key: `${document}: ${claim.spelling}`, where: `${location}: ${claim.spelling} ${reason.description}`,
+        document, line: claim.line, exactLine: claim.exactLine, kind: reason.kind });
+    }
+  }
+  return Object.freeze(findings);
+}
 
 // ── The derived architecture judge (scripts/tooling/s1-verification.ts) ──
 // Every module of the census is judged by its decision or its folder's

@@ -35,10 +35,10 @@ import { z } from "zod";
 import { atomicWriteFile } from "../filesystem/atomic-write.ts";
 import { HarnessError, InputError } from "../kernel/errors.ts";
 import { deepFreeze, sha256 } from "../kernel/integrity.ts";
-import { schemaId } from "../kernel/product-identity.ts";
+import { schemaId, STATE_DIRECTORY_NAME } from "../kernel/product-identity.ts";
 import { ROOT_POLICY } from "../kernel/root-policy.ts";
 import { flaggedIndexEntries, ownedFiles, revisionFileText, type FlaggedIndexEntry } from "../git/repository-ownership.ts";
-import { extractMarkdown } from "../../../shared/markdown.ts";
+import { extractMarkdown, parseProse, type InlineNode, type MdBlock } from "../../../shared/markdown.ts";
 import { safePercentDecode } from "../privacy/data-policy.ts";
 import { recordedEvidence, recordedUnder } from "./evidence-store.ts";
 
@@ -282,6 +282,122 @@ export type LinkHoldings = Readonly<{
   recorded: (path: string) => boolean;
 }>;
 
+/** Repository facts used by literal prose references; symbol analysis belongs to the caller's instrument. */
+export type ReferenceHoldings = LinkHoldings & Readonly<{
+  kind: (path: string) => "file" | "directory" | undefined;
+  packageDirectory: (document: string) => string;
+  /** Undefined means the existing source instrument cannot judge this form. */
+  symbolExists: (path: string, symbol: string) => boolean | undefined;
+}>;
+
+/** A literal claim, before any tree is consulted. Plain prose is recognized only with an explicit ::symbol. */
+export type RepositoryReference = Readonly<{
+  spelling: string;
+  target: string;
+  symbol?: string;
+  kind: "link" | "literal";
+  line: number;
+  exactLine: boolean;
+}>;
+
+/** Structured failure facts let a public gate omit raw source spellings without reparsing a message. */
+export type RepositoryReferenceFailure = Readonly<{
+  kind: "missing-path" | "changed-kind" | "missing-symbol" | "unjudged-symbol";
+  description: string;
+}>;
+
+const REFERENCE_PLACEHOLDER = /[<>*…~$\s]|^https?:/u;
+const repositoryPath = (base: string, target: string): string => posix.normalize(posix.join(base, target)).replace(/\/$/u, "").replace(/^\.$/u, "");
+
+/** Plain text from the existing Markdown AST; code blocks and inline examples remain literal. */
+function plainMarkdownText(blocks: readonly MdBlock[]): readonly string[] {
+  const text: string[] = [];
+  const inline = (nodes: readonly InlineNode[]): void => {
+    for (const node of nodes) {
+      if (node.type === "text") text.push(node.text);
+      else if (node.type !== "code") inline(node.children);
+    }
+  };
+  const visit = (nodes: readonly MdBlock[]): void => {
+    for (const block of nodes) {
+      switch (block.type) {
+        case "paragraph": case "heading": inline(block.children); break;
+        case "blockquote": visit(block.children); break;
+        case "list": for (const item of block.items) { inline(item.children); visit(item.subBlocks); } break;
+        case "table": for (const row of [block.header, ...block.rows]) for (const cell of row) inline(cell); break;
+        case "code": case "hr": break;
+        default: {
+          const unsupported: never = block;
+          throw new InputError(`unsupported Markdown block: ${String(unsupported)}`, "reference_markdown_unsupported");
+        }
+      }
+    }
+  };
+  visit(blocks);
+  return text;
+}
+
+/**
+ * The same owned-tree path judgement for Markdown and lexical comments.
+ * Inline repository paths and path::symbol references are checked; plain
+ * path::symbol references use the Markdown AST, never source strings or
+ * fenced examples. Commands are outside this literal-reference grammar.
+ */
+export function repositoryReferenceClaims(text: string, lineOffset = 0): readonly RepositoryReference[] {
+  const claims: RepositoryReference[] = [];
+  const parsed = extractMarkdown(text);
+  for (const link of parsed.links) {
+    const target = link.target.split("#")[0]!;
+    if (target.length === 0 || /^[a-z][a-z0-9+.-]*:/iu.test(target)) continue;
+    claims.push({ spelling: link.target, target, kind: "link", line: lineOffset + link.line, exactLine: true });
+  }
+  const literal = (span: string, line: number | undefined): void => {
+    const qualified = span.split("::");
+    const path = qualified[0]!;
+    if (REFERENCE_PLACEHOLDER.test(path) || !path.includes("/")) return;
+    const first = path.split("/")[0]!;
+    if (first === STATE_DIRECTORY_NAME || path.startsWith("/") || /^[a-z][a-z0-9+.-]*:/iu.test(path)) return;
+    if (/^@[^/@]+\/[^/@]+@[^/]+$/u.test(path)) return;
+    const target = path.split("#")[0]!.replace(/:\d+(?:(?:,|[-–])\d+)*(?::\d+)?$/u, "");
+    if (target.length === 0 || qualified.length > 2) return;
+    const symbol = qualified[1];
+    if (symbol !== undefined && !/^[\p{ID_Start}_$][\p{ID_Continue}$]*$/u.test(symbol)) return;
+    claims.push({ spelling: span, target, ...(symbol === undefined ? {} : { symbol }), kind: "literal", line: lineOffset + (line ?? 1), exactLine: line !== undefined });
+  };
+  for (const span of parsed.codeSpans) literal(span.text.replace(/\s+/gu, " ").trim(), span.line);
+  for (const prose of plainMarkdownText(parseProse(text))) {
+    for (const match of prose.matchAll(/[^\s`<>"'()\[\]{},;]+::[^\s`<>"'()\[\]{},;]+/gu)) literal(match[0].replace(/[.,;!?:]+$/u, ""), undefined);
+  }
+  return deepFreeze(claims);
+}
+
+/** Resolve once in a fixed tree. An existing package-local target wins over a root homonym. */
+export function repositoryReferenceTarget(document: string, claim: RepositoryReference, holdings: ReferenceHoldings): string | undefined {
+  if (claim.kind === "link") {
+    const path = claim.target.startsWith("/") ? claim.target.slice(1) : repositoryPath(posix.dirname(document), claim.target);
+    return holdings.holds(path) || !path.includes("%") ? path : repositoryPath("", safePercentDecode(path));
+  }
+  if (claim.target.startsWith("./") || claim.target.startsWith("../")) return repositoryPath(posix.dirname(document), claim.target);
+  const directory = holdings.packageDirectory(document);
+  const candidates = directory !== "" && claim.target.startsWith(`${directory}/`) ? [repositoryPath("", claim.target)]
+    : [...new Set([repositoryPath(directory, claim.target), repositoryPath("", claim.target)])];
+  const namespace = claim.target.split("/")[0]!;
+  return candidates.find((path) => holdings.holds(path)) ?? candidates.find((path) => holdings.holds(posix.dirname(path)) ||
+    holdings.kind(path === repositoryPath("", claim.target) ? namespace : repositoryPath(directory, namespace)) === "directory") ??
+    (claim.symbol === undefined ? undefined : candidates[0]);
+}
+
+/** A fixed path's current meaning. A symbol form outside the source instrument stays explicitly unjudged. */
+export function repositoryReferenceReason(claim: RepositoryReference, path: string, holdings: ReferenceHoldings): RepositoryReferenceFailure | undefined {
+  if (!holdings.holds(path)) return { kind: "missing-path", description: `names ${path}, a path git does not hold` };
+  if (claim.target.endsWith("/") && holdings.kind(path) !== "directory") return { kind: "changed-kind", description: `names ${path}/, which is no longer a directory` };
+  if (claim.symbol === undefined) return undefined;
+  const exists = holdings.symbolExists(path, claim.symbol);
+  return exists === true ? undefined : exists === false
+    ? { kind: "missing-symbol", description: `names ${claim.symbol}, which ${path} does not declare or export` }
+    : { kind: "unjudged-symbol", description: `cannot judge the source symbol ${claim.symbol} in ${path}` };
+}
+
 /**
  * Why the link `target` written in the document at `document` (both
  * repository-relative) names nothing, or `undefined` when it resolves. A
@@ -306,19 +422,33 @@ export function deadLinkReason(document: string, target: string, holdings: LinkH
     : `${target} names ${resolved}, which the tree does not hold`;
 }
 
+/** Path and package identities from one tree's complete population, shared by working and native readers. */
+export function repositoryReferenceHoldings(paths: readonly string[], symbolExists: ReferenceHoldings["symbolExists"]): ReferenceHoldings {
+  const files = new Set(paths);
+  const folders = new Set<string>();
+  for (const file of paths) {
+    const parts = file.split("/");
+    for (let depth = 1; depth < parts.length; depth += 1) folders.add(parts.slice(0, depth).join("/"));
+  }
+  const packageDirectories = paths.filter((path) => posix.basename(path) === "package.json")
+    .map((path) => posix.dirname(path)).filter((path) => path !== ".").sort((left, right) => right.length - left.length);
+  return deepFreeze({
+    holds: (path: string) => files.has(path) || folders.has(path),
+    kind: (path: string) => files.has(path) ? "file" : folders.has(path) ? "directory" : undefined,
+    recorded: () => false,
+    packageDirectory: (document: string): string => packageDirectories.find((directory) => document.startsWith(`${directory}/`)) ?? "",
+    symbolExists,
+  });
+}
+
 /** The holdings of the repository at `top`: what it owns (tracked, or untracked and not ignored) and what its manifests record. */
 function repositoryLinkHoldings(top: string): LinkHoldings & Readonly<{ documents: readonly string[] }> {
   const owned = ownedFiles(top);
   if (owned === undefined) throw new InputError(`not inside a git working tree: ${top}`, "record_links_repository_missing");
-  const files = new Set(owned);
-  const folders = new Set<string>();
-  for (const file of owned) {
-    const parts = file.split("/");
-    for (let depth = 1; depth < parts.length; depth += 1) folders.add(parts.slice(0, depth).join("/"));
-  }
+  const paths = repositoryReferenceHoldings(owned, () => undefined);
   const recorded = recordedEvidence(top);
   return deepFreeze({
-    holds: (path: string) => files.has(path) || folders.has(path),
+    holds: paths.holds,
     recorded: (path: string) => recordedUnder(recorded, path).length > 0,
     // The documents ON THE DISK: a working copy that carries part of the tree (the generators' copies keep the whole
     // index) has nothing to read for the rest; the links still resolve against everything the repository owns.

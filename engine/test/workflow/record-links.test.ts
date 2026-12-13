@@ -15,13 +15,19 @@ import { fileURLToPath } from "node:url";
 
 import { sha256 } from "../../src/kernel/integrity.ts";
 import { ROOT_POLICY } from "../../src/kernel/root-policy.ts";
+import { STATE_DIRECTORY_NAME, statePath } from "../../src/kernel/product-identity.ts";
 import { EVIDENCE_MANIFEST_SCHEMA } from "../../src/workflow/evidence-store.ts";
-import { acceptFrozenRecords, deadLinkReason, deadMarkdownLinks, frozenRecordsMessage, syncFrozenRecords, type LinkHoldings } from "../../src/workflow/record-links.ts";
+import { acceptFrozenRecords, deadLinkReason, deadMarkdownLinks, frozenRecordsMessage, repositoryReferenceClaims, syncFrozenRecords, type LinkHoldings } from "../../src/workflow/record-links.ts";
 
 const ENGINE_ROOT_FOR_GUARD = fileURLToPath(new URL("../../", import.meta.url));
 import { createTempDir } from "../support/temp-dir.ts";
 import { createWorkingCopy } from "../../src/git/working-copy.ts";
 import { testGitIdentityEnvironment } from "../support/test-git-identity.ts";
+import { repositoryReferenceChanges } from "../../scripts/verification/ratchet-baselines.ts";
+import { commitTreeReader, workingTreeReader } from "../../src/git/tree-reader.ts";
+import { configuredGitRepository } from "../../src/git/worktree-port.ts";
+import { ARCHITECTURE_SOURCE_EXTENSIONS } from "../../src/shared/source-extensions.ts";
+import { sourceViewOf } from "../../scripts/verification/source-view.ts";
 
 const POLICY = ROOT_POLICY.workflow.evidenceStore;
 
@@ -33,6 +39,284 @@ function write(root: string, path: string, content: string): void {
   mkdirSync(dirname(join(root, path)), { recursive: true });
   writeFileSync(join(root, path), content);
 }
+
+function referenceScan(root: string) {
+  git(root, "commit", "-q", "-m", "reference base");
+  const base = commitTreeReader(configuredGitRepository({}, root), git(root, "rev-parse", "HEAD").trim());
+  return (_root: string) => repositoryReferenceChanges(base, workingTreeReader(root));
+}
+
+test("literal references exclude only the owned runtime state directory while Markdown links remain claims", () => {
+  const state = statePath("cache", "result.json");
+  const lookalike = `${STATE_DIRECTORY_NAME}-archive/result.json`;
+  const claims = repositoryReferenceClaims(`\`${state}\` \`${lookalike}\` [state link](${state})`);
+  assert.deepEqual(claims.map(({ kind, target }) => ({ kind, target })), [
+    { kind: "link", target: state },
+    { kind: "literal", target: lookalike },
+  ]);
+});
+
+test("the tree transition reference guard catches a moved target without changing its Markdown or source referrers", () => {
+  const root = realpathSync(createTempDir("reference-move-"));
+  git(root, "init", "-q");
+  write(root, "server/owner.ts", "export const owner = true;\n");
+  write(root, "server/consumer.ts", "/** Owner: `server/owner.ts`. */\nexport const literal = 'server/not-a-reference.ts';\n");
+  write(root, "docs/guide.md", "Owner: `server/owner.ts:1–3,5`.\n\n```text\n`server/literal-example.ts`\n```\n`server/<name>.ts` `https://example.invalid/file.ts`\n");
+  git(root, "add", "--", "server/owner.ts", "server/consumer.ts", "docs/guide.md");
+  const scan = referenceScan(root);
+  assert.deepEqual(scan(root), [], "valid references, string literals and fenced examples are near misses");
+  write(root, "server/domain/owner.ts", "export const owner = true;\n");
+  rmSync(join(root, "server/owner.ts"));
+  git(root, "add", "--", "server/owner.ts", "server/domain/owner.ts");
+  const stale = scan(root);
+  assert.equal(stale.length, 2, "a target-only move invalidates both unchanged referrers");
+  assert.ok(stale.some((finding) => finding.where.startsWith("docs/guide.md:1:")));
+  assert.ok(stale.some((finding) => finding.where.startsWith("server/consumer.ts:1:")));
+  write(root, "server/consumer.ts", "/** Owner: `server/domain/owner.ts`. */\nexport const literal = 'server/not-a-reference.ts';\n");
+  write(root, "docs/guide.md", "Owner: `server/domain/owner.ts`.\n");
+  assert.deepEqual(scan(root), [], "repairing the actual references clears the registered scan");
+});
+
+test("removing an entire target root cannot remove unchanged file and directory references from the reference population", () => {
+  for (const directory of ["service", "tools"]) {
+    const root = realpathSync(createTempDir("reference-whole-root-"));
+    git(root, "init", "-q");
+    write(root, `${directory}/owner.ts`, "export const owner = true;\n");
+    write(root, "client/consumer.ts", `/** Owner: \`${directory}/owner.ts\`; directory: \`${directory}/\`. */\nexport const consumer = true;\n`);
+    write(root, "docs/guide.md", `Owner: \`${directory}/owner.ts\`; directory: \`${directory}/\`.\n`);
+    git(root, "add", "--", `${directory}/owner.ts`, "client/consumer.ts", "docs/guide.md");
+    const scan = referenceScan(root);
+    assert.deepEqual(scan(root), []);
+    rmSync(join(root, directory), { recursive: true });
+    git(root, "add", "--", `${directory}/owner.ts`);
+    assert.equal(scan(root).length, 4, "an absent top-level target remains an explicit claim");
+  }
+});
+
+test("relative reference identity stays at the referrer's directory and does not borrow another package's target", () => {
+  const root = realpathSync(createTempDir("reference-relative-"));
+  git(root, "init", "-q");
+  write(root, "docs/owner.ts", "export const owner = true;\n");
+  write(root, "engine/docs/owner.ts", "export const owner = false;\n");
+  write(root, "engine/package.json", "{}\n");
+  write(root, "docs/guide.md", "Owner: `./owner.ts`.\n");
+  write(root, "client/use.ts", "/** Owner: `../docs/owner.ts`. */\n");
+  git(root, "add", "--", "docs", "engine", "client");
+  const scan = referenceScan(root);
+  assert.deepEqual(scan(root), []);
+  rmSync(join(root, "docs/owner.ts"));
+  git(root, "add", "--", "docs/owner.ts");
+  assert.equal(scan(root).length, 2, "the other package cannot satisfy either unchanged relative citation");
+});
+
+test("existing citations retain their base identity while an introduced citation resolves in the candidate package", () => {
+  const root = realpathSync(createTempDir("reference-homonym-"));
+  git(root, "init", "-q");
+  write(root, "engine/package.json", "{}\n");
+  write(root, "src/owner.ts", "export const owner = true;\n");
+  write(root, "engine/use.ts", "/** `src/owner.ts` */\n");
+  git(root, "add", "--", "engine", "src");
+  const scan = referenceScan(root);
+  rmSync(join(root, "src/owner.ts"));
+  write(root, "engine/src/owner.ts", "export const owner = false;\n");
+  write(root, "engine/new.ts", "/** `src/owner.ts` */\n");
+  const findings = scan(root);
+  assert.deepEqual(findings.map((finding) => finding.key), ["engine/use.ts: src/owner.ts"],
+    "only the surviving old citation is dangling; the introduced package-local citation is valid");
+});
+
+test("an ordinary file cannot satisfy an unchanged explicit directory citation", () => {
+  const root = realpathSync(createTempDir("reference-directory-kind-"));
+  git(root, "init", "-q");
+  write(root, "tools/build.ts", "export const build = true;\n");
+  write(root, "client/use.ts", "/** `tools/` */\n");
+  git(root, "add", "--", "tools", "client");
+  const scan = referenceScan(root);
+  rmSync(join(root, "tools"), { recursive: true });
+  write(root, "tools", "not a directory\n");
+  assert.equal(scan(root).length, 1, "a target-only directory removal cannot borrow its replacement file");
+});
+
+test("a directory cannot satisfy a base-proven file citation, and new nested paths use their real namespace", () => {
+  const root = realpathSync(createTempDir("reference-file-kind-"));
+  git(root, "init", "-q");
+  write(root, "server/owner.ts", "export const owner = true;\n");
+  write(root, "client/use.ts", "/** `server/owner.ts` */\n");
+  git(root, "add", "--", "server", "client");
+  const scan = referenceScan(root);
+  rmSync(join(root, "server/owner.ts"));
+  write(root, "server/owner.ts/nested.ts", "export const nested = true;\n");
+  write(root, "client/new.ts", "/** `server/new/deep/missing.ts` */\n");
+  git(root, "add", "--", "server", "client/new.ts");
+  assert.equal(scan(root).length, 2, "both the removed file and introduced explicit repository claim are refused");
+});
+
+test("ambiguous historical prose is not a new baseline, but adding a duplicate explicit broken claim is new work", () => {
+  const root = realpathSync(createTempDir("reference-existing-debt-"));
+  git(root, "init", "-q");
+  write(root, "server/entry.ts", "export const entry = true;\n");
+  const prose = "/** `out/build.js` and `server/legacy.ts` */\n";
+  write(root, "client/use.ts", `${prose}export const value = 1;\n`);
+  git(root, "add", "--", "server", "client");
+  const scan = referenceScan(root);
+  write(root, "client/use.ts", `${prose}export const value = 2;\n`);
+  assert.deepEqual(scan(root), [], "an unrelated edit does not introduce historical or output-path prose");
+  write(root, "client/use.ts", `${prose}/** More: \`server/legacy.ts\` */\nexport const value = 2;\n`);
+  assert.equal(scan(root).length, 1, "new occurrences of an explicit broken repository claim are refused");
+});
+
+test("new symbol claims reuse binding-pattern semantics rather than property keys or string contents", () => {
+  const root = realpathSync(createTempDir("reference-binding-pattern-"));
+  git(root, "init", "-q");
+  write(root, "server/owner.ts", "export const {sourceKey: targetName} = {sourceKey: 1};\nconst normal = true;\nexport {normal as alias};\nconst text = 'notDeclared';\n");
+  git(root, "add", "--", "server");
+  const scan = referenceScan(root);
+  write(root, "client/use.ts", "/** `server/owner.ts::targetName` and server/owner.ts::alias:\n * `server/owner.ts::sourceKey` and `server/owner.ts::notDeclared`\n */\n");
+  const findings = scan(root);
+  assert.equal(findings.length, 2);
+  assert.ok(findings.some((finding) => finding.where.includes("sourceKey")));
+  assert.ok(findings.some((finding) => finding.where.includes("notDeclared")));
+});
+
+test("a docs-only native transition does not read or lex unchanged source blobs", () => {
+  const root = realpathSync(createTempDir("reference-docs-only-"));
+  git(root, "init", "-q");
+  write(root, "server/owner.ts", "export const owner = true;\n");
+  write(root, "docs/guide.md", "Introduction.\n");
+  git(root, "add", "--", "server", "docs");
+  git(root, "commit", "-q", "-m", "base");
+  const repository = configuredGitRepository({}, root);
+  const before = commitTreeReader(repository, git(root, "rev-parse", "HEAD").trim());
+  write(root, "docs/guide.md", "Owner: `server/owner.ts`.\n");
+  git(root, "add", "--", "docs/guide.md");
+  git(root, "commit", "-q", "-m", "docs only");
+  const after = commitTreeReader(repository, git(root, "rev-parse", "HEAD").trim());
+  const sourceReads: string[] = [];
+  const observe = (tree: typeof before) => ({ ...tree,
+    text: (path: string) => { if (path.endsWith(".ts")) sourceReads.push(path); return tree.text(path); },
+    prefetch: (paths: Iterable<string>) => { const selected = [...paths]; sourceReads.push(...selected.filter((path) => path.endsWith(".ts"))); tree.prefetch(selected); },
+  });
+  assert.deepEqual(repositoryReferenceChanges(observe(before), observe(after)), []);
+  assert.deepEqual(sourceReads, [], "native identities keep a docs-only change from becoming a whole source scan");
+});
+
+test("symbol-qualified references use the exact owned module's real declarations and exports", () => {
+  const root = realpathSync(createTempDir("reference-symbol-"));
+  git(root, "init", "-q");
+  write(root, "src/data/broker.ts", "export function fetchJson() {}\nexport const blockRefusalOf = true;\n");
+  write(root, "server/auth.ts", "const internal = true;\nexport {internal as DUMMY_PASSWORD_HASH};\nconst text = 'notDeclared'; // notDeclared\n");
+  write(root, "server/auth/auth.ts", "export function setAuthCookie() {}\n");
+  write(root, "server/use.ts", "/** `src/data/broker.ts::fetchJson` and `src/data/broker.ts::blockRefusalOf`.\n * See server/auth/auth.ts::setAuthCookie and server/auth.ts::DUMMY_PASSWORD_HASH.\n */\n");
+  write(root, "docs/guide.md", "Use `server/auth.ts::DUMMY_PASSWORD_HASH`.\n");
+  git(root, "add", "--", "src", "server", "docs");
+  const scan = referenceScan(root);
+  assert.deepEqual(scan(root), [], "the three measured auth and broker spellings are valid file-plus-symbol references");
+  write(root, "server/auth.ts", "const internal = true;\nexport {internal as RENAMED_HASH};\nconst text = 'DUMMY_PASSWORD_HASH'; // DUMMY_PASSWORD_HASH\n");
+  const stale = scan(root);
+  assert.deepEqual(stale.map((finding) => finding.key).toSorted(), [
+    "docs/guide.md: server/auth.ts::DUMMY_PASSWORD_HASH",
+    "server/use.ts: server/auth.ts::DUMMY_PASSWORD_HASH",
+  ], "only the two removed alias citations fail; all three actual auth and broker spellings remain valid");
+  assert.ok(stale.every((finding) => finding.where.includes("does not declare or export")));
+  write(root, "server/use.ts", "/** `src/data/broker.ts::notDeclared` */\n");
+  assert.ok(scan(root).some((finding) => finding.where.includes("notDeclared")), "another module or a string/comment cannot declare the symbol");
+});
+
+test("lexical comment references cover the shared executable population and template comments without reading source strings", () => {
+  const root = realpathSync(createTempDir("reference-population-"));
+  git(root, "init", "-q");
+  write(root, "server/owner.ts", "export const owner = true;\n");
+  for (const extension of ARCHITECTURE_SOURCE_EXTENSIONS) write(root, `client/example${extension}`, "/** `server/owner.ts` */\nconst literal = 'server/absent.ts';\n");
+  for (const extension of [".svelte", ".html", ".htm"]) write(root, `client/example${extension}`, "<!-- `server/owner.ts` -->\n<script>const literal = 'server/absent.ts';</script>\n");
+  git(root, "add", "--", "server", "client");
+  const scan = referenceScan(root);
+  assert.deepEqual(scan(root), []);
+  rmSync(join(root, "server/owner.ts"));
+  git(root, "add", "--", "server/owner.ts");
+  const stale = scan(root);
+  assert.equal(stale.length, ARCHITECTURE_SOURCE_EXTENSIONS.length + 3);
+  assert.equal(new Set(stale.map((finding) => finding.key.split(": ")[0])).size, stale.length);
+});
+
+test("lexed markup comment prose preserves its interior and line offsets without filtering its text", () => {
+  for (const [source, expected] of [
+    ["<!--server/owner.ts::owner-->", "server/owner.ts::owner"],
+    ["<!---->", ""],
+    ["<!-- -->", ""],
+    ["<!-- server/owner.ts::owner -->", "server/owner.ts::owner "],
+    ["<!--  server/owner.ts::owner -->", " server/owner.ts::owner "],
+    ["<!-- server/owner.ts::owner", "server/owner.ts::owner"],
+    ["<!-->", ">"],
+    ["<!--->", "->"],
+    ["<!-- body --!>", "body --!>"],
+    ["<!-- outer <!-- inner -->", "outer <!-- inner "],
+  ] as const) {
+    assert.deepEqual(sourceViewOf(source, "client/example.svelte").markdownProse(), [
+      { line: 1, text: expected, kind: "html-comment" },
+    ]);
+  }
+  assert.deepEqual(sourceViewOf("\n<!--\n`server/owner.ts::owner`\n-->\n", "client/example.html").markdownProse(), [
+    { line: 2, text: "\n`server/owner.ts::owner`\n", kind: "html-comment" },
+  ]);
+});
+
+test("decorated comment fences preserve examples while adjacent line fences cannot swallow a later statement's references", () => {
+  const root = realpathSync(createTempDir("reference-comment-fences-"));
+  git(root, "init", "-q");
+  write(root, "server/owner.ts", "export const owner = true;\n");
+  write(root, "client/block.ts", "/**\n * ```text\n * `missing/example.ts` missing/example.ts::example\n * ```\n * Owner: `server/owner.ts`.\n */\n");
+  write(root, "client/line.ts", "// ```text\n// missing/example.ts::example\n// ```\n// `server/owner.ts`\nconst boundary = true;\n// `missing/real.ts`\n");
+  git(root, "add", "--", "server", "client");
+  const scan = referenceScan(root);
+  write(root, "client/line.ts", "// ```text\n// missing/example.ts::example\n// ```\n// `server/owner.ts`\nconst boundary = true;\n// `../server/real.ts`\n");
+  const stale = scan(root);
+  assert.equal(stale.length, 1);
+  assert.ok(stale[0]!.where.startsWith("client/line.ts:6:"));
+  assert.ok(stale[0]!.where.includes("server/real.ts"));
+});
+
+test("adjacent comma and semicolon plain citations remain separate tracked claims", () => {
+  const root = realpathSync(createTempDir("reference-plain-separators-"));
+  git(root, "init", "-q");
+  write(root, "server/a.ts", "export class Foo {}\n");
+  write(root, "server/b.ts", "export class Bar {}\n");
+  write(root, "client/use.ts", "/** See server/a.ts::Foo,server/b.ts::Bar.\n * See server/a.ts::Foo;server/b.ts::Bar. */\n");
+  git(root, "add", "--", "server", "client");
+  const scan = referenceScan(root);
+  assert.deepEqual(scan(root), []);
+  rmSync(join(root, "server/a.ts"));
+  git(root, "add", "--", "server/a.ts");
+  assert.equal(scan(root).length, 2, "both unchanged real citations to the removed module survive punctuation");
+});
+
+test("module symbol citations include local default, named, namespace and type import bindings", () => {
+  const root = realpathSync(createTempDir("reference-import-bindings-"));
+  git(root, "init", "-q");
+  write(root, "server/dep.ts", "export default 1;\nexport const value = 1;\nexport type Kind = string;\n");
+  write(root, "server/owner.ts", "import defaultLocal, {value as namedLocal} from './dep.ts';\nimport * as namespaceLocal from './dep.ts';\nimport type {Kind as typeLocal} from './dep.ts';\n");
+  git(root, "add", "--", "server");
+  const scan = referenceScan(root);
+  write(root, "client/use.ts", "/** `server/owner.ts::defaultLocal` `server/owner.ts::namedLocal`\n * `server/owner.ts::namespaceLocal` `server/owner.ts::typeLocal` */\n");
+  assert.deepEqual(scan(root), [], "imports are actual bindings of the cited module");
+});
+
+test("a named default expression does not declare its internal name in the module", () => {
+  const root = realpathSync(createTempDir("reference-expression-bindings-"));
+  git(root, "init", "-q");
+  write(root, "server/function-expression.ts", "export default (function Hidden() { return 1; });\n");
+  write(root, "server/class-expression.ts", "export default (class HiddenClass {});\n");
+  write(root, "server/function-declaration.ts", "export default function Visible() {}\n");
+  write(root, "server/class-declaration.ts", "export default class VisibleClass {}\n");
+  git(root, "add", "--", "server");
+  const scan = referenceScan(root);
+  write(root, "client/use.ts", "/** `server/function-expression.ts::Hidden` `server/class-expression.ts::HiddenClass`\n * `server/function-declaration.ts::Visible` `server/class-declaration.ts::VisibleClass`\n * `server/function-expression.ts::default` `server/class-expression.ts::default` */\n");
+  const findings = scan(root);
+  assert.deepEqual(findings.map((finding) => finding.key).toSorted(), [
+    "client/use.ts: server/class-expression.ts::HiddenClass",
+    "client/use.ts: server/function-expression.ts::Hidden",
+  ], "only expression-private names are invalid; named declarations and default exports remain valid");
+  assert.ok(findings.every((finding) => finding.kind === "missing-symbol"));
+});
 
 test("deadLinkReason: the tree, a folder, an anchor, a scheme, a recorded path, a percent-encoded name — and a relative link into stored evidence", () => {
   const holdings: LinkHoldings = {
