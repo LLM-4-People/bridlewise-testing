@@ -9,7 +9,7 @@ permalink: /contribute/
 <section class="hero">
   <p class="eyebrow">Development floor <span class="dot" aria-hidden="true"></span> Contributor hub <span class="dot" aria-hidden="true"></span> AGPL-3.0</p>
   <h1>Build the harness.<br><span class="beam-text">Break it honestly.</span></h1>
-  <p class="lede">Bridlewise is built in the open, in one repository. Next to the product it carries the tests, prevention guards, benchmarks, decision records, and verification machinery. This page is where contributors start.</p>
+  <p class="lede">The development repository contains the harness source, tests, prevention guards, benchmarks, and decision records. Start here to report a bug or propose a change.</p>
   <div class="actions">
     <a class="button primary" href="{{ '/floor/help/' | relative_url }}">Find a way to help</a>
     <a class="button" href="{{ '/floor/roadmap/' | relative_url }}">Read the roadmap</a>
@@ -24,9 +24,7 @@ permalink: /contribute/
 
 <section class="section">
   <div class="section-head">
-    <p class="eyebrow">One repository</p>
-    <h2>The product and its floor live together.</h2>
-    <p class="section-lede">One repository, one site, one set of checks. The product is a projection of the same tree, never a second copy.</p>
+    <h2>Where to contribute and where to get a release</h2>
   </div>
   <div class="prose">
     <table>
@@ -34,9 +32,9 @@ permalink: /contribute/
         <tr><th>Part</th><th>What it is for</th><th>Start here</th></tr>
       </thead>
       <tbody>
-        <tr><td><strong><code>main</code></strong></td><td>The source: the product code, its tests, guards, benchmarks, decisions, and evidence records. Every change lands here through a pull request.</td><td><a href="{{ site.repository_url }}">Repository</a> · <a href="{{ '/floor/help/' | relative_url }}">How to help</a></td></tr>
-        <tr><td><strong><code>product</code></strong></td><td>The shipped tree, projected from <code>main</code> after each land. Releases are tagged on it.</td><td><a href="{{ site.repository_url }}/releases">Releases</a> · <a href="{{ '/quickstart/' | relative_url }}">Quickstart</a></td></tr>
-        <tr><td><strong>This site</strong></td><td>The product documentation and the floor pages, built from <code>docs/</code> on <code>main</code>. Each release keeps its own documentation.</td><td><a href="{{ '/' | relative_url }}">Product home</a> · <a href="{{ site.versions_url }}">Versions</a></td></tr>
+        <tr><td><strong>Development repository</strong></td><td>Propose changes to the harness and its tests against <code>main</code>.</td><td><a href="{{ site.repository_url }}">Development source</a> · <a href="{{ '/floor/help/' | relative_url }}">How to help</a></td></tr>
+        <tr><td><strong>Product repository</strong></td><td>Clone its <code>main</code> branch to run the developer preview, or download a tagged release.</td><td><a href="{{ site.product_repository_url }}">Product source</a> · <a href="{{ site.product_repository_url }}/releases">Releases</a></td></tr>
+        <tr><td><strong>Development site</strong></td><td>The guides and verification records built from <code>docs/</code> in the development repository.</td><td><a href="{{ '/reading-map/' | relative_url }}">Reading map</a> · <a href="{{ site.versions_url }}">Versions</a></td></tr>
       </tbody>
     </table>
   </div>
@@ -162,7 +160,7 @@ permalink: /contribute/
     <h2>Run the public gate before you change anything.</h2>
   </div>
   <div class="prose">
-    <pre><code>git clone {{ site.repository_url }}.git
+    <pre><code>git clone {{ site.repository_url }}.git bridlewise
 cd bridlewise
 npm ci
 npm --prefix engine ci
