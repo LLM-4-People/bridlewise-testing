@@ -39,6 +39,7 @@ import { DISPLAY_COMMIT_ID_LENGTH } from "../workflow-config.ts";
 import { configuredForge } from "../forge/configured-forge.ts";
 import { configuredProductForge, forgeRefusal, type ProductForge } from "../forge/publish/product.ts";
 import { listReleases } from "../forge/repository-reads.ts";
+import { repositoryIdentity } from "../forge/repository-identity.ts";
 
 const VERBS = deepFreeze(["records", "plan", "notes", "sbom", "assemble"] as const);
 type ReleaseVerb = typeof VERBS[number];
@@ -168,7 +169,8 @@ async function releaseVerb(root: string, request: ReleaseRequest, document?: Pro
   if (request.verb === "plan" || !plan.due) return answer(plan.due ? "promotion_release_due" : "promotion_release_not_due", describePlan(plan), plan);
   if (request.verb === "notes") {
     const out = request.values.get("--out")!;
-    const written = atomicWriteFile(out, renderReleaseNotes(context.repository, plan, settings, request.values.get("--repository")!));
+    const preview = context.document.forge === undefined ? undefined : repositoryIdentity(context.document.forge).preview;
+    const written = atomicWriteFile(out, renderReleaseNotes(context.repository, plan, settings, request.values.get("--repository")!, preview?.webUrl));
     if (!written.success) throw written.error;
     return answer("promotion_release_notes_written", `the notes of ${plan.tag} are in ${out}`, { plan, out });
   }

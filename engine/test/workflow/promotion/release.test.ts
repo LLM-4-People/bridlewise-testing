@@ -20,6 +20,8 @@ import { parseReleaseArguments, readReleaseRecords, releaseRecordsText, runRelea
 import { memoryCredential } from "../../../src/workflow/forge/credentials.ts";
 import { githubClient } from "../../../src/workflow/forge/github.ts";
 import { fakeGithub } from "../../forge/fake-github.ts";
+import { SETTINGS as FORGE_SETTINGS } from "../../forge/forge-settings.ts";
+import { productRenamedSettings, repositoryIdentity } from "../../../src/workflow/forge/repository-identity.ts";
 import { creditedName, creditedPeople, decisionChanges, landedPullRequests, renderReleaseNotes } from "../../../src/workflow/promotion/release-notes.ts";
 import { releaseSbom } from "../../../src/workflow/promotion/release-sbom.ts";
 import { planRelease, type ReleasePlan, type ReleaseRecord, type ReleaseSettings } from "../../../src/workflow/promotion/release-train.ts";
@@ -180,7 +182,7 @@ test("the notes: landed pull requests, decision records and credited names betwe
   assert.equal(renderReleaseNotes(fixture.repository, next, SETTINGS, "https://forge.example/owner/name"), notes, "the same plan gives the same notes");
 });
 
-test("a product seeded with earlier previews: their tags are previous releases, and the first projected release reads no records across them", () => {
+test("a product seeded with earlier previews: their tags are previous releases, and the first projected release reads no records across them", async () => {
   const fixture = promotionFixture("release-seeded");
   releaseTag(fixture, "v0.0.3-preview", fixture.tip(TARGET));
   fixture.commit(SOURCE, { "docs/decisions/D-91-older.md": "# Older\n" }, "An old change (#3)\n\nSigned-off-by: Old Author <old@example.invalid>");
@@ -191,8 +193,23 @@ test("a product seeded with earlier previews: their tags are previous releases, 
   assert.deepEqual([fresh.lastPublishedAt, fresh.hoursSincePrevious, fresh.reasons], [null, null, []], "no release record here (the previews' records stay in the archived repository): no tag's or commit's date is ever taken for one");
   const notes = renderReleaseNotes(fixture.repository, seeded, SETTINGS, "https://forge.example/owner/name");
   assert.match(notes, /first release projected from `main`/u);
-  assert.match(notes, /\[v0\.0\.3-preview\]\(https:\/\/forge\.example\/owner\/name\/releases\/tag\/v0\.0\.3-preview\), predates the projection/u);
+  assert.match(notes, /The previous release, `v0\.0\.3-preview`, predates the projection/u);
+  assert.ok(notes.includes(SETTINGS.priorReleasesUrl!), "the external archive remains available without assuming its URL layout");
   for (const absent of ["An old change", "Old Author", "## Landed", "## Decisions"]) assert.ok(!notes.includes(absent), `${absent}: no history is read across a seeded preview`);
+  const directory = createTempDir("release-preview-role-");
+  const records = join(directory, "releases.jsonl");
+  writeFileSync(records, "");
+  for (const forge of [FORGE_SETTINGS, productRenamedSettings(FORGE_SETTINGS)]) {
+    const identity = repositoryIdentity(forge);
+    const out = join(directory, identity.name + ".md");
+    const document = { ...fixture.document, forge, promotion: { ...fixture.document.promotion!, release: SETTINGS } };
+    const result = await runReleaseCli(fixture.root, ["notes", "--releases", records, "--repository", identity.webUrl, "--out", out], document);
+    assert.equal(result.result.result.code, "promotion_release_notes_written");
+    const rendered = readFileSync(out, "utf8");
+    assert.ok(rendered.includes(`[v0.0.3-preview](${identity.preview!.webUrl}/releases/tag/v0.0.3-preview)`));
+    assert.ok(rendered.includes(`gh release verify v0.1.0 --repo ${identity.fullName}`));
+    assert.ok(rendered.includes(SETTINGS.priorReleasesUrl!), "an explicitly configured archive index remains independent of the tagged release");
+  }
   project(fixture, { "package.json": manifest(fixture, "0.0.2") });
   refusedWith("promotion_release_version_invalid", () => plan(fixture));
 });

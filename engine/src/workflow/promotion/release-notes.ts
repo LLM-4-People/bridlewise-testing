@@ -102,9 +102,10 @@ export function creditedPeople(repository: GitRepository, from: string | null, t
  * The release's notes (Markdown) for `plan`, in the repository whose web
  * address is `repositoryUrl` (`<forge>/<owner>/<name>`, as the forge names
  * it: the release job passes `$GITHUB_SERVER_URL/$GITHUB_REPOSITORY`, so no
- * host is spelled here and a rename changes nothing in code).
+ * host is spelled here and a rename changes nothing in code). A tag seeded
+ * from the preview repository links to its original release there.
  */
-export function renderReleaseNotes(repository: GitRepository, plan: ReleasePlan, settings: ReleaseSettings, repositoryUrl: string): string {
+export function renderReleaseNotes(repository: GitRepository, plan: ReleasePlan, settings: ReleaseSettings, repositoryUrl: string, previewRepositoryUrl?: string): string {
   const from = plan.previous?.source ?? null;
   const to = plan.product.source;
   // The door validated the address (<forge>/<owner>/<name>, no trailing slash).
@@ -120,7 +121,11 @@ export function renderReleaseNotes(repository: GitRepository, plan: ReleasePlan,
     // No earlier release, or one from before the product was a projection of
     // main (a seeded preview): there is no source range to read records from.
     lines.push("This is the first release projected from `main`.");
-    if (plan.previous !== null) lines.push(`The previous release, [${plan.previous.tag}](${url}/releases/tag/${plan.previous.tag}), predates the projection.`);
+    if (plan.previous !== null) {
+      const tag = plan.previous.tag;
+      const previous = previewRepositoryUrl === undefined ? `\`${tag}\`` : `[${tag}](${previewRepositoryUrl}/releases/tag/${tag})`;
+      lines.push(`The previous release, ${previous}, predates the projection.`);
+    }
     if (settings.priorReleasesUrl !== null) lines.push(`The earlier previews are kept at ${settings.priorReleasesUrl}.`);
     lines.push("");
   } else {
