@@ -3,7 +3,6 @@ layout: default
 page_class: floor
 title: "How to help"
 description: "Contribution lanes for the Bridlewise development floor: reproduce a bug, add prevention, improve the test floor, extend the harness, or review a change."
-permalink: /floor/help/
 ---
 
 # How to help
@@ -19,17 +18,17 @@ The development floor is where Bridlewise is tested, challenged, and made reprod
 | Lane | Good for | First step |
 |---|---|---|
 | **Reproduce** | Turning a report into a failing test | Find an issue labeled [`needs-evidence`]({{ site.repository_url }}/issues?q=is%3Aissue+is%3Aopen+label%3Aneeds-evidence) |
-| **Prevent** | Adding a guard that would have caught the failure | Read the [testing guide]({{ '/testing/' | relative_url }}) and pick a [`testing`]({{ site.repository_url }}/issues?q=is%3Aissue+is%3Aopen+label%3Atesting) issue |
-| **Make it reproducible** | Sharding, fixtures, corpus manifests, performance reports | Start with [M1 on the roadmap]({{ '/floor/roadmap/' | relative_url }}) |
-| **Extend** | Tools, blocks, providers, MCP, quality packs, embedding | Read [Building on the harness]({{ '/extending/' | relative_url }}) |
+| **Prevent** | Adding a guard that would have caught the failure | Read the [testing guide](../testing.md) and pick a [`testing`]({{ site.repository_url }}/issues?q=is%3Aissue+is%3Aopen+label%3Atesting) issue |
+| **Make it reproducible** | Sharding, fixtures, corpus manifests, performance reports | Start with [M1 on the roadmap](roadmap.md) |
+| **Extend** | Tools, blocks, providers, MCP, quality packs, embedding | Read [Building on the harness](../extending.md) |
 | **Document** | Making examples match the command output | Pick a [`documentation`]({{ site.repository_url }}/issues?q=is%3Aissue+is%3Aopen+label%3Adocumentation) issue |
 | **Review** | Reading for the failure mode, not the happy path | Use the [reviewer role's checklist](../process/ROLES.md#reviewer) |
 
-New here? The [`good first issue`]({{ site.repository_url }}/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) label is the shortest path. If an issue is unclear, ask for the missing evidence before writing code.
+New here? Start with the [`good first issue`]({{ site.repository_url }}/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) filter. Read the issue's current comments and linked pull requests before choosing it; a label does not mean the work is unclaimed. If a filter is empty, a docs example you can demonstrate is wrong is also a useful starting point. Use the [Docs fix issue form]({{ site.repository_url }}/issues/new?template=docs.yml) to describe the page and correction. If an issue is unclear, ask for the missing evidence before writing code.
 
 ## The first hour
 
-The setup commands and the fresh-clone gate live in [CONTRIBUTING](../../CONTRIBUTING.md#setup); run them before your first change. That is the public gate, and it works on a fresh clone without the external corpus. If it fails, capture the exact command and the first typed error; do not disable the gate to get past it.
+Follow [Your first contribution](../../CONTRIBUTING.md#your-first-contribution) for the fork, branch, setup, local checks and pull request. [Setup](../../CONTRIBUTING.md#setup) owns the commands for a fresh clone without the external corpus. If a check fails, capture the exact command and the first typed error; do not disable the gate to get past it.
 
 The full suite has named prerequisites. The [testing guide](../testing.md) owns them and the full-run bar.
 
@@ -53,20 +52,21 @@ A guard is not just a new assertion: the [evidence rules](../process/AGENTS.md#e
 
 The floor is throughput-bound and fixture-bound. Useful work includes:
 
-- Sharding the full suite and merging the results into one receipt.
 - A corpus manifest or sanitized subset with a pinned fetch step.
-- A reproducible performance profile with an idle-host contract.
+- A reproducible performance profile under the configured run caps, with each budget breach retained in the [same judgement as the checks](../decisions/UR-24-BUDGETS-a-budget-breach-joins-the-one-judgement.md).
 - Splitting a slow file without changing what it proves.
-- Verifying the supported shard manifest and running the shard workflow on a named runner class.
+- Verifying the existing supported shard manifest, shard workflow and merged receipt for a named commit and runner class.
 - Repairing a missing fixture or an explicit, named exclusion.
 
-The goal is not a smaller test count. The goal is a complete, reproducible run that finishes sooner.
+Retain the original result and fix a demonstrated cause before a changed run qualifies. The [no-rerun-forgiveness decision](../decisions/UD-AUDIT-NO-FORGIVENESS-no-rerun-forgiveness-no-ambient-allowance.md) owns that evidence rule.
+
+The goal is a complete, reproducible run that finishes sooner while preserving what every check proves.
 
 ### An extension
 
 Tools, blocks, providers, MCP servers, quality checks, and embeddings are contracts. Add the declaration and the behavior together. Keep the refusal path typed and visible. Add a test for the configured path, the unconfigured path, and the malformed input.
 
-Read [Building on the harness]({{ '/extending/' | relative_url }}) first. If the extension point does not exist, open a design issue before building a parallel mechanism.
+Read [Building on the harness](../extending.md) first. If the extension point does not exist, open a design issue before building a parallel mechanism.
 
 ### A documentation change
 

@@ -21,8 +21,13 @@ same.
 
 ## Workspaces
 
-A writer works in a workspace (`npm run ws -- create …`), which lands on
-GitHub only. GitHub is the one repository host. A workspace's target must be a branch
+For a contribution from your own fork, [CONTRIBUTING](../../CONTRIBUTING.md#your-first-contribution)
+owns the branch, setup, checks and pull request steps. That route does not
+require the project's configured GitHub App.
+
+The managed workspace CLI (`npm run ws -- create …`) uses the configured
+GitHub App when publishing a pull request. GitHub is the one repository host.
+A managed workspace's target must be a branch
 whose upstream is the GitHub trunk, `main` of the configured trunk
 repository (`workspaceIsolation.landTargets`). A target that tracks another
 host's branch is refused at create (`workspace_forge_remote_unknown`), and

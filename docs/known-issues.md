@@ -16,13 +16,13 @@ This is a gap register, not a roadmap promise. Every item below is known, stated
 | [Pre-admission](#1-pre-admission) | The readiness receipt says no; interactive capabilities are denied by the root policy | Open, by design for the preview |
 | [No security audit](#2-no-security-audit) | No independent assurance; unknown vulnerabilities may remain | Open |
 | [Full corpus not published](#3-full-corpus-not-published) | The complete engine suite is not reproducible from a fresh clone | By design for now |
-| [Dependency alerts can return](#4-dependency-alerts-can-return) | New advisories can reopen the queue at any time | Closed for the current lockfiles |
+| [Dependency alerts can return](#4-dependency-alerts-can-return) | New advisories can reopen the queue at any time | Review the current lockfiles |
 | [CodeQL findings](#5-codeql-findings) | Static-analysis findings need review; test-only and false positives must not hide a real one | Closed for the current analysis |
 | [Linux-only confinement](#6-linux-only-confinement) | No OS-level filesystem boundary on macOS or Windows | By design |
 | [Provider coverage](#7-provider-coverage) | Only OpenAI-style protocols are verified; native Anthropic and Gemini adapters are not | Partial |
 | [No signed releases](#8-no-signed-releases) | Checksums and provenance help, but no OS-signed installer or independent audit | Partial |
 | [Social preview is manual](#9-social-preview-is-manual) | The repository card can drift from the current UI | Partial |
-| [No hosted demo](#10-no-hosted-demo) | Evaluation requires a clone, Node 24, and a provider | By design |
+| [Try the examples online and run your own project in a workspace](#10-try-the-examples-online-and-run-your-own-project-in-a-workspace) | The browser examples use an illustrative run record and simulated tool calls | Workspace required for your own project |
 
 ## 1. Pre-admission
 
@@ -68,7 +68,7 @@ Read the capability decisions, not just the boolean. Use a disposable copy. Trea
 
 **Mitigation.** Re-run `npm audit` and `npm --prefix engine audit` after installing. Inspect the [Dependabot queue]({{ site.repository_url }}/security). Do not deploy the preview. If you build on it, update and test the dependency yourself, and record what you changed.
 
-**Status:** Closed for the current lockfiles. The Dependabot queue reported **0 open alerts**, and every audit tree reports 0 vulnerabilities. New advisories can reopen the queue; this is not a permanent clean bill.
+**Status:** The October audit recorded zero findings for that snapshot. The [dependency triage issue]({{ site.repository_url }}/issues/937) tracks current lockfiles and outstanding work.
 
 ## 5. CodeQL findings
 
@@ -120,28 +120,26 @@ Read the capability decisions, not just the boolean. Use a disposable copy. Trea
 
 **Status:** Partial. The asset exists; the update path is manual.
 
-## 10. No hosted demo
+<a id="10-no-hosted-demo"></a>
 
-**What it is.** There is no hosted demo, SaaS account, cloud execution, or one-click trial. Running Bridlewise requires a clone, Node `>=24.18 <25`, both dependency installs, and a model provider you configure.
+## 10. Try the examples online and run your own project in a workspace
 
-**Impact.** Evaluation has friction. A visitor cannot click a link and see a live run against a real repository. The [interactive run]({{ '/run/' | relative_url }}) and [policy lab]({{ '/policy-lab/' | relative_url }}) are illustrations, not a hosted harness.
+Open the [interactive run]({{ '/run/' | relative_url }}), step through Run 0001, and select **Follow evidence** to inspect the evidence behind a decision in the example.
 
-**Mitigation.** Follow the [Quickstart]({{ '/quickstart/' | relative_url }}), use a disposable project, and try fixture mode to exercise the interface without a live model call. The snapshot includes a [devcontainer for a disposable workspace]({{ '/codespaces/' | relative_url }}); it is not a hosted service and does not replace the security boundary.
+In the [policy lab]({{ '/policy-lab/' | relative_url }}), simulate `read_file` or `edit_file` and see how the gate responds. Select **Copy receipt** to keep a copy of the simulated policy state. Both examples run in your browser without a model provider or access to your repository.
 
-**Status:** By design. A hosted demo would require a security model the preview does not have.
+To run Bridlewise on your own project, follow the [Quickstart]({{ '/quickstart/' | relative_url }}) with a disposable checkout. The [devcontainer guide]({{ '/codespaces/' | relative_url }}) describes the workspace setup. Fixture mode exercises the interface offline. A live model run requires a configured provider.
 
 ## Tracked work
 
-The public queue is part of the record. These issues are scoped, labeled, and open for contribution:
+- [Document every typed refusal with a reproduction]({{ site.repository_url }}/issues/933). The catalog should connect each code to its trigger, remedy and a reproducible example.
+- [Check heading anchors in the preview’s docs gate]({{ site.preview_repository_url }}/issues/11). The development checker already validates heading fragments. The preview still skips them.
+- [Exercise a second provider through the Chat Completions adapter]({{ site.repository_url }}/issues/936). The existing stream fixtures cover text and tool calls. The issue also asks for adapter-level failure behavior and contributor documentation.
+- [Triage dependency alerts and record each disposition]({{ site.repository_url }}/issues/937). Record production and development findings against the affected lockfile and verify each update.
+- [Restore or explicitly refuse the missing inventory-test-run fixture]({{ site.repository_url }}/issues/9).
+- [Give the development docs link checker a failure fixture]({{ site.repository_url }}/issues/10). This issue tracks the command’s exit status and the location it reports.
 
-- [Document every typed refusal with a reproduction]({{ site.repository_url }}/issues/10) — the refusal surface needs a single table.
-- [Add anchor and external-link checks to the docs gate]({{ site.repository_url }}/issues/11) — the current checker resolves files, not headings.
-- [Add a Chat Completions conformance fixture]({{ site.repository_url }}/issues/12) — provider coverage is narrow.
-- [Triage the dependency alerts and record each disposition]({{ site.repository_url }}/issues/13) — audited trees are clean; the queue needs a durable account.
-- [Restore or explicitly refuse the missing inventory-test-run fixture]({{ site.repository_url }}/issues/9) — a public test should not fail with `ERR_MODULE_NOT_FOUND`.
-- [Give the docs link checker a failure fixture]({{ site.repository_url }}/issues/10) — a gate that has never failed is not evidence.
-
-An issue is a finding with an owner-shaped next step, not a promise. The [milestone]({{ site.repository_url }}/milestone/1) is `v0.0.3-preview`.
+The historical preview issues belong to the [v0.0.2-preview milestone]({{ site.preview_repository_url }}/milestone/1).
 
 ## What is not on this list
 
