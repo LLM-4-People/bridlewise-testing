@@ -85,7 +85,8 @@ hr {
   padding-inline: var(--page-gutter);
 }
 
-.sr-only {
+.sr-only,
+.reading-rows > thead {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -807,6 +808,50 @@ tbody tr:last-child td {
 
 td code {
   white-space: nowrap;
+}
+
+/* Keep columns while their contents fit. The reading layout uses the table's own headings. */
+.doc table td code {
+  white-space: normal;
+}
+
+.reading-rows tbody,
+.reading-rows tbody tr,
+.reading-rows td {
+  display: block;
+}
+
+.reading-rows tbody tr {
+  padding-block: var(--sp-3);
+  border-bottom: var(--hairline-w) solid var(--line-2);
+}
+
+.doc .reading-rows td {
+  padding: var(--sp-1) 0;
+  border: 0;
+  overflow-wrap: anywhere;
+}
+
+.reading-rows td:not([data-reading-label=""])::before {
+  content: attr(data-reading-label) / "";
+  margin-inline-end: var(--sp-3);
+  color: var(--ink-2);
+  font-size: var(--f-micro-size);
+  font-weight: var(--f-micro-weight);
+}
+
+.doc .language-bash pre {
+  overflow-wrap: anywhere;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  white-space: pre-wrap;
+}
+
+.doc .language-bash pre > .copy-code {
+  position: static;
+  order: -1;
+  align-self: flex-end;
 }
 
 /* ── Callouts: a note, and a limit ──────────────────────────────────────── */
