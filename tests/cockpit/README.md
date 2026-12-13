@@ -92,6 +92,8 @@ The `tests/cockpit/` folder of the development surface.
 - `instruments-perf.test.ts` — @vitest-environment node.
 - `instruments-registry-truth.test.ts` — @vitest-environment node.
 - `instruments-room.test.ts` — @vitest-environment jsdom.
+- `improvement-suggestions.test.ts` — on-demand suggestions, honest empty and failure states, and discarded late responses.
+- `improvement-suggestions.spec.ts` — real recorded metrics through authenticated Instruments on desktop and phone. Prepare the frozen source with `node engine/src/cli.ts harness slot run -- npm run build`, then run `npm run test:e2e -- --config playwright.suggestions.config.ts`; the latter owns fresh read-only preview/API servers. Rebuild after source edits; generators run before the checkout is marked under test.
 - `instruments-size-owner.test.ts` — @vitest-environment jsdom.
 - `interrupted-turn-face.test.ts` — @vitest-environment jsdom.
 - `lens-callout.test.ts` — @vitest-environment jsdom.

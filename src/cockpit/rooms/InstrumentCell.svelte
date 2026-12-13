@@ -54,6 +54,7 @@
     pastReason = null,
     onVerb,
     onPin,
+    detail,
   }: {
     signal: SignalEntry;
     sample: SignalSample | undefined;
@@ -76,6 +77,8 @@
     pastReason?: string | null;
     onVerb: (verb: InstrumentVerb) => void;
     onPin: () => void;
+    /** An optional read surface for this measured signal; never a module action. */
+    detail?: Readonly<{ label: string; controls: string; expanded: boolean; open: (trigger: HTMLButtonElement) => void }> | undefined;
   } = $props();
 
   // A withheld reading is an ABSENT reading: the value, the spark, the asOf
@@ -174,6 +177,18 @@
     {:else}
       <!-- no honest asOf exists; the readout already states the absence -->
       <span class="asof">—</span>
+    {/if}
+    {#if detail !== undefined}
+      <button
+        type="button"
+        class="verb"
+        data-verb-id="instruments.read-detail"
+        aria-controls={detail.controls}
+        aria-expanded={detail.expanded}
+        disabled={withheld}
+        title={withheld ? PAST_VIEW_ACT_REASON : undefined}
+        onclick={(event) => detail?.open(event.currentTarget)}
+      >{detail.label}</button>
     {/if}
     {#each verbs as verb (verb.kind + verb.label)}
       <span class="dot">·</span>

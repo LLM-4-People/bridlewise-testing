@@ -15,6 +15,7 @@ import { getMetricsSnapshot } from "../observability/metrics-bridge.ts";
 import { computeSelfImprovementSuggestions } from "../observability/self-improving.ts";
 import { requireUserContext } from "../auth/user-context.ts";
 import type { AsyncDbClient } from "../db/async-client.ts";
+import type { SelfImprovementSuggestions } from "../../shared/wire-types.ts";
 
 export function registerMetricsRoutes(router: Router, db: AsyncDbClient): void {
   router.get("/api/metrics", async (ctx) => {
@@ -31,6 +32,7 @@ export function registerMetricsRoutes(router: Router, db: AsyncDbClient): void {
   router.get("/api/metrics/self-improving", async (ctx) => {
     await requireUserContext(ctx, db);
     const suggestions = computeSelfImprovementSuggestions(getMetricsSnapshot());
-    sendJson(ctx.res, { suggestions, count: suggestions.length });
+    const response: SelfImprovementSuggestions = { suggestions, count: suggestions.length };
+    sendJson(ctx.res, response);
   });
 }

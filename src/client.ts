@@ -187,7 +187,7 @@ import {
 } from "./client-config";
 import { formatErrorMessage } from "./data/error-messages";
 import { clientWarn } from "./client-debug";
-import type { MessageView, MetricsSnapshotView, HistoryPageView, RecycledFile } from "../shared/wire-types";
+import type { MessageView, MetricsSnapshotView, HistoryPageView, RecycledFile, SelfImprovementSuggestions } from "../shared/wire-types";
 
 // Re-export the project/chat/auto-check types so the public API stays on
 // client.ts (components import types from here, not from state/).
@@ -1089,14 +1089,12 @@ export async function getMetrics(): Promise<MetricsSnapshot> {
 
 // ── Public API: Self-improving ──
 
-export type SelfImprovementSuggestionView = Readonly<{
-  severity: "high" | "medium" | "low";
-  area: string;
-  signal: string;
-  suggestion: string;
-  functionKey?: Readonly<{ module: string; function: string; scope: string }>;
-}>;
+export type { SelfImprovementSuggestion as SelfImprovementSuggestionView } from "../shared/wire-types";
 
+/** One explicit, bounded read. The broker owns authentication and its request timeout. */
+export async function getSelfImprovementSuggestions(): Promise<SelfImprovementSuggestions> {
+  return fetchJson<SelfImprovementSuggestions>("/metrics/self-improving");
+}
 
 // ── Public API: UI schema ──
 

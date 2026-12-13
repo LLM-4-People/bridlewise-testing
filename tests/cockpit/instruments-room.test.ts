@@ -28,6 +28,8 @@ import {
 } from "../../src/cockpit/rooms/instruments-feed.ts";
 import { setUiSchema, setUiSchemaValues, resetUiSchema } from "../../src/state/schema-store.ts";
 import { authState, initialAuth } from "../../src/state/auth.ts";
+import { plantHead, returnToLive } from "../../src/data/asof.ts";
+import { bindShellVisibility, setVisibleRoom } from "../../src/cockpit/shell/room-visibility.ts";
 import { persistGet } from "../../src/state/persistence.ts";
 import {
   ACTION_ARM_WINDOW_MS,
@@ -43,10 +45,12 @@ import type { UiSchema, UiSchemaValues } from "../../shared/ui-schema.ts";
 vi.mock("../../src/client.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../src/client.ts")>()),
   executeSchemaAction: vi.fn(async () => ({ refreshed: true })),
+  getSelfImprovementSuggestions: vi.fn(async () => ({ suggestions: [], count: 0 })),
 }));
 
-import { executeSchemaAction } from "../../src/client.ts";
+import { executeSchemaAction, getSelfImprovementSuggestions } from "../../src/client.ts";
 const executeActionMock = vi.mocked(executeSchemaAction);
+const suggestionsMock = vi.mocked(getSelfImprovementSuggestions);
 
 // ── a realistic slice of the real 110-signal registry ─────────────────────
 
@@ -175,6 +179,8 @@ beforeEach(() => {
   authState.set({ ...initialAuth, authenticated: true, isAdmin: true, username: "admin" });
   executeActionMock.mockReset();
   executeActionMock.mockResolvedValue({ refreshed: true });
+  suggestionsMock.mockReset();
+  suggestionsMock.mockResolvedValue({ suggestions: [], count: 0 });
   shell = makeShell();
   // Default: the channel answers nothing — the room must still open.
   setInstrumentsReader({ values: async () => undefined });
@@ -182,6 +188,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  returnToLive();
   resetInstrumentsFeed();
   resetUiSchema();
   vi.useRealTimers();
@@ -190,6 +197,79 @@ afterEach(() => {
 function open() {
   return render(InstrumentsRoom, { props: { shell } });
 }
+
+describe("self-improving suggestions — an explicit read from the existing cell", () => {
+  function includeSuggestionsSignal(): void {
+    setUiSchema({ ...SCHEMA, signals: [...SCHEMA.signals, {
+      id: "performance.selfImprovingSuggestions", module: "performance", name: "Self-improving suggestions",
+      description: "Suggestions from recorded performance measurements.", type: "gauge", unit: "count",
+    }] });
+  }
+
+  test("an absent count is still readable, Escape closes the detail and restores its opener", async () => {
+    includeSuggestionsSignal();
+    let dismiss: (() => void) | undefined;
+    const release = vi.fn();
+    shell = { ...shell, pushDismiss: (request) => { dismiss = request.dismiss; return release; } };
+    const view = open();
+    expect(suggestionsMock).not.toHaveBeenCalled();
+    const read = view.getByRole("button", { name: "Read suggestions" });
+    await fireEvent.click(read);
+    await waitFor(() => expect(view.getByText(/No suggestions in the current measurements/)).toBeTruthy());
+    expect(suggestionsMock).toHaveBeenCalledTimes(1);
+    expect(document.activeElement?.textContent).toBe("Self-improving suggestions");
+    expect(dismiss).toBeTypeOf("function");
+    dismiss?.();
+    await waitFor(() => expect(view.queryByRole("region", { name: "Self-improving suggestions" })).toBeNull());
+    expect(document.activeElement).toBe(read);
+    expect(release).toHaveBeenCalledOnce();
+  });
+
+  test("an account change removes the detail and discards its late answer", async () => {
+    includeSuggestionsSignal();
+    let complete!: (result: Awaited<ReturnType<typeof getSelfImprovementSuggestions>>) => void;
+    suggestionsMock.mockImplementationOnce(() => new Promise((resolve) => { complete = resolve; }));
+    const view = open();
+    await fireEvent.click(view.getByRole("button", { name: "Read suggestions" }));
+    authState.set({ ...initialAuth, authenticated: true, username: "another-reader" });
+    await waitFor(() => expect(view.queryByRole("region", { name: "Self-improving suggestions" })).toBeNull());
+    complete({ count: 1, suggestions: [{ severity: "high", area: "tool", signal: "old account measurement", suggestion: "old action" }] });
+    await Promise.resolve();
+    expect(view.queryByText("old account measurement")).toBeNull();
+    expect(suggestionsMock).toHaveBeenCalledOnce();
+  });
+
+  test("planting a past view discards the current detail and disables another live read", async () => {
+    includeSuggestionsSignal();
+    const view = open();
+    await fireEvent.click(view.getByRole("button", { name: "Read suggestions" }));
+    await waitFor(() => expect(view.getByText(/No suggestions in the current measurements/)).toBeTruthy());
+    plantHead(Date.now() - 1000);
+    await waitFor(() => expect(view.queryByRole("region", { name: "Self-improving suggestions" })).toBeNull());
+    expect(view.getByRole("button", { name: "Read suggestions" }).hasAttribute("disabled")).toBe(true);
+    expect(suggestionsMock).toHaveBeenCalledOnce();
+  });
+
+  test("hiding a kept-alive room invalidates an already scheduled focus restoration", async () => {
+    includeSuggestionsSignal();
+    const unbind = bindShellVisibility();
+    setVisibleRoom("instruments");
+    try {
+      const view = open();
+      const read = view.getByRole("button", { name: "Read suggestions" });
+      await fireEvent.click(read);
+      await waitFor(() => expect(view.getByText(/No suggestions in the current measurements/)).toBeTruthy());
+      const closing = fireEvent.click(view.getByRole("button", { name: "Close suggestions" }));
+      setVisibleRoom(null);
+      await closing;
+      expect(view.queryByRole("region", { name: "Self-improving suggestions" })).toBeNull();
+      expect(document.activeElement).not.toBe(read);
+      setVisibleRoom("instruments");
+      await Promise.resolve();
+      expect(suggestionsMock).toHaveBeenCalledOnce();
+    } finally { unbind(); }
+  });
+});
 
 // ── the grid ──────────────────────────────────────────────────────────────
 

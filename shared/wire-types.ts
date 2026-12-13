@@ -43,6 +43,25 @@
  * assertion. A NEW plain duplication is caught — deny-by-default.
  */
 
+// ── Self-improving metrics wire types ──
+
+export type SuggestionSeverity = "high" | "medium" | "low";
+
+/** Advisory analysis of the server's recorded calls, never an instruction to execute. */
+export type SelfImprovementSuggestion = Readonly<{
+  severity: SuggestionSeverity;
+  area: string;
+  signal: string;
+  suggestion: string;
+  functionKey?: Readonly<{ module: string; function: string; scope: string }>;
+}>;
+
+export type SelfImprovementSuggestions = Readonly<{
+  suggestions: readonly SelfImprovementSuggestion[];
+  /** Length of the returned, configuration-bounded list. */
+  count: number;
+}>;
+
 // ── Memory wire types ──
 
 /**
