@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
-import { link, mkdir, mkdtemp, open, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { access, link, mkdir, open, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
 
 import {
   assertSterileProcessSurface,
@@ -22,13 +21,8 @@ import {
   validateRelativePath,
   verifySyntheticExactScope,
 } from "./scope-guard.ts";
+import { createSyntheticFixtureDirectory } from "./synthetic-fixture.ts";
 import { prepareSyntheticManifest } from "./synthetic-manifest.ts";
-
-const cleanupRoots: string[] = [];
-
-after(async () => {
-  await Promise.all(cleanupRoots.map((path) => rm(path, { force: true, recursive: true })));
-});
 
 interface Fixture {
   readonly sandbox: string;
@@ -39,8 +33,7 @@ interface Fixture {
 }
 
 async function fixture(repetition: number, relativePaths = [`controls-${repetition}.json`]): Promise<Fixture> {
-  const sandbox = await mkdtemp(join(tmpdir(), `harness-sec001-synthetic-${repetition}-`));
-  cleanupRoots.push(sandbox);
+  const sandbox = createSyntheticFixtureDirectory();
   const root = join(sandbox, `admitted-${repetition}`);
   await mkdir(root);
   const fileIds: string[] = [];
@@ -88,6 +81,12 @@ async function rejectsCode(action: () => Promise<unknown>, expected: string): Pr
     return true;
   });
 }
+
+test("scope fixture admission refuses a forbidden home before creating it", async () => {
+  const forbidden = join(createSyntheticFixtureDirectory(), "scratch-parent");
+  assert.throws(() => createSyntheticFixtureDirectory(forbidden), /scope_forbidden_name/u);
+  await assert.rejects(access(forbidden), { code: "ENOENT" });
+});
 
 for (let repetition = 1; repetition <= 3; repetition += 1) {
   test(`exact allowlist verifies generated synthetic files, repetition ${repetition}`, async () => {
@@ -253,8 +252,7 @@ for (let repetition = 1; repetition <= 3; repetition += 1) {
   });
 
   test(`case ambiguity is denied, repetition ${repetition}`, async () => {
-    const sandbox = await mkdtemp(join(tmpdir(), `harness-sec001-synthetic-case-${repetition}-`));
-    cleanupRoots.push(sandbox);
+    const sandbox = createSyntheticFixtureDirectory();
     const root = join(sandbox, `admitted-case-${repetition}`);
     await mkdir(root);
     await writeFile(join(root, `Control-${repetition}.txt`), "generated-upper\n");
@@ -300,8 +298,7 @@ for (let repetition = 1; repetition <= 3; repetition += 1) {
   });
 
   test(`builder filesystem failures normalize without path leakage, repetition ${repetition}`, async () => {
-    const sandbox = await mkdtemp(join(tmpdir(), `harness-sec001-synthetic-builder-${repetition}-`));
-    cleanupRoots.push(sandbox);
+    const sandbox = createSyntheticFixtureDirectory();
     const missingRoot = join(sandbox, `missing-private-canary-${repetition}`);
     let caught: unknown;
     try {
@@ -341,8 +338,7 @@ for (let repetition = 1; repetition <= 3; repetition += 1) {
   });
 
   test(`root runner contains preflight failures in its receipt boundary, repetition ${repetition}`, async () => {
-    const sandbox = await mkdtemp(join(tmpdir(), `harness-sec001-synthetic-receipt-${repetition}-`));
-    cleanupRoots.push(sandbox);
+    const sandbox = createSyntheticFixtureDirectory();
     const receiptPath = join(sandbox, `receipt-${repetition}.json`);
     const receiptHandle = await open(receiptPath, "w+");
     try {

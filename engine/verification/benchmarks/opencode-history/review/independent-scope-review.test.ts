@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
-import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { after, test } from "node:test";
+import { test } from "node:test";
 
 const reviewDirectory = dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = resolve(reviewDirectory, "../../../..");
@@ -46,11 +45,7 @@ const syntheticManifest = await import("../synthetic-manifest.ts");
 const isolationPlan = await import("../isolation-plan.ts");
 const rootRunner = await import("../root-runner.ts");
 
-const cleanupDirectories: string[] = [];
-
-after(async () => {
-  await Promise.all(cleanupDirectories.map((path) => rm(path, { force: true, recursive: true })));
-});
+const { createSyntheticFixtureDirectory } = await import("../synthetic-fixture.ts");
 
 interface GeneratedFixture {
   readonly sandbox: string;
@@ -59,11 +54,8 @@ interface GeneratedFixture {
   readonly manifestJson: string;
 }
 
-async function generatedFixture(label: string): Promise<GeneratedFixture> {
-  // The run's temp root, never the live tree: a sandbox made and removed inside the repository changes the source tree
-  // under every other run's walk (measured: the inventory refused "source tree changed during discovery").
-  const sandbox = await mkdtemp(join(tmpdir(), `scope-review-${label}-`));
-  cleanupDirectories.push(sandbox);
+async function generatedFixture(): Promise<GeneratedFixture> {
+  const sandbox = createSyntheticFixtureDirectory();
   const root = join(sandbox, "admitted-root");
   await mkdir(join(root, "nested-a"), { recursive: true });
   const exactFiles = Object.freeze([
@@ -122,7 +114,8 @@ test("canonical spellings and safe ASCII relative segments are exact", () => {
     scopeGuard.validateRelativePath("Alpha-1/beta_2/control.v3"),
     ["Alpha-1", "beta_2", "control.v3"],
   );
-  scopeGuard.validateAbsoluteScopePath(reviewDirectory);
+  const generatedDirectory = createSyntheticFixtureDirectory();
+  scopeGuard.validateAbsoluteScopePath(generatedDirectory);
 
   for (const value of [
     "",
@@ -141,16 +134,16 @@ test("canonical spellings and safe ASCII relative segments are exact", () => {
   }
 
   for (const value of [
-    `${reviewDirectory}/`,
-    `${reviewDirectory}/.`,
-    `${reviewDirectory}//child/..`,
+    `${generatedDirectory}/`,
+    `${generatedDirectory}/.`,
+    `${generatedDirectory}//child/..`,
   ]) {
     assert.throws(() => scopeGuard.validateAbsoluteScopePath(value), hasCode("scope_ambiguous"));
   }
 });
 
 test("manifest construction is deterministic for stable exact identities", async () => {
-  const value = await generatedFixture("identity");
+  const value = await generatedFixture();
   const rebuilt = await syntheticManifest.prepareSyntheticManifest({
     syntheticSandboxRoot: value.sandbox,
     root: value.root,
@@ -171,7 +164,7 @@ test("manifest construction is deterministic for stable exact identities", async
 });
 
 test("request JSON is a closed exact-key boundary with duplicate-key rejection", async () => {
-  const value = await generatedFixture("request");
+  const value = await generatedFixture();
   const request = requestFor(value);
   const valid = JSON.stringify(request);
   assert.deepEqual(scopeGuard.parseScopeGuardRequestJson(valid), request);
@@ -206,7 +199,7 @@ test("request JSON is a closed exact-key boundary with duplicate-key rejection",
 });
 
 test("manifest JSON rejects duplicate, extra, and case-ambiguous identities", async () => {
-  const value = await generatedFixture("manifest-schema");
+  const value = await generatedFixture();
   const parsed = JSON.parse(value.manifestJson) as {
     files: Array<Record<string, unknown>>;
   } & Record<string, unknown>;
@@ -224,7 +217,7 @@ test("manifest JSON rejects duplicate, extra, and case-ambiguous identities", as
 });
 
 test("successful verification preserves every not-ready limitation", async () => {
-  const value = await generatedFixture("receipt");
+  const value = await generatedFixture();
   const receipt = await scopeGuard.verifySyntheticExactScope(requestFor(value));
   assert.deepEqual(
     {
@@ -294,7 +287,7 @@ test("capability declarations remain separate from measured evidence", () => {
 });
 
 test("failure receipts contain only typed codes and fixed qualification flags", async () => {
-  const value = await generatedFixture("failure");
+  const value = await generatedFixture();
   const marker = "UNIQUE-MARKER-7841";
   let caught: unknown;
   try {
