@@ -635,6 +635,21 @@ export function judgeRuntimeBudget(summary: unknown, opts: JudgeOptions): Budget
 export type Missing = { readonly missing: string };
 
 /**
+ * How a bounded run ended: its own exit, a bound decision, or observed native SIGXCPU (`cpu-rlimit`).
+ * The legacy signal category records an ending under the admitted RLIMIT_CPU; it proves neither
+ * that the signal came from the kernel limit nor that the process spent that amount of CPU work.
+ */
+export const BOUNDED_ENDINGS = Object.freeze(["exited", "cpu-exhausted", "cpu-rlimit", "stalled", "hung", "output-exceeded", "unmeasurable", "unstarted"] as const);
+export type BoundedEnding = (typeof BOUNDED_ENDINGS)[number];
+
+/** Native command endings share bounded decisions; an unstarted cooperative spawn is not a native receipt. */
+export const SUPERVISED_ENDINGS = Object.freeze([
+  ...BOUNDED_ENDINGS.filter((ending): ending is Exclude<BoundedEnding, "unstarted"> => ending !== "unstarted"),
+  "ceiling", "stopped", "signal", "unverified",
+] as const);
+export type SupervisedEnding = (typeof SUPERVISED_ENDINGS)[number];
+
+/**
  * One JUDGED run, as the ledger remembers it.
  *
  * Only runs the verdict MEASURED enter this record — a refused run (subset,
@@ -648,7 +663,7 @@ export type Missing = { readonly missing: string };
 export type RunQualificationTerminal = Readonly<{
   invocationId: string;
   treeId: string;
-  ending: "exited" | "stalled" | "ceiling" | "stopped" | "signal" | "unverified" | "launcher-exited";
+  ending: SupervisedEnding | "launcher-exited";
   exitCode: number;
   status: number | null;
   signal: string | null;

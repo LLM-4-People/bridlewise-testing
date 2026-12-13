@@ -40,11 +40,12 @@ import { constants } from "node:os";
 import type { Readable } from "node:stream";
 
 import { HarnessError, InputError } from "../kernel/errors.ts";
+import { canonicalJson, sha256 } from "../kernel/integrity.ts";
 import { ROOT_POLICY } from "../kernel/root-policy.ts";
-import { isProcessAlive, isProcessGroupAlive, isProcessIdentityLive, ownedAnnouncement, ownedChild, processGroupMembers, terminate, type OwnedProcess, type ProcessIdentity } from "./process-facts.ts";
+import { isProcessAlive, isProcessGroupAlive, isProcessIdentityLive, ownedAnnouncement, ownedChild, processGroupMembers, processTreeMembers, terminate, type GroupMemberSample, type OwnedProcess, type ProcessIdentity } from "./process-facts.ts";
 import { adoptIntoOwnedInstrumentLock } from "./instrument-lock-adoption.ts";
 import { guarded } from "./fault-policy.ts";
-import { assertSubprocessBounds, COMMAND_NOT_FOUND, cpuLimitedInvocation, type BoundedEnding, type SubprocessBounds } from "./subprocess-bounds.ts";
+import { snapshotSubprocessBounds, COMMAND_NOT_FOUND, cpuLimitedInvocation, type BoundedEnding, type SubprocessBounds, type SupervisedEnding } from "./subprocess-bounds.ts";
 
 /** The signal a receipt's negative status names (`-15` → `SIGTERM`), or null for an exit status. */
 function signalOfStatus(status: number): NodeJS.Signals | null {
@@ -145,18 +146,18 @@ function endOrphanedGroup(announced: ProcessIdentity | undefined): boolean {
   return true;
 }
 
-export type SupervisedCommandOptions = Readonly<{
+type WorkStoppingEnding = Exclude<BoundedEnding, "exited" | "unstarted">;
+
+/** Explicit native deadline or the shared work/stall/hang policy; neither silently overrides the other. */
+type SupervisionBounds =
+  | Readonly<{ hardCeilingMs: number; killGraceMs: number; stallTimeoutMs?: number; watchIntervalMs?: number; workBounds?: never }>
+  | Readonly<{ workBounds: SubprocessBounds; hardCeilingMs?: never; killGraceMs?: never; stallTimeoutMs?: never; watchIntervalMs?: never }>;
+
+export type SupervisedCommandOptions = SupervisionBounds & Readonly<{
   /** The native supervisor binary (`ensureTestProcessSupervisor()`). */
   supervisor: string;
   command: string;
   args: readonly string[];
-  /** Killed, with every descendant, when still running at this bound, whatever the load. */
-  hardCeilingMs: number;
-  /** Killed when it prints nothing (stdout or stderr) for this long; no stall clock when absent. */
-  stallTimeoutMs?: number;
-  /** How long it has after a stop (SIGTERM) before it and every descendant are SIGKILLed (the suite watchdog's `killGraceMs`). */
-  killGraceMs: number;
-  watchIntervalMs?: number;
   env?: NodeJS.ProcessEnv;
   cwd?: string;
   /** Where the command's output goes (each chunk as it arrives). */
@@ -177,8 +178,10 @@ export type SupervisedCommand = Readonly<{
   /** The command's own exit code, or 1 for any run this supervision ended (a killed run is a failed run). */
   exitCode: number;
   /** Why it ended: its own exit, a stall kill, the hard ceiling, a stop or signal, or a supervisor that left no receipt. */
-  ending: "exited" | "stalled" | "ceiling" | "stopped" | "signal" | "unverified";
+  ending: SupervisedEnding;
   elapsedMs: number;
+  /** The admitted known-field work policy, when selected; never reread from a mutable caller. */
+  workBounds?: SubprocessBounds;
   /** The receipt; absent only when `ending` is `unverified`. */
   supervision: TestProcessSupervision | undefined;
   /** The command's process group was killed because no receipt came. */
@@ -192,18 +195,32 @@ export type SupervisedCommand = Readonly<{
 }>;
 
 /**
- * Runs `command` under the native supervisor. It ends — with every
- * descendant — when it exits, prints nothing for `stallTimeoutMs`, reaches
- * `hardCeilingMs`, or is stopped. EXIT-BACKED: the supervisor's own exit
+ * Runs `command` under the native supervisor. A work-bound call shares the
+ * CPU/stall/output/hang policy with `runCpuBounded`, while retaining native
+ * descendant cleanup, streaming output and interruption. Explicit deadline
+ * calls retain `hardCeilingMs`/`stallTimeoutMs`. EXIT-BACKED: the supervisor's own exit
  * settles the run (a descendant holding the pipes cannot keep it open past
  * the kill grace).
  */
 export function superviseCommand(options: SupervisedCommandOptions): Promise<SupervisedCommand> {
-  const killGraceMs = options.killGraceMs;
+  const requestedWorkBounds = options.workBounds;
+  const workBounds = requestedWorkBounds === undefined ? undefined : snapshotSubprocessBounds(requestedWorkBounds);
+  const killGraceMs = workBounds?.killGraceMs ?? options.killGraceMs;
+  const ceilingMs = workBounds?.hangBackstopMs ?? options.hardCeilingMs;
+  if (killGraceMs === undefined || ceilingMs === undefined) throw new InputError("A supervised process needs positive finite bounds", "test_process_bounds_invalid");
+  const invocation = workBounds === undefined
+    ? { command: options.command, args: options.args }
+    : cpuLimitedInvocation(options.command, options.args, workBounds);
   const passFd = options.onResult !== undefined;
-  const args = supervisorArguments(options.hardCeilingMs, killGraceMs, options.command, options.args, passFd);
+  const args = supervisorArguments(ceilingMs, killGraceMs, invocation.command, invocation.args, passFd);
   const startedAt = Date.now();
+  const workStartedAt = performance.now();
   let lastOutputAt = startedAt;
+  let outputBytes = 0;
+  let workIdentity: OwnedProcess | undefined;
+  let workAccountant: ReturnType<typeof cpuAccountant> | undefined;
+  let workEnding: WorkStoppingEnding | undefined;
+  const observeWork = workBounds === undefined ? undefined : workBoundObserver(workBounds, workStartedAt);
   // fd 3 carries the supervisor's receipt (the command never inherits it); fd
   // 4, when passed, becomes the command's fd 3. No stdin: the command leads
   // its own process group, and a background group reading a terminal stops.
@@ -236,10 +253,27 @@ export function superviseCommand(options: SupervisedCommandOptions): Promise<Sup
     receipt.push(chunk);
     if (announced) return;
     announced = true;
+    // Forward an earlier stop before measurement can fault or return through guarded.
     if (stopPending) child.kill("SIGTERM");
+    if (workBounds !== undefined) {
+      try {
+        const identity = ownedChild(child);
+        workIdentity = identity;
+        // The native supervisor remains the reaper of descendants that detach.
+        // Its own periodic housekeeping is excluded from child progress.
+        workAccountant = cpuAccountant(() => processTreeMembers(identity));
+      } catch (error) {
+        // A child already gone is answered by its complete native receipt below.
+        if (child.pid !== undefined && isProcessAlive(child.pid)) {
+          stopForWork("unmeasurable");
+          // The enclosing guarded receipt callback attributes and reports the fault.
+          throw error;
+        }
+      }
+    }
   }));
-  child.stdout!.on("data", guarded("process.supervised-run.stdout", (chunk: Buffer) => { lastOutputAt = Date.now(); options.onStdout(chunk); }));
-  child.stderr!.on("data", guarded("process.supervised-run.stderr", (chunk: Buffer) => { lastOutputAt = Date.now(); options.onStderr(chunk); }));
+  child.stdout!.on("data", guarded("process.supervised-run.stdout", (chunk: Buffer) => { outputBytes += chunk.length; lastOutputAt = Date.now(); options.onStdout(chunk); }));
+  child.stderr!.on("data", guarded("process.supervised-run.stderr", (chunk: Buffer) => { outputBytes += chunk.length; lastOutputAt = Date.now(); options.onStderr(chunk); }));
   if (passFd) (child.stdio[4] as Readable).on("data", guarded("process.supervised-run.result", (chunk: Buffer) => options.onResult!(chunk)));
   let stalledKill = false;
   let stopped = false;
@@ -251,6 +285,11 @@ export function superviseCommand(options: SupervisedCommandOptions): Promise<Sup
     stopped = true;
     tellSupervisor();
   });
+  const stopForWork = (ending: WorkStoppingEnding): void => {
+    if (workEnding !== undefined || stopped || stalledKill) return;
+    workEnding = ending;
+    tellSupervisor();
+  };
   if (options.stop?.aborted === true) stop();
   else options.stop?.addEventListener("abort", stop, { once: true });
   const interruptSignals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
@@ -261,25 +300,45 @@ export function superviseCommand(options: SupervisedCommandOptions): Promise<Sup
     stalledKill = true;
     tellSupervisor();
   }), options.watchIntervalMs ?? ROOT_POLICY.verification.testRunSupervision.watchIntervalMs);
+  const workWatch = workBounds === undefined ? undefined : setInterval(guarded("process.supervised-run.work-watch", () => {
+    if (workEnding !== undefined || stopped || workAccountant === undefined || workIdentity === undefined || observeWork === undefined) return;
+    const sample = workAccountant.sample();
+    if (sample.members === 0) {
+      if (isProcessIdentityLive(workIdentity)) stopForWork("unmeasurable");
+      return;
+    }
+    observeWork.observe(sample, outputBytes, performance.now(), stopForWork);
+  }), workBounds.pollMs);
   return new Promise((resolveRun) => {
     let settled = false;
     const settle = (outputComplete: boolean): void => {
       if (settled) return;
       settled = true;
       if (watch !== undefined) clearInterval(watch);
+      if (workWatch !== undefined) clearInterval(workWatch);
       options.stop?.removeEventListener("abort", stop);
       if (options.killOnInterrupt === true) for (const signal of interruptSignals) process.removeListener(signal, stop);
       const elapsedMs = Date.now() - startedAt;
       const { announcedCommand, receipt: supervision } = readSupervisorReceipt(Buffer.concat(receipt).toString("utf8"));
       if (supervision === undefined) {
-        resolveRun(Object.freeze({ exitCode: 1, ending: "unverified", elapsedMs, supervision, orphanedGroupKilled: endOrphanedGroup(announcedCommand), status: null, signal: null, outputComplete }));
+        resolveRun(Object.freeze({ exitCode: 1, ending: "unverified", elapsedMs, ...(workBounds === undefined ? {} : { workBounds }), supervision, orphanedGroupKilled: endOrphanedGroup(announcedCommand), status: null, signal: null, outputComplete }));
         return;
       }
       const ended = (ending: SupervisedCommand["ending"], exitCode = 1): void =>
-        resolveRun(Object.freeze({ exitCode, ending, elapsedMs, supervision, orphanedGroupKilled: false, status: supervision.status, signal: signalOfStatus(supervision.status), outputComplete }));
-      if (stalledKill) ended("stalled");
+        resolveRun(Object.freeze({ exitCode, ending, elapsedMs, ...(workBounds === undefined ? {} : { workBounds }), supervision, orphanedGroupKilled: false, status: supervision.status, signal: signalOfStatus(supervision.status), outputComplete }));
+      // The complete native wait counter closes the gaps between live samples,
+      // including short-lived and detached descendants reaped by this owner.
+      if (workBounds !== undefined && (workEnding === undefined || workEnding === "stalled") && !stopped) {
+        const completedResourceEnding = workResourceEnding(workBounds, supervision.waitedCpuUs / 1_000, outputBytes);
+        if (completedResourceEnding !== undefined) workEnding = completedResourceEnding;
+        if (workEnding === undefined && signalOfStatus(supervision.status) === "SIGXCPU") workEnding = "cpu-rlimit";
+      }
+      const effectiveWorkEnding = resolveCpuBoundedStop(workEnding, signalOfStatus(supervision.status), null, null);
+      if (effectiveWorkEnding !== undefined) ended(effectiveWorkEnding);
+      else if (workBounds !== undefined && signalOfStatus(supervision.status) === "SIGXCPU") ended("cpu-rlimit");
+      else if (stalledKill) ended("stalled");
       else if (stopped) ended("stopped");
-      else if (supervision.timedOut) ended("ceiling");
+      else if (supervision.timedOut) ended(workBounds === undefined ? "ceiling" : "hung");
       else if (supervision.interrupted || supervision.status < 0) ended("signal");
       else ended("exited", supervision.status);
     };
@@ -291,6 +350,38 @@ export function superviseCommand(options: SupervisedCommandOptions): Promise<Sup
     child.on("exit", guarded("process.supervised-run.exit", () => { setTimeout(settleIncomplete, killGraceMs).unref(); }));
   });
 }
+
+/** The one constant-size observation retained by the work-bounded runner. No command, environment or output content. */
+export type CpuBoundedObservation = Readonly<{
+  afterMs: number;
+  cpuMs: number;
+  runMs: number;
+  waitMs: number;
+  runnable: boolean;
+  members: number;
+  outputBytes: number;
+  progressCpuMs: number;
+  progressRunMs: number;
+  idleMs: number;
+  previousWaitMs: number;
+  previousPollAfterMs: number;
+  previousOutputBytes: number;
+  leaderRunning: boolean;
+  closed: boolean;
+  nativeExit: Readonly<{ status: number | null; signal: NodeJS.Signals | null }> | null;
+}>;
+
+/** Requested cause and actual termination remain separate facts, including a no-op stop after native exit. */
+export type CpuBoundedDiagnostics = Readonly<{
+  admittedBounds: SubprocessBounds;
+  elapsedMs: number;
+  lastObservation: CpuBoundedObservation | null;
+  stopRequest: Readonly<{ ending: BoundedEnding; observation: CpuBoundedObservation | null }> | null;
+  termination: Awaited<ReturnType<typeof terminate>> | null;
+}>;
+
+/** Passive observation after the shared owner decides; return values are never classification inputs. */
+export type CpuBoundedObservationEvent = Readonly<{ phase: "watch" | "termination"; diagnostics: CpuBoundedDiagnostics }>;
 
 /** What a {@link runCpuBounded} run answered. */
 export type CpuBoundedRun = Readonly<{
@@ -304,7 +395,62 @@ export type CpuBoundedRun = Readonly<{
   cpuMs: number | null;
   /** Why it did not start, when `unstarted`. */
   startError: string | null;
+  /** Bounded scalar facts retained by the shared owner, never a sample history. */
+  diagnostics: CpuBoundedDiagnostics;
 }>;
+
+/** Known-field copies only: structurally compatible diagnostic extras never enter a report or observer. */
+function cpuBoundedExitSnapshot(exit: Readonly<{ status: number | null; signal: NodeJS.Signals | null }> | null): Readonly<{ status: number | null; signal: NodeJS.Signals | null }> | null {
+  return exit === null ? null : Object.freeze({ status: exit.status, signal: exit.signal });
+}
+
+function cpuBoundedObservationSnapshot(observation: CpuBoundedObservation | null): CpuBoundedObservation | null {
+  return observation === null ? null : Object.freeze({
+    afterMs: observation.afterMs, cpuMs: observation.cpuMs, runMs: observation.runMs, waitMs: observation.waitMs,
+    runnable: observation.runnable, members: observation.members, outputBytes: observation.outputBytes,
+    progressCpuMs: observation.progressCpuMs, progressRunMs: observation.progressRunMs, idleMs: observation.idleMs,
+    previousWaitMs: observation.previousWaitMs, previousPollAfterMs: observation.previousPollAfterMs,
+    previousOutputBytes: observation.previousOutputBytes, leaderRunning: observation.leaderRunning,
+    closed: observation.closed, nativeExit: cpuBoundedExitSnapshot(observation.nativeExit),
+  });
+}
+
+function cpuBoundedDiagnosticsSnapshot(diagnostics: CpuBoundedDiagnostics): CpuBoundedDiagnostics {
+  const stop = diagnostics.stopRequest;
+  const termination = diagnostics.termination;
+  return Object.freeze({
+    admittedBounds: snapshotSubprocessBounds(diagnostics.admittedBounds), elapsedMs: diagnostics.elapsedMs,
+    lastObservation: cpuBoundedObservationSnapshot(diagnostics.lastObservation),
+    stopRequest: stop === null ? null : Object.freeze({ ending: stop.ending, observation: cpuBoundedObservationSnapshot(stop.observation) }),
+    termination: termination === null ? null : Object.freeze({ ending: termination.ending, waitedMs: termination.waitedMs }),
+  });
+}
+
+/** One safe diagnostic projection for every bounded-run assertion or report. Buffers and arbitrary error text stay private. */
+export function boundedRunDiagnostic(run: CpuBoundedRun): string {
+  return canonicalJson({
+    ending: run.ending, status: run.status, signal: run.signal, cpuMs: run.cpuMs,
+    startError: run.startError === null ? null : { bytes: Buffer.byteLength(run.startError), sha256: sha256(run.startError) },
+    stdoutBytes: run.stdout.length, stderrBytes: run.stderr.length,
+    diagnostics: cpuBoundedDiagnosticsSnapshot(run.diagnostics),
+  });
+}
+
+/**
+ * The final requested-stop arbitration, after the runner has awaited owned cleanup.
+ * This pure boundary does not observe a signal, infer its origin, or stop a process.
+ * Policy tests may supply explicit hypothetical signal facts; those are not native observations.
+ */
+export function resolveCpuBoundedStop<Ending extends BoundedEnding>(
+  requested: Ending | undefined,
+  observedSignal: NodeJS.Signals | null | undefined,
+  observation: Pick<CpuBoundedObservation, "members" | "nativeExit"> | null | undefined,
+  termination: CpuBoundedDiagnostics["termination"],
+): Ending | undefined {
+  const preserveNativeEnding = requested === "stalled" && (observedSignal === "SIGXCPU" ||
+    (observation?.members === 0 && observation.nativeExit !== null && termination?.ending === "gone"));
+  return preserveNativeEnding ? undefined : requested;
+}
 
 /**
  * The group's accumulated work, sampled: its CPU time (clock ticks, members and reaped children: the budget),
@@ -313,7 +459,9 @@ export type CpuBoundedRun = Readonly<{
  * parent is a live member, whose reaped-child time now holds it; its run and wait time are always kept), and
  * whether any member is runnable right now.
  */
-function groupCpuAccountant(pgid: number): Readonly<{ sample: () => Readonly<{ cpuMs: number; runMs: number; waitMs: number; runnable: boolean; members: number }> }> {
+type CpuWorkSample = Readonly<{ cpuMs: number; runMs: number; waitMs: number; runnable: boolean; members: number }>;
+
+function cpuAccountant(readMembers: () => readonly GroupMemberSample[]): Readonly<{ sample: () => CpuWorkSample }> {
   const last = new Map<string, Readonly<{ ppid: number; cpuMs: number; runMs: number; waitMs: number }>>();
   const goneCpu = new Map<string, number>();
   const goneRun = new Map<string, number>();
@@ -321,7 +469,7 @@ function groupCpuAccountant(pgid: number): Readonly<{ sample: () => Readonly<{ c
   const sum = (values: Iterable<number>): number => [...values].reduce((total, value) => total + value, 0);
   return {
     sample: () => {
-      const members = processGroupMembers(pgid);
+      const members = readMembers();
       const live = new Map(members.map((member) => [`${String(member.pid)}:${String(member.startTime)}`, member]));
       const livePids = new Set(members.map((member) => member.pid));
       for (const [key, seen] of last) {
@@ -345,6 +493,46 @@ function groupCpuAccountant(pgid: number): Readonly<{ sample: () => Readonly<{ c
   };
 }
 
+/** Resource bounds are checked both while running and against complete native output/work on close. */
+function workResourceEnding(bounds: SubprocessBounds, cpuMs: number, outputBytes: number, elapsedMs?: number): WorkStoppingEnding | undefined {
+  if (cpuMs > bounds.cpuBudgetMs) return "cpu-exhausted";
+  if (outputBytes > bounds.outputBytes) return "output-exceeded";
+  if (elapsedMs !== undefined && elapsedMs >= bounds.hangBackstopMs) return "hung";
+  return undefined;
+}
+
+type WorkProgressState = {
+  progressCpuMs: number;
+  progressRunMs: number;
+  idleMs: number;
+  lastWaitMs: number;
+  lastPollAt: number;
+  lastOutputBytes: number;
+};
+
+/** One work decision owner; diagnostic consumers observe its state without recomputing it. */
+function workBoundObserver(bounds: SubprocessBounds, startedAt: number): Readonly<{
+  state: Readonly<WorkProgressState>;
+  observe: (sample: CpuWorkSample, outputBytes: number, now: number, stop: (ending: WorkStoppingEnding) => void) => void;
+}> {
+  const state: WorkProgressState = { progressCpuMs: 0, progressRunMs: 0, idleMs: 0, lastWaitMs: 0, lastPollAt: startedAt, lastOutputBytes: 0 };
+  return Object.freeze({ state, observe: ({ cpuMs, runMs, waitMs, runnable }: CpuWorkSample, outputBytes: number, now: number, stop: (ending: WorkStoppingEnding) => void): void => {
+    const resourceEnding = workResourceEnding(bounds, cpuMs, outputBytes, now - startedAt);
+    if (resourceEnding !== undefined) stop(resourceEnding);
+    else if (outputBytes > state.lastOutputBytes || cpuMs > state.progressCpuMs || runMs > state.progressRunMs) {
+      state.progressCpuMs = cpuMs;
+      state.progressRunMs = runMs;
+      state.idleMs = 0;
+    } else {
+      if (!runnable) state.idleMs += Math.max(0, now - state.lastPollAt - (waitMs - state.lastWaitMs));
+      if (state.idleMs >= bounds.stallMs) stop("stalled");
+    }
+    state.lastWaitMs = waitMs;
+    state.lastPollAt = now;
+    state.lastOutputBytes = outputBytes;
+  } });
+}
+
 /**
  * THE ONE BOUNDED SUBPROCESS RUN: `command` bounded by its WORK under
  * {@link SubprocessBounds} (src/process/subprocess-bounds.ts), as a PROCESS
@@ -354,7 +542,7 @@ function groupCpuAccountant(pgid: number): Readonly<{ sample: () => Readonly<{ c
  * until its output pipes CLOSE — a descendant that inherited them keeps the
  * run going after the leader exits, and stays under the same bounds. Every
  * `pollMs` the group's CPU (its members' and the work of every member that
- * vanished: {@link groupCpuAccountant}) and its output are read; the GROUP is
+ * vanished: {@link cpuAccountant}) and its output are read; the GROUP is
  * stopped — only through the owned-process `terminate`, by its process group
  * — when it spent `cpuBudgetMs`, when its output passed `outputBytes`, when it
  * produced no output and no CPU work for `stallMs` of the time it COULD run
@@ -363,7 +551,8 @@ function groupCpuAccountant(pgid: number): Readonly<{ sample: () => Readonly<{ c
  * it is still running at `hangBackstopMs` of wall time (hung), or when procfs
  * cannot measure a group whose leader still runs. After a stop, a pipe still
  * open past `killGraceMs` is let go: only a process OUTSIDE the group can hold
- * it. A command killed by SIGXCPU ends `cpu-rlimit`: the kernel's limit.
+ * it. Observed native SIGXCPU ends `cpu-rlimit` under the admitted CPU limit; its origin is unknown.
+ * After cleanup it outranks an inferred stall, while stronger bound decisions retain priority.
  *
  * NB-1, STATED: a group is the bound of a COOPERATIVE command (the pinned
  * tools, the harness's own steps). A descendant that calls `setsid` leaves the
@@ -380,10 +569,11 @@ function groupCpuAccountant(pgid: number): Readonly<{ sample: () => Readonly<{ c
 export async function runCpuBounded(
   command: string,
   args: readonly string[],
-  options: Readonly<{ cwd: string; env?: Readonly<Record<string, string | undefined>>; input?: Buffer; bounds: SubprocessBounds }>,
+  options: Readonly<{ cwd: string; env?: Readonly<Record<string, string | undefined>>; input?: Buffer; bounds: SubprocessBounds; onObservation?: (event: CpuBoundedObservationEvent) => void }>,
 ): Promise<CpuBoundedRun> {
-  const { bounds } = options;
-  assertSubprocessBounds(bounds);
+  const bounds = snapshotSubprocessBounds(options.bounds);
+  const admittedBounds = bounds;
+  const onObservation = options.onObservation;
   const invocation = cpuLimitedInvocation(command, args, bounds);
   // No `env`: the command inherits this process's environment (a child the harness runs as itself).
   const child = spawn(invocation.command, [...invocation.args], { cwd: options.cwd, ...(options.env === undefined ? {} : { env: options.env }), detached: true, stdio: ["pipe", "pipe", "pipe"] });
@@ -426,14 +616,19 @@ export async function runCpuBounded(
       if (isProcessAlive(child.pid)) throw error;
     }
   }
-  const accountant = owned === undefined ? undefined : groupCpuAccountant(owned.pid);
+  const accountant = owned === undefined ? undefined : cpuAccountant(() => processGroupMembers(owned.pid));
   // A stopped run answers only once the terminator has seen its group gone: its pipes can close (a member
   // that closes them on SIGTERM, or simply the exit's file close) before the process itself is gone.
   let stopped: Promise<unknown> | undefined;
+  let lastObservation: CpuBoundedObservation | null = null;
+  let stopRequest: CpuBoundedDiagnostics["stopRequest"] = null;
+  let terminationResult: CpuBoundedDiagnostics["termination"] = null;
   const stop = (ending: BoundedEnding): void => {
     if (stopping !== undefined || owned === undefined) return;
     stopping = ending;
-    stopped = terminate({ group: owned }, { graceMs: bounds.killGraceMs }).then(guarded("process.cpu-bounded.stopped", () => {
+    stopRequest = Object.freeze({ ending, observation: lastObservation });
+    stopped = terminate({ group: owned }, { graceMs: bounds.killGraceMs }).then(guarded("process.cpu-bounded.stopped", (termination: Awaited<ReturnType<typeof terminate>>) => {
+      terminationResult = termination;
       // The group is gone; a pipe still open now is held outside it (NB-1): let it go after the grace.
       setTimeout(guarded("process.cpu-bounded.release", () => {
         if (closed) return;
@@ -441,59 +636,73 @@ export async function runCpuBounded(
         child.stderr.destroy();
         release?.();
       }), bounds.killGraceMs).unref();
+      publishObservation?.("termination");
     }));
   };
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   // Progress is new output, or ANY work since the last progress (CPU time, or the scheduler's exact run time:
   // a slice too short for a clock tick still counts). The no-progress window counts only time the group COULD
   // have run: an interval it spent waiting for a core (its run-queue wait grew), or one it ends runnable but
   // not yet scheduled (the kernel adds a wait only when the thread next runs), never counts. A process a busy
   // host starves is never judged stalled: a load threshold would judge the host, not the command.
-  let progressCpuMs = 0;
-  let progressRunMs = 0;
-  let idleMs = 0;
-  let lastWaitMs = 0;
-  let lastPollAt = startedAt;
-  let lastOutputBytes = 0;
+  const observeWork = workBoundObserver(bounds, startedAt);
   const watch = setInterval(guarded("process.cpu-bounded.watch", () => {
     if (stopping !== undefined || closed || owned === undefined || accountant === undefined) return;
-    const { cpuMs: read, runMs, waitMs, runnable, members } = accountant.sample();
-    // A leader procfs cannot see while Node still holds it running: no budget can be judged.
+    const sample = accountant.sample();
+    const { cpuMs: read, runMs, waitMs, runnable, members } = sample;
+    const previousWaitMs = observeWork.state.lastWaitMs;
+    const previousPollAfterMs = observeWork.state.lastPollAt - startedAt;
+    const previousOutputBytes = observeWork.state.lastOutputBytes;
+    const observation = (now: number): CpuBoundedObservation => Object.freeze({
+      afterMs: now - startedAt, cpuMs: read, runMs, waitMs, runnable, members, outputBytes,
+      progressCpuMs: observeWork.state.progressCpuMs, progressRunMs: observeWork.state.progressRunMs,
+      idleMs: observeWork.state.idleMs, previousWaitMs, previousPollAfterMs, previousOutputBytes,
+      leaderRunning: leaderRunning(), closed, nativeExit: cpuBoundedExitSnapshot(exitStatus ?? null),
+    });
     if (members === 0 && leaderRunning() && isProcessIdentityLive(owned)) {
+      lastObservation = observation(performance.now());
       stop("unmeasurable");
+      publishObservation?.("watch");
       return;
     }
     cpuMs = read;
-    const now = Date.now();
-    if (read > bounds.cpuBudgetMs) stop("cpu-exhausted");
-    else if (outputBytes > bounds.outputBytes) stop("output-exceeded");
-    else if (now - startedAt >= bounds.hangBackstopMs) stop("hung");
-    else if (outputBytes > lastOutputBytes || read > progressCpuMs || runMs > progressRunMs) {
-      progressCpuMs = read;
-      progressRunMs = runMs;
-      idleMs = 0;
-    } else {
-      if (!runnable) idleMs += Math.max(0, now - lastPollAt - (waitMs - lastWaitMs));
-      if (idleMs >= bounds.stallMs) stop("stalled");
-    }
-    lastWaitMs = waitMs;
-    lastPollAt = now;
-    lastOutputBytes = outputBytes;
+    const now = performance.now();
+    lastObservation = observation(now);
+    observeWork.observe(sample, outputBytes, now, (ending) => {
+      lastObservation = observation(now);
+      stop(ending);
+    });
+    lastObservation = observation(now);
+    publishObservation?.("watch");
   }), bounds.pollMs);
+  const diagnostics = (): CpuBoundedDiagnostics => cpuBoundedDiagnosticsSnapshot({
+    admittedBounds, elapsedMs: performance.now() - startedAt, lastObservation, stopRequest, termination: terminationResult,
+  });
+  const publishObservation = onObservation === undefined ? undefined : guarded(
+    "process.cpu-bounded.observation",
+    (phase: CpuBoundedObservationEvent["phase"]): void => onObservation(Object.freeze({ phase, diagnostics: diagnostics() })),
+  );
   try {
     const end = await ended;
     if (stopped !== undefined) await stopped;
+    const finalDiagnostics = diagnostics();
+    const stopObservation = finalDiagnostics.stopRequest?.observation;
+    // A native SIGXCPU is an observed ending, not proof that the CPU limit generated it.
+    // Only an inferred stall yields to it, or to a native exit after an empty-group no-op stop.
+    // Stronger bounds retain their decisions; the existing cleanup and both diagnostic facts stay intact.
+    const effectiveStopping = resolveCpuBoundedStop(stopping, exitStatus?.signal, stopObservation, finalDiagnostics.termination);
     // The shell found no such command (on the run's PATH, or as a path): it never started.
-    const missing = stopping === undefined && exitStatus?.status === COMMAND_NOT_FOUND.status && Buffer.concat(stderr).toString("utf8").trim() === COMMAND_NOT_FOUND.marker;
-    if (missing) return Object.freeze({ ending: "unstarted", status: null, signal: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), cpuMs, startError: "ENOENT" });
+    const missing = effectiveStopping === undefined && exitStatus?.status === COMMAND_NOT_FOUND.status && Buffer.concat(stderr).toString("utf8").trim() === COMMAND_NOT_FOUND.marker;
+    if (missing) return Object.freeze({ ending: "unstarted", status: null, signal: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), cpuMs, startError: "ENOENT", diagnostics: finalDiagnostics });
     return Object.freeze({
-      ending: end.error !== undefined ? "unstarted" : stopping ?? (exitStatus?.signal === "SIGXCPU" ? "cpu-rlimit" : "exited"),
+      ending: end.error !== undefined ? "unstarted" : effectiveStopping ?? (exitStatus?.signal === "SIGXCPU" ? "cpu-rlimit" : "exited"),
       status: exitStatus?.status ?? null,
       signal: exitStatus?.signal ?? null,
       stdout: Buffer.concat(stdout),
       stderr: Buffer.concat(stderr),
       cpuMs,
       startError: end.error === undefined ? null : (end.error as NodeJS.ErrnoException).code ?? end.error.message,
+      diagnostics: finalDiagnostics,
     });
   } finally {
     clearInterval(watch);

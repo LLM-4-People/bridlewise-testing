@@ -19,13 +19,16 @@
  *   (`validate`, `regenerate`, `merge`) — {@link runCheckoutPhase}.
  *
  * Every command runs through ONE runner, {@link runCheckoutCommand}: in the
- * checkout, under the native supervisor (`src/process/supervised-run.ts`: the
- * command's `timeoutMs` is its hard ceiling, and it and every descendant die
- * with it — a process-group kill cannot reach a detached grandchild), with
- * its output kept to a bounded tail, an ERRORED run retried by the runner's own
- * policy (every consumer — workspace phases and gates, the candidate
- * checkout, the promotion's lockfiles — gets it from the one runner it is
- * handed), and every attempt logged once, here. A phase is fail-fast: the
+ * checkout, under the native supervisor (`src/process/supervised-run.ts`):
+ * configured phases consume the shared `harness.subprocessBounds` work,
+ * stall, output and hang policy. The legacy command `timeoutMs` remains a
+ * deadline only for explicitly constructed deadline runners; the selected
+ * work bounds are recorded with the command evidence. Every descendant dies
+ * with the native supervisor — a process-group kill cannot reach a detached grandchild.
+ * Output is kept to a bounded tail and the first outcome is returned with
+ * native evidence. Every consumer — workspace phases and gates, the candidate
+ * checkout and the promotion's lockfiles — uses this shared terminal policy,
+ * and the attempt is logged once, here. A phase is fail-fast: the
  * first failing command ends it, and the commands after it are reported as
  * skipped — a red typecheck makes a suite run meaningless.
  *
@@ -40,9 +43,9 @@
  * mount (`safe_path_root_ancestor_mountpoint`), and a tmpfs loses it.
  */
 
-import { appendFileSync, closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readlinkSync, realpathSync, statSync, symlinkSync } from "node:fs";
+import { accessSync, appendFileSync, closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readlinkSync, realpathSync, statSync, symlinkSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 import { generateId, sha256 } from "../kernel/integrity.ts";
@@ -57,7 +60,8 @@ import { trackedFiles } from "../git/repository-ownership.ts";
 import { CHECKOUT_COMMAND_ENVIRONMENT, projectEnvironment } from "../process/environment-projection.ts";
 import { superviseCommand, type SupervisedCommand } from "../process/supervised-run.ts";
 import { debugLog } from "../shared/debug/debug-system.ts";
-import { DEFAULT_MAXIMUM_GATE_OUTPUT_CHARACTERS, commandRetryPolicy } from "./workflow-config.ts";
+import { DEFAULT_MAXIMUM_GATE_OUTPUT_CHARACTERS, commandRetryPolicy, subprocessBounds } from "./workflow-config.ts";
+import type { SubprocessBounds } from "../process/subprocess-bounds.ts";
 import { readAmbientLoadPerCpu } from "../shared/ambient-load.ts";
 
 /**
@@ -65,20 +69,20 @@ import { readAmbientLoadPerCpu } from "../shared/ambient-load.ts";
  * signal or a stop, a supervisor that left no receipt) or its output reports
  * an environmental error (see {@link commandFailureClass}: no space, an npm
  * cache miss, a network reset) — or FAILED: any other non-zero exit, a real
- * defect of the tree it ran on. Only an errored command is retried (the
- * runner's {@link CommandRetryPolicy}); a failure is never re-run away.
+ * defect of the tree it ran on. Each outcome is terminal; its class explains the failure without
+ * scheduling another attempt or replacing its native evidence.
  */
 export type CheckoutFailureClass = "errored" | "failed";
 
 /**
  * How a command ran (merge-door-final §7.4: what a receipt records of every
- * command): its argv and folder, how many attempts the errored-class retry
- * took, their total duration, and the machine's load and parallelism when it
- * ended — so a slow or errored run is judged against the load it met. `load`
+ * command): its argv and folder, the attempt count and duration, and the
+ * machine's load and parallelism when it ended. Ambient measurements remain
+ * observations; they do not authorize another attempt. `load`
  * is the one-minute leg of the shared ambient reading, or null when the
  * sample was unreadable — never a fabricated zero.
  */
-export type CommandEvidence = Readonly<{ argv: readonly string[]; cwd: string; attempts: number; durationMs: number; load: number | null; parallelism: number; invocationId?: string; terminal?: SupervisedCommand }>;
+export type CommandEvidence = Readonly<{ argv: readonly string[]; cwd: string; attempts: number; durationMs: number; load: number | null; parallelism: number; invocationId?: string; terminal?: SupervisedCommand; workBounds?: SubprocessBounds }>;
 
 /** One step a checkout took: a link, the config mode, or a command (a gate). */
 export type CheckoutStep = Readonly<{
@@ -99,22 +103,24 @@ export type CheckoutPhase = keyof Isolation["phases"];
 type IsolationFiles = Pick<Isolation, "links">;
 type IsolationPhases = Pick<Isolation, "commands" | "phases">;
 
-/** How an errored command is retried: `retries` more attempts, the first after `backoffMs`, each next after twice the last wait. */
+/** Legacy retry input retained for caller compatibility; runCheckoutCommand never schedules another attempt. */
 export type CommandRetryPolicy = Readonly<{
   retries: number;
   backoffMs: number;
-  /** Waits `ms` (a test injects its own clock). */
+  /** Legacy callback; terminal command execution never calls it. */
   sleep?: (ms: number) => Promise<void>;
 }>;
 
-/** How commands are run: the native supervisor binary, its kill grace, the output tail kept, and the errored-class retry policy. */
+/** How one command attempt runs: its native supervisor, shutdown grace and retained output. */
 export type CheckoutCommandRunner = Readonly<{
+  /** Configured commands use the shared work/stall/hang policy. Absence retains an explicitly constructed deadline fixture/caller. */
+  workBounds?: SubprocessBounds;
   /** The native supervisor (`ensureTestProcessSupervisor()`, built by the caller). */
   supervisor: string;
   killGraceMs: number;
   /** How many characters of a command's output (stdout and stderr, interleaved) are kept. */
   outputCharacters: number;
-  /** How an ERRORED run is retried (`harness.commandErroredRetries` / `commandRetryBackoffMs`: `commandRetryPolicy`, src/workflow/workflow-config.ts). */
+  /** Legacy requested policy, not execution authority. The configured factory advertises zero effective retries. */
   retries: CommandRetryPolicy;
   /** Told when each command starts (an operator's progress line). */
   onStart?: (step: string, argv: readonly string[]) => void;
@@ -124,8 +130,9 @@ export type CheckoutCommandRunner = Readonly<{
  * The ONE runner as the configuration declares it — the one construction
  * every consumer uses (the workspace CLI, the candidate checkout, the
  * promotion): the native supervisor the caller built, the isolation's kill
- * grace, the gate output tail, and the errored-class retry policy
- * (`harness.commandErroredRetries` / `commandRetryBackoffMs`).
+ * grace, shared work bounds and gate output tail. Preserve its existing signature and legacy
+ * configuration reader while advertising the effective terminal policy;
+ * retiring the two legacy config fields is a separate source migration.
  */
 export function configuredCheckoutCommandRunner(
   document: Parameters<typeof commandRetryPolicy>[0],
@@ -137,7 +144,8 @@ export function configuredCheckoutCommandRunner(
     supervisor,
     killGraceMs: isolation.killGraceMs,
     outputCharacters: DEFAULT_MAXIMUM_GATE_OUTPUT_CHARACTERS,
-    retries: commandRetryPolicy(document),
+    workBounds: Object.freeze({ ...subprocessBounds(document), killGraceMs: isolation.killGraceMs }),
+    retries: Object.freeze({ ...commandRetryPolicy(document), retries: 0, backoffMs: 0 }),
     ...(onStart === undefined ? {} : { onStart }),
   });
 }
@@ -200,13 +208,80 @@ export function checkoutCommandEnvironment(environment: NodeJS.ProcessEnv, invoc
   });
 }
 
+/** The physical location a path would name, without creating its missing suffix. */
+function prospectivePhysicalPath(path: string): string {
+  const ancestor = nearestExisting(path);
+  return resolve(realpathSync(ancestor), relative(ancestor, path));
+}
+
+/** An availability observation, not an executable selection or a promise that exec will succeed. */
+function externalExecutableAvailable(path: string, unpreparedRoots: readonly string[]): boolean | undefined {
+  try {
+    const physical = prospectivePhysicalPath(path);
+    if (unpreparedRoots.some((root) => physical === root || physical.startsWith(root + sep))) return undefined;
+    const entry = statSync(path, { throwIfNoEntry: false });
+    if (entry === undefined || !entry.isFile()) return false;
+    accessSync(path, fsConstants.X_OK);
+    return true;
+  } catch {
+    // A dangling link, unreadable path or permission-model difference is not
+    // proof of absence. The normal runner retains the actual launch result.
+    return undefined;
+  }
+}
+
 /**
- * THE ONE COMMAND RUNNER (see the header). A command that exits 0 passes;
- * anything else — a non-zero exit, its ceiling, a signal, a supervisor that
- * left no receipt — fails, with the output tail as the detail. An ERRORED
- * failure is retried by `runner.retries` (a doubling backoff); a FAILED one,
- * a pass or a skip is answered at once. The last attempt's answer is
- * returned, its message naming how many attempts ran.
+ * Refuse a provably unavailable EXTERNAL executable before allocating a
+ * checkout. Only the first executable in setup's declared sequence is
+ * checked: later commands may be produced by setup. Source/checkout paths,
+ * unknown PATH defaults and ambiguous search entries are deferred to the
+ * unchanged native launcher.
+ * The projected environment is the runner's own; no argv or PATH is changed.
+ */
+export function assertCheckoutSetupPrerequisite(
+  checkoutRoot: string,
+  sourceRoot: string,
+  isolation: IsolationPhases,
+  environment: NodeJS.ProcessEnv = process.env,
+): "available" | "deferred" | "empty" {
+  const name = commandsRun(isolation.commands, isolation.phases.setup)[0];
+  if (name === undefined) return "empty";
+  const executable = declaredCommand(isolation, name).argv[0]!;
+  // Traversal through a not-yet-created checkout can become valid after
+  // allocation even when the normalized destination is external.
+  if (executable.split(sep).includes("..")) return "deferred";
+  let roots: readonly string[];
+  try {
+    roots = [checkoutRoot, sourceRoot].map(prospectivePhysicalPath);
+  } catch {
+    return "deferred";
+  }
+  let candidates: readonly string[];
+  if (isAbsolute(executable)) candidates = [executable];
+  else {
+    const path = checkoutCommandEnvironment(environment)["PATH"];
+    if (executable.includes(sep) || path === undefined) return "deferred";
+    const directories = path.split(delimiter);
+    // Their meaning depends on a checkout that does not exist yet. Do not
+    // invent execvp's platform default, or resolve these in the caller's cwd.
+    // '..' after a symlink follows native traversal semantics; join() would
+    // normalize it before the OS sees it, potentially searching elsewhere.
+    if (directories.some((directory) => !isAbsolute(directory) || directory.split(sep).includes(".."))) return "deferred";
+    candidates = directories.map((directory) => join(directory, executable));
+  }
+  for (const candidate of candidates) {
+    const available = externalExecutableAvailable(candidate, roots);
+    if (available === undefined) return "deferred";
+    if (available) return "available";
+  }
+  throw new InputError(`setup command ${name} cannot find external executable ${executable}; make it available in the command environment before creating a checkout`,
+    "checkout_setup_executable_unavailable", { command: name, executable, phase: "setup" });
+}
+
+/**
+ * THE ONE COMMAND RUNNER (see the header). Return the first native outcome,
+ * whether success, failure, ceiling, signal or intentional stop. Legacy retry
+ * inputs cannot replace this invocation's evidence with a later attempt.
  */
 export async function runCheckoutCommand(
   checkoutRoot: string,
@@ -214,28 +289,7 @@ export async function runCheckoutCommand(
   command: CheckoutCommand,
   runner: CheckoutCommandRunner,
 ): Promise<CheckoutStep> {
-  return runWithRetries(checkoutRoot, name, command, runner);
-}
-
-/** One command with the errored-class retries (see {@link runCheckoutCommand}). */
-async function runWithRetries(checkoutRoot: string, name: string, command: CheckoutCommand, runner: CheckoutCommandRunner): Promise<CheckoutStep> {
-  const argv = command.argv;
-  const { retries, backoffMs } = runner.retries;
-  const sleep = runner.retries.sleep ?? ((ms: number): Promise<void> => new Promise((resolveSleep) => setTimeout(resolveSleep, ms)));
-  let outcome = await runOnce(checkoutRoot, name, command, runner, argv, 1);
-  let durationMs = outcome.evidence!.durationMs;
-  for (let attempt = 1; attempt <= retries && outcome.failure === "errored"; attempt += 1) {
-    const wait = backoffMs * 2 ** (attempt - 1);
-    debugLog("workflow", "warn", `${name} errored; retrying after ${String(wait)}ms`, () => ({ command: name, attempt, of: retries + 1, waitMs: wait }));
-    await sleep(wait);
-    outcome = await runOnce(checkoutRoot, name, command, runner, argv, attempt + 1);
-    durationMs += outcome.evidence!.durationMs;
-    const evidence = { ...outcome.evidence!, durationMs };
-    outcome = outcome.status === "fail"
-      ? step(name, "fail", `${outcome.message} (attempt ${String(attempt + 1)} of ${String(retries + 1)})`, outcome.details, outcome.failure, evidence)
-      : Object.freeze({ ...outcome, evidence: Object.freeze(evidence) });
-  }
-  return outcome;
+  return runOnce(checkoutRoot, name, command, runner, command.argv, 1);
 }
 
 /**
@@ -342,12 +396,16 @@ async function runOnce(checkoutRoot: string, name: string, command: CheckoutComm
       pending[stream] = `${pending[stream]}${arrived}`;
       flush(stream, false, arrived);
     };
+    // Configured phases are bounded by work, not the legacy command wall
+    // timeout. Explicit deadline callers retain their original native route.
+    const limits = runner.workBounds === undefined
+      ? { hardCeilingMs: command.timeoutMs, killGraceMs: runner.killGraceMs }
+      : { workBounds: runner.workBounds };
     const run = await superviseCommand({
       supervisor: runner.supervisor,
       command: argv[0]!,
       args: argv.slice(1),
-      hardCeilingMs: command.timeoutMs,
-      killGraceMs: runner.killGraceMs,
+      ...limits,
       cwd: join(checkoutRoot, command.cwd),
       env: checkoutCommandEnvironment(process.env, invocationId),
       onStdout: keep("stdout"),
@@ -367,6 +425,7 @@ async function runOnce(checkoutRoot: string, name: string, command: CheckoutComm
     // the sample was unreadable, never 0.
     const ambient = readAmbientLoadPerCpu();
     const evidence: CommandEvidence = { argv, cwd: command.cwd, attempts: attempt, durationMs: run.elapsedMs, load: ambient.loads?.[0] ?? null, parallelism: availableParallelism(),
+      ...(run.workBounds === undefined ? {} : { workBounds: run.workBounds }),
       ...(invocationId === undefined ? {} : { invocationId }), terminal: run };
     debugLog("workflow", passed ? "info" : "warn", `${name} ${passed ? "passed" : failure!}`, () => ({
       command: name, class: failure ?? "pass", ending: run.ending, exit: run.exitCode, signal: run.signal, durationMs: run.elapsedMs, attempt, load: evidence.load, parallelism: evidence.parallelism,

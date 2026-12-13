@@ -483,6 +483,28 @@ export function processGroupOf(pid: number): number | undefined {
 /** One live member of a process group, as procfs answers now: its identity, its parent, and the CPU it and its reaped children used. */
 export type GroupMemberSample = Readonly<{ pid: number; startTime: number; ppid: number; cpuMs: number; runMs: number; waitMs: number; runnable: boolean }>;
 
+type ProcessSampleFacts = Readonly<{ pid: number; pgrp: number; startTime: number; ppid: number; used: readonly number[] }>;
+
+/** One stat population per census; keep topology even when a row's CPU fields cannot be measured. */
+function processSamplePopulation(): readonly ProcessSampleFacts[] {
+  const population: ProcessSampleFacts[] = [];
+  for (const pid of allProcessIds()) {
+    const fields = statFieldsOf(pid);
+    if (fields === undefined) continue;
+    const at = (field: number): number => Number(fields[field - 3]);
+    population.push({ pid, pgrp: at(STAT_FIELD.pgrp), startTime: at(STAT_FIELD.starttime), ppid: at(STAT_FIELD.ppid), used: [STAT_FIELD.utime, STAT_FIELD.stime, STAT_FIELD.cutime, STAT_FIELD.cstime].map(at) });
+  }
+  return population;
+}
+
+/** Preserve the group sampler's CPU formula and scheduler/invalid-row semantics. */
+function groupMemberSample(facts: ProcessSampleFacts): GroupMemberSample | undefined {
+  const { pid, startTime, ppid, used } = facts;
+  const scheduler = schedulerFacts(pid);
+  if (!used.every(Number.isFinite) || !Number.isFinite(startTime) || !Number.isFinite(ppid) || scheduler === undefined) return undefined;
+  return Object.freeze({ pid, startTime, ppid, cpuMs: used.reduce((sum, value) => sum + value, 0) * CLOCK_TICK_MS, ...scheduler });
+}
+
 /**
  * Every live member of process group `pgid`, with its CPU time in ms (its
  * own user and system time plus its reaped children's, `proc(5)` fields
@@ -493,18 +515,73 @@ export type GroupMemberSample = Readonly<{ pid: number; startTime: number; ppid:
  */
 export function processGroupMembers(pgid: number): readonly GroupMemberSample[] {
   const members: GroupMemberSample[] = [];
-  for (const pid of allProcessIds()) {
-    const fields = statFieldsOf(pid);
-    if (fields === undefined || Number(fields[STAT_FIELD.pgrp - 3]) !== pgid) continue;
-    const at = (field: number): number => Number(fields[field - 3]);
-    const used = [STAT_FIELD.utime, STAT_FIELD.stime, STAT_FIELD.cutime, STAT_FIELD.cstime].map(at);
-    const startTime = at(STAT_FIELD.starttime);
-    const ppid = at(STAT_FIELD.ppid);
-    const scheduler = schedulerFacts(pid);
-    if (!used.every(Number.isFinite) || !Number.isFinite(startTime) || !Number.isFinite(ppid) || scheduler === undefined) continue;
-    members.push(Object.freeze({ pid, startTime, ppid, cpuMs: used.reduce((sum, value) => sum + value, 0) * CLOCK_TICK_MS, ...scheduler }));
+  for (const facts of processSamplePopulation()) {
+    if (facts.pgrp !== pgid) continue;
+    const member = groupMemberSample(facts);
+    if (member !== undefined) members.push(member);
   }
   return Object.freeze(members);
+}
+
+/**
+ * The pinned native supervisor and its descendants, selected from one cached
+ * stat population by transitive parent pid. Its root identity is rechecked
+ * before/after the population and at the returned sample boundary; a lost or
+ * reused root makes the sample unusable. Only the root's reaped-child CPU
+ * is charged: its own polling CPU and scheduler activity are not command work
+ * or progress. Descendants retain the ordinary own-plus-reaped group samples.
+ *
+ * Empty means unusable, never measured zero: the root identity is missing or
+ * mismatched, or a selected live row cannot be measured. Verified exited or
+ * reused identities are omitted without traversing their cached pid links.
+ * A reparented descendant is found under the native reaper in a later census;
+ * the native reaper's accumulated work settles exited descendants' CPU.
+ * The caller must refuse an
+ * unmeasurable sample while the owned native identity remains live and use the
+ * native lifecycle/final receipt after it closes. This census grants no signal
+ * ownership. Procfs reads are not atomic: an unreadable intermediate stat or
+ * concurrent exit/reparent can hide a branch until a later census. The existing
+ * scheduler reader also skips threads that disappear during its reads.
+ */
+export function processTreeMembers(root: ProcessIdentity): readonly GroupMemberSample[] {
+  if (!Number.isInteger(root.pid) || root.pid <= 0 || root.startTime === null || !Number.isInteger(root.startTime) || root.startTime < 0) return Object.freeze([]);
+  if (!isProcessIdentityLive(root)) return Object.freeze([]);
+  const population = processSamplePopulation();
+  if (!isProcessIdentityLive(root)) return Object.freeze([]);
+  const rootFacts = population.find((facts) => facts.pid === root.pid && facts.startTime === root.startTime);
+  if (rootFacts === undefined || !Number.isFinite(rootFacts.ppid)) return Object.freeze([]);
+  const reaped = rootFacts.used.slice(2);
+  const rootCpuMs = reaped.reduce((sum, value) => sum + value, 0) * CLOCK_TICK_MS;
+  if (!reaped.every((value) => Number.isFinite(value) && value >= 0) || !Number.isFinite(rootCpuMs)) return Object.freeze([]);
+  const children = new Map<number, ProcessSampleFacts[]>();
+  for (const facts of population) {
+    const siblings = children.get(facts.ppid);
+    if (siblings === undefined) children.set(facts.ppid, [facts]);
+    else siblings.push(facts);
+  }
+  const members: GroupMemberSample[] = [Object.freeze({ pid: rootFacts.pid, startTime: rootFacts.startTime, ppid: rootFacts.ppid, cpuMs: rootCpuMs, runMs: 0, waitMs: 0, runnable: false })];
+  const pending = [rootFacts];
+  const visited = new Set<number>([root.pid]);
+  for (let cursor = 0; cursor < pending.length; cursor += 1) {
+    const parent = pending[cursor]!;
+    for (const facts of children.get(parent.pid) ?? []) {
+      if (visited.has(facts.pid)) continue;
+      // Tick-resolution equality is valid; an older child indicates a raced or invalid parent link.
+      if (!Number.isFinite(facts.startTime) || facts.startTime < parent.startTime) return Object.freeze([]);
+      const member = groupMemberSample(facts);
+      // A process may exit between the cached stat and scheduler reads. That
+      // is a known lifecycle change, not an unreadable live process or zero work.
+      if (!isProcessIdentityLive(facts)) {
+        visited.add(facts.pid);
+        continue;
+      }
+      if (!facts.used.every((value) => Number.isFinite(value) && value >= 0) || member === undefined || ![member.cpuMs, member.runMs, member.waitMs].every((value) => Number.isFinite(value) && value >= 0)) return Object.freeze([]);
+      visited.add(facts.pid);
+      pending.push(facts);
+      members.push(member);
+    }
+  }
+  return isProcessIdentityLive(root) ? Object.freeze(members) : Object.freeze([]);
 }
 
 /**
