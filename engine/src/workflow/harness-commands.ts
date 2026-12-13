@@ -1,3 +1,4 @@
+import { bestEffort, observeUnexpectedPromise } from "../shared/best-effort.ts";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { atomicWriteFile } from "../filesystem/atomic-write.ts";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -903,42 +904,54 @@ export async function harnessTest(
 
 export async function harnessRegenerate(
   root: string,
-  options: Readonly<{ write?: boolean; prune?: readonly string[] }> = {},
+  options: Readonly<{ write?: boolean; prune?: readonly string[]; onProgress?: (message: string) => void }> = {},
 ): Promise<HarnessCommandResult<HarnessRegenerateOutput>> {
   const write = options.write ?? false;
+  const observer = options.onProgress;
+  // Progress is optional. A reporter failure must never interrupt the following write
+  // or hide its own error; a callback typed void may still return a native promise.
+  const reportStart = observer === undefined ? undefined : (name: string) => {
+    observeUnexpectedPromise(bestEffort(() => observer(name)));
+  };
+  // Report the operation actually dispatched. Returning it preserves its arguments,
+  // synchronous or asynchronous result, and original exception.
+  function starting<T extends { readonly name: string }>(operation: T): T {
+    if (reportStart !== undefined) emitProgress(reportStart, operation.name);
+    return operation;
+  }
   // Recompute the dispositions manifest integrity hash FIRST: when entries
   // are added or edited manually the `integrityHash` field goes stale, and
   // the strict manifest parse in the auto-add step below refuses a
   // stale-hash manifest. Healing the hash first keeps manual edits
   // recoverable through `harness regenerate` alone.
-  const dispositionManifest = rewriteDispositionManifest(root, write);
+  const dispositionManifest = starting(rewriteDispositionManifest)(root, write);
   // Auto-add missing disposition entries for recognizable test files so
   // agents never have to register new test files manually. This runs as a
   // subprocess (scripts/run-tests.ts --auto-add-dispositions) to keep the
   // builder-layer test-surface modules out of the runtime import graph —
   // the same pattern as regenerateTestInventory below. Read-only mode never
   // mutates the manifest, so the step is skipped there.
-  const dispositionAutoAdd = await autoAddDispositionEntries(root, write, options.prune ?? []);
+  const dispositionAutoAdd = await starting(autoAddDispositionEntries)(root, write, options.prune ?? []);
   // The guardian spec-schema artifact, BEFORE the first binding repair: its
   // published bytes are what `selfProtection.specSchemaArtifactSha256` pins,
   // so refreshing the artifact and re-pinning it must happen in that order.
-  const guardianSpecArtifact = await regenerateGuardianSpecArtifact(root, write);
+  const guardianSpecArtifact = await starting(regenerateGuardianSpecArtifact)(root, write);
   // Repair hash bindings so the disposition binding is current before the
   // test-inventory generation validates it. Then regenerate the test
   // inventory (which atomically writes the inventory file AND updates the
   // root-policy inventory-hash pin). Then repair bindings AGAIN to verify
   // consistency after the inventory write. This makes `harness regenerate`
   // the single command that updates ALL artifacts.
-  repairAllBindings(root, { write });
-  const testInventory = await regenerateTestInventory(root, write);
-  const hashBindings = repairAllBindings(root, { write });
+  starting(repairAllBindings)(root, { write });
+  const testInventory = await starting(regenerateTestInventory)(root, write);
+  const hashBindings = starting(repairAllBindings)(root, { write });
   // The registrar write runs BEFORE the auto-generator snapshot so the report
   // reflects the final on-disk state. The auto-generator sources its binding
   // baselines from the hash-binding registry (file-truthful), so the repairs
   // above are visible to it even though ROOT_POLICY was imported at process
   // start.
-  const moduleRegistrar = generateModuleRegistrarReport(root, { write });
-  const autoGenerator = generateAutoGeneratorReport(root);
+  const moduleRegistrar = starting(generateModuleRegistrarReport)(root, { write });
+  const autoGenerator = starting(generateAutoGeneratorReport)(root);
   // Regenerate the config-document schema artifact (`traceability/config-
   // document-schema.json`). When `src/kernel/config-contracts.ts` changes, the
   // artifact drifts from the on-disk JSON file; it is rebuilt from the on-disk
@@ -948,7 +961,7 @@ export async function harnessRegenerate(
   // matches the byte-format the test
   // (`test/config/config-contracts.test.ts`) expects (no pretty-printing
   // drift).
-  const schemaArtifact = regenerateConfigSchemaArtifact(root, write);
+  const schemaArtifact = starting(regenerateConfigSchemaArtifact)(root, write);
   // The pin-authority arm: re-derive every source-authority pin the
   // hash-binding registry cannot carry (the `{path, byteLength, sha256}`
   // object pins — handoff semantic owners, the planned-node-test source
@@ -957,34 +970,34 @@ export async function harnessRegenerate(
   // separate script by hand — the hand-maintained-pin defect. Runs as a
   // subprocess so the builder-layer driver (and the test-realm planned-node
   // authority) stays out of the runtime import graph.
-  const pinAuthorities = await regeneratePinAuthorities(root, write);
+  const pinAuthorities = await starting(regeneratePinAuthorities)(root, write);
   // The ratchet arm: every shrink-only baseline pruned against its guard's
   // scan, so a debt that fell leaves its list without a hand edit (a2b-design H2).
-  const ratchetBaselines = await regenerateRatchetBaselines(root, write);
+  const ratchetBaselines = await starting(regenerateRatchetBaselines)(root, write);
   // The decision index: rebuilt from the decision files' front matter.
-  const decisionIndex = await regenerateDecisionIndex(root, write);
+  const decisionIndex = await starting(regenerateDecisionIndex)(root, write);
   // The task board: rendered from the structured tracker items.
-  const trackerBoard = syncTrackerBoard(trackedTop(root), write);
+  const trackerBoard = starting(syncTrackerBoard)(trackedTop(root), write);
   // The roadmap page's status blocks: the other generated view of the tracker items, right after the board.
-  const roadmapPage = await regenerateRoadmapPage(root, write);
+  const roadmapPage = await starting(regenerateRoadmapPage)(root, write);
   // The shipped hooks: each canonical hook's text, from its owner.
-  const shippedHooks = await regenerateShippedHooks(root, write);
+  const shippedHooks = await starting(regenerateShippedHooks)(root, write);
   // The evidence ignore rule: derived from the tracked evidence manifests.
-  const evidenceIgnore = regenerateEvidenceIgnore(root, write);
+  const evidenceIgnore = starting(regenerateEvidenceIgnore)(root, write);
   // The forge's generated files: the App manifests and their index, from the registry and the `forge` section.
-  const forgeFiles = regenerateForgeFiles(root, write);
+  const forgeFiles = starting(regenerateForgeFiles)(root, write);
   // The frozen roots' pinned content: a change there is a manifest change the diff shows.
-  const frozenRecords = syncFrozenRecords(trackedTop(root), write);
+  const frozenRecords = starting(syncFrozenRecords)(trackedTop(root), write);
   // The community health files and forms, from their sources (before the inventory digests them).
-  const communityFiles = regenerateCommunityFiles(root, write);
+  const communityFiles = starting(regenerateCommunityFiles)(root, write);
   // The service worker's cache digest, after every arm that may change a public asset.
-  const serviceWorkerDigest = await regenerateServiceWorkerDigest(root, write);
+  const serviceWorkerDigest = await starting(regenerateServiceWorkerDigest)(root, write);
   // The front doors, from the brand sources (validated whole), before the inventory digests the README.
-  const frontDoors = await regenerateFrontDoors(root, write);
+  const frontDoors = await starting(regenerateFrontDoors)(root, write);
   // The canonical artifact inventory, LAST: every governed file the arms above
   // rewrote (the test inventory, the traces) must
   // be at its final bytes before its digest is recorded.
-  const artifactManifest = await regenerateArtifactManifest(root, write);
+  const artifactManifest = await starting(regenerateArtifactManifest)(root, write);
   const output: HarnessRegenerateOutput = deepFreeze({ autoGenerator, moduleRegistrar, hashBindings, testInventory, dispositionAutoAdd, dispositionManifest, schemaArtifact, pinAuthorities, ratchetBaselines, decisionIndex, trackerBoard, roadmapPage, shippedHooks, evidenceIgnore, forgeFiles, frozenRecords, communityFiles, serviceWorkerDigest, frontDoors, guardianSpecArtifact, artifactManifest });
   // In write mode the status is derived from POST-WRITE state: every binding
   // repaired, the registrar left the manifest clean, the inventory was
@@ -1688,7 +1701,7 @@ async function bundleFreshnessStep(root: string): Promise<CheckStepResult> {
  * landed through every required check and left the suite running nothing
  * (#417). Asked here, it is refused before it lands.
  */
-async function candidateFormatStep(root: string): Promise<CheckStepResult> {
+export async function candidateFormatStep(root: string): Promise<CheckStepResult> {
   let answer: ScriptAnswer;
   try {
     answer = await runScriptSubprocess(root, "scripts/verification/candidate-manifest.ts", ["--root", ".", "--verdict"]);
