@@ -19,6 +19,7 @@ The `tests/helpers/` folder of the development surface.
 - `budget-verdict.ts` — tHE VERDICT MOVED; THE DOOR STAYED. The runtime budget's decision logic — summary judgment, the three run-cost gates, the sustained-condition streak,….
 - `client-writes.ts` — tHE WRITE-DOOR SCANNERS — one owner for "which `client.ts` calls change the world, and which module owes the read-only assertion". WHY THIS EXISTS AS….
 - `data-loss-helpers.ts` — shared helpers for the data-loss mechanical tests.
+- `data-only-shell-policy.mjs` — the shared Bash data-processing policy for privileged failure reporting; uses the canonical parser and caller-supplied declared labels without registering a test suite.
 - `dossier-floor.ts` — the guard-dossier ratchet's tracked content floor: canonical per-guard fact lines, absent/corrupt refusals, and the pure judge. The only writer is `npm run dossier-floor:update` (`scripts/testing/update-dossier-floor.ts`); a test run never writes it.
 - `egress-id-corpus.ts` — the settings ids whose own egress is at risk — the shared oracle for the wire-level redaction arms (the served settings ids the raw detector would corrupt), consumed by the schema-wire suite and the block-door suite.
 - `error-scan.ts` — shared error-mapping scan helpers for the prevention test suite.

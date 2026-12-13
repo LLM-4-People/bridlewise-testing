@@ -10,6 +10,8 @@ import { isAlias, isMap, isPair, isScalar, isSeq, LineCounter, parseDocument, vi
 import { requiredChecks } from "../../engine/src/workflow/forge/plan.ts";
 import { walk } from "../../engine/scripts/verification/source-walk.ts";
 import { commandSubstitutions, networkInstalls, shellCommands, shellWords } from "../helpers/network-install.ts";
+import { dataOnlyShellViolations } from "../helpers/data-only-shell-policy.mjs";
+import { readLabels } from "../../engine/src/workflow/community/labels.ts";
 
 /**
  * THE WORKFLOW POLICY: rules every GitHub Actions workflow in the tree obeys.
@@ -43,8 +45,9 @@ import { commandSubstitutions, networkInstalls, shellCommands, shellWords } from
  * pull-request-controlled value anywhere (a checkout's `ref`, an `env` at any
  * level, a job output, `run` text) and never fetches, checks out or reads a
  * pull request's head. The one exception is a declared data-only job, whose
- * declared env variables may carry such values into an issue's text while it
- * checks out nothing; its run text gets no exemption.
+ * script derives identity from authenticated JSON metadata while it
+ * checks out nothing. Metadata reads in that job require the existing
+ * Bash parser's data-flow checks; inline outsider expressions stay refused.
  *
  * No script splices outsider text (github-only §10.1, script injection): in
  * EVERY workflow, privileged or not, an outsider-controlled expression
@@ -381,21 +384,28 @@ const PRIVILEGED_EVENTS = new Set([
 /** An expression whose value a pull request (a fork) controls: its head commit, branch or repository, or a dispatch payload. */
 const PULL_REQUEST_CONTROLLED = /github\.event\.(?:workflow_run\.(?:head_|pull_requests)|pull_request\.head|check_suite\.(?:head_|pull_requests)|check_run\.(?:head_sha|pull_requests|check_suite\.(?:head_|pull_requests))|deployment(?:_status)?\.|status\.(?:sha|branches|commit)|client_payload|issue\.pull_request)|github\.head_ref/iu;
 /** Text (a run step, a ref, an env value) that fetches, checks out or reads a pull request's head, however the value got there. */
-const HEAD_IN_RUN = /\bpull\/\S*\/(?:head|merge)\b|refs\/pull\/|\bgh\s+pr\s+checkout\b|\bhead_(?:sha|branch|ref|repository)\b|\bpull_requests\b|\bclient_payload\b/u;
+const HEAD_REF_IN_RUN = /\bpull\/\S*\/(?:head|merge)\b|refs\/pull\/|\bgh\s+pr\s+checkout\b|\bclient_payload\b/u;
+const HEAD_IN_RUN = new RegExp(`${HEAD_REF_IN_RUN.source}|\\bhead_(?:sha|branch|ref|repository)\\b|\\bpull_requests\\b`, "u");
 /**
  * The ONE declared data-only path: a job that reads pull-request-controlled
  * values only as data (into an issue's text), with no checkout and no git
- * fetch of any kind. Each entry names the job, the env variables that carry
- * the values, and why; an entry that names nothing live is itself refused.
+ * fetch of any kind. Each entry names the metadata-only job and its reason;
+ * an entry that names nothing live is itself refused.
  */
 const DATA_ONLY = new Map([
   [".github/workflows/reusable-workflow-failure.yml", {
     job: "report",
-    variables: ["HEAD_SHA", "HEAD_BRANCH", "PR_NUMBER"],
-    why: "the failure reporter writes the failed run's commit, branch and pull-request number into an issue's text; it checks out nothing and fetches nothing",
+    why: "the failure reporter derives run and scope identity from authenticated JSON metadata and checks out or executes no fetched code",
   }],
 ]);
-const CHECKOUT = /^actions\/checkout@/iu;
+/**
+ * Head metadata stays JSON data in the declared reporter. Literal data tools,
+ * immutable programs and queries, scalar arguments and no file/code execution
+ * are checked through the existing Bash grammar. This is a static early check.
+ */
+const DATA_LABELS = new Set(readLabels(ROOT).map((label) => label.name.toLowerCase()));
+
+
 const GIT_FETCH = /\bgit\s+(?:fetch|checkout|switch|clone|pull|worktree)\b|\bgh\s+(?:pr|repo)\s+(?:checkout|clone)\b/iu;
 
 /** Every string of a parsed value, with where it sits (`jobs.x.steps[0].run`). */
@@ -451,14 +461,34 @@ function forkSafetyViolations(workflow, workflows = [workflow]) {
   const document = parseDocument(workflow.text).toJS() ?? {};
   const dataOnly = DATA_ONLY.get(workflow.path);
   const dataJob = dataOnly === undefined ? undefined : document.jobs?.[dataOnly.job];
-  const dataJobClean = dataJob !== undefined && !(dataJob.steps ?? []).some((step) => (typeof step?.uses === "string" && CHECKOUT.test(step.uses)) || (typeof step?.run === "string" && GIT_FETCH.test(step.run)));
-  // Inside the declared data-only job (and only while it checks out and fetches nothing), its declared env
-  // variables may carry the values; its run text gets no exemption (it reads them as $VARIABLES).
-  const declared = (path) => dataOnly !== undefined && dataJobClean && dataOnly.variables.some((variable) => path === `jobs.${dataOnly.job}.env.${variable}`);
+  const metadataRuns = new Set();
+  let dataJobClean = dataJob !== undefined;
+  if (dataJob !== undefined) {
+    if (dataJob.env?.TMPDIR !== undefined) {
+      dataJobClean = false;
+      violations.push(`${workflow.path}: the runner temporary root must be bound at step.env, where the runner context is available`);
+    }
+    for (const [index, step] of (dataJob.steps ?? []).entries()) {
+      const at = `jobs.${dataOnly.job}.steps[${String(index)}].run`;
+      const shell = step?.shell ?? dataJob.defaults?.run?.shell ?? document.defaults?.run?.shell;
+      const reasons = typeof step?.run !== "string" || step?.uses !== undefined
+        ? ["the data-only job may run only its Bash data-processing script"]
+        : shell !== "bash" ? ["the data-only script needs an explicit Bash shell"]
+          : dataOnlyShellViolations(step.run, DATA_LABELS);
+      if (step?.env?.TMPDIR !== "${{ runner.temp }}") reasons.push("the data-only script needs its temporary root from the trusted runner step context");
+      if (typeof step?.run === "string" && (GIT_FETCH.test(step.run) || HEAD_REF_IN_RUN.test(step.run))) reasons.push("the data-only script fetches or names a head ref or dispatch payload");
+      if (reasons.length > 0) {
+        dataJobClean = false;
+        violations.push(...reasons.map((reason) => `${workflow.path}: ${at}: ${reason}`));
+      } else metadataRuns.add(at);
+    }
+  }
+  // Only AST-checked JSON metadata in this job's run text is special.
+  // Outsider-controlled expressions, including env indirection, are refused.
   for (const { path, value } of stringsOf(document)) {
-    if (path === "on" || path.startsWith("on.") || declared(path)) continue;
+    if (path === "on" || path.startsWith("on.")) continue;
     if (PULL_REQUEST_CONTROLLED.test(value)) violations.push(`${workflow.path}: ${path} names a value a pull request controls (${value.trim().split("\n")[0]}) in a run that holds the base repository's privilege`);
-    else if (HEAD_IN_RUN.test(value)) violations.push(`${workflow.path}: ${path} fetches, checks out or reads a pull request's head in a run that holds the base repository's privilege`);
+    else if (HEAD_IN_RUN.test(value) && !(dataJobClean && metadataRuns.has(path) && !HEAD_REF_IN_RUN.test(value))) violations.push(`${workflow.path}: ${path} fetches, checks out or reads a pull request's head in a run that holds the base repository's privilege`);
   }
   return violations;
 }
@@ -1005,8 +1035,8 @@ test("every live workflow is fork-safe, and the data-only path names a live job"
   for (const [path, entry] of DATA_ONLY) {
     const workflow = workflows.find((candidate) => candidate.path === path);
     assert.ok(workflow !== undefined, `the data-only entry ${path} names no workflow`);
-    const env = parseDocument(workflow.text).toJS()?.jobs?.[entry.job]?.env ?? {};
-    for (const variable of entry.variables) assert.ok(variable in env, `the data-only entry ${path} names ${entry.job}.env.${variable}, which is gone`);
+    const job = parseDocument(workflow.text).toJS()?.jobs?.[entry.job];
+    assert.ok(job !== undefined, `the data-only entry ${path} names no job ${entry.job}`);
   }
 });
 
@@ -1048,17 +1078,94 @@ test("fork-safety refuses every planted bypass and passes the near misses", () =
   assert.ok(plant(`on: workflow_run\nenv:\n  REF: \${{ github.event.workflow_run.head_sha }}\njobs:\n  j:\n    runs-on: x\n${checkout("        with:\n          ref: ${{ env.REF }}\n")}`).length >= 1, "workflow-level env");
   assert.ok(plant(`on: workflow_run\njobs:\n  prep:\n    runs-on: x\n    outputs:\n      sha: \${{ github.event.workflow_run.head_sha }}\n    steps: []\n  j:\n    needs: prep\n    runs-on: x\n${checkout("        with:\n          ref: ${{ needs.prep.outputs.sha }}\n")}`).length >= 1, "a job output");
   // 4. The data-only path holds only for its declared job and only while it checks nothing out.
-  const failureReporter = (steps) => ({ path: ".github/workflows/reusable-workflow-failure.yml", text: `on: workflow_call\njobs:\n  report:\n    runs-on: x\n    env:\n      HEAD_SHA: \${{ github.event.workflow_run.head_sha }}\n      HEAD_BRANCH: \${{ github.event.workflow_run.head_branch }}\n      PR_NUMBER: \${{ github.event.workflow_run.pull_requests[0].number }}\n    steps:\n${steps}` });
+  const failureReporter = (steps) => ({ path: ".github/workflows/reusable-workflow-failure.yml", text: `on: workflow_call\njobs:\n  report:\n    runs-on: x\n    defaults:\n      run:\n        shell: bash\n    env:\n      RUN_ID: \${{ github.event.workflow_run.id }}\n    steps:\n${steps}` });
   const reporterCaller = { path: ".github/workflows/workflow-failure-issue.yml", text: "on: workflow_run\njobs:\n  report:\n    uses: ./.github/workflows/reusable-workflow-failure.yml\n" };
-  const clean = failureReporter("      - run: gh issue create --body \"$HEAD_SHA\"\n");
+  const clean = failureReporter("      - env:\n          TMPDIR: ${{ runner.temp }}\n        run: gh issue create --body \"$RUN_ID\"\n");
   assert.deepEqual(forkSafetyViolations(clean, [clean, reporterCaller]), [], "the declared data-only job");
-  const fetching = failureReporter("      - run: git fetch origin \"$HEAD_SHA\"\n");
+  const fetching = failureReporter("      - env:\n          TMPDIR: ${{ runner.temp }}\n        run: git fetch origin \"$HEAD_SHA\"\n");
   assert.ok(forkSafetyViolations(fetching, [fetching, reporterCaller]).length >= 1, "a data-only job that fetches loses the exemption");
   // Near misses: a privileged run on main, a pull_request run checking out its own head, a plain push.
   assert.deepEqual(plant(job("workflow_run", checkout("        with:\n          ref: main\n"))), []);
   assert.deepEqual(plant(job("issue_comment", checkout(""))), []);
   assert.deepEqual(plant(job("pull_request", checkout("        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n"))), []);
   assert.deepEqual(plant(job("push", "    steps:\n      - run: git fetch origin main\n")), []);
+});
+
+test("declared metadata reads remain data through the whole workflow policy", () => {
+  const caller = { path: ".github/workflows/workflow-failure-issue.yml", text: JSON.stringify({ on: "workflow_run", jobs: { report: { uses: "./.github/workflows/reusable-workflow-failure.yml" } } }) };
+  const declared = (run) => ({ path: ".github/workflows/reusable-workflow-failure.yml", text: JSON.stringify({ on: "workflow_call", jobs: { report: {
+    "runs-on": "ubuntu-24.04", env: { RUN_ID: "${{ github.event.workflow_run.id }}" },
+    steps: [{ shell: "bash", env: { TMPDIR: "${{ runner.temp }}" }, run }],
+  } } }) });
+  const judge = (workflow) => forkSafetyViolations(workflow, [workflow, caller]);
+  const metadata = 'run="$(gh api -- "$endpoint")"\nsha="$(jq -r \'.head_sha\' <<< "$run")"\ngh issue create --body "$sha"';
+  assert.deepEqual(judge(declared(metadata)), [], "literal JSON programs, quoted data and explicit API option boundaries");
+  assert.deepEqual(judge(declared("filter='def scope: .head_sha;'\njq \"$filter scope\" <<< \"$json\"")), [], "one immutable JSON program may be composed into another literal program");
+  assert.deepEqual(judge(declared("gh api graphql -f query='query { viewer { login } }' -f owner=\"$owner\"")), [], "GraphQL variables remain data");
+  assert.deepEqual(judge(declared("gh api graphql -f query='query { viewer { login } }' -F number=\"+$number\"")), [], "a literal numeric prefix prevents typed-field local-file magic");
+  assert.deepEqual(judge(declared('gh issue create --label ci-failure --body "$body"')), [], "the literal reporter label comes from the existing label owner");
+  assert.deepEqual(judge(declared('gh issue create --body "$*"')), [], "quoted joined positional data supplies one argument");
+  assert.deepEqual(judge(declared('gh issue create --body "${#owned[@]}"')), [], "an array length is one scalar");
+  assert.deepEqual(judge(declared('gh issue create --body "$(printf \'%s\\n\' "${owned[@]}")"')), [], "quoted command output is one scalar; its nested formatter is checked separately");
+  for (const [why, script] of [
+    ["eval of an env-passed head", 'eval "$HEAD_SHA"'],
+    ["a sourced file", 'source "$file"'],
+    ["an interpreter", 'node -e "$code"'],
+    ["a shell interpreter", 'bash -c "$code"'],
+    ["a computed command", '"$program" "$HEAD_SHA"'],
+    ["a downloaded executable", './downloaded-program'],
+    ["a fetched JSON program", 'program="$(gh api -- "$endpoint")"\njq "$program" <<< "$json"'],
+    ["a reassigned JSON program", "filter='.head_sha'\nfilter=\"$data\"\njq \"$filter\" <<< \"$json\""],
+    ["a GraphQL mutation", "gh api graphql -f query='mutation { clearLabelsFromLabelable(input:{labelableId:\"x\"}){clientMutationId} }'"],
+    ["a later dynamic GraphQL field overriding a checked query", "gh api graphql -f query='query { viewer { login } }' -f \"$field\""],
+    ["a duplicate GraphQL query document", "gh api graphql -f query='query { viewer { login } }' -f query='query { viewer { login } }'"],
+    ["a typed field that could read a local file", "gh api graphql -f query='query { viewer { login } }' -F owner=\"$data\""],
+    ["an explicit typed local-file read", "gh api graphql -f query='query { viewer { login } }' -F owner=@file"],
+    ["an API method write", 'gh api --method POST -- "$endpoint"'],
+    ["an endpoint interpreted as an option", 'gh api "$endpoint"'],
+    ["an issue number interpreted as an option", 'gh issue close "$number"'],
+    ["an undeclared implicit label creation", 'gh issue create --label another-label --body "$body"'],
+    ["a fetched implicit label creation", 'gh issue create --label "$label" --body "$body"'],
+    ["a sorting compression executable", 'sort --compress-program "$program"'],
+    ["a computed read destination", 'read -r "$destination"'],
+    ["a computed local destination", 'local "$destination"'],
+    ["a process environment override", 'BASH_ENV="$file" gh api -- "$endpoint"'],
+    ["a temporary-root environment reassignment", 'TMPDIR="$data"\ngh api -- "$endpoint"'],
+    ["positional option expansion", 'body="$(jq -r \'.head_sha\' <<< "$json")"\nset -- "$body" --editor\ngh issue create --body "$@"'],
+    ["a concatenated positional option expansion", 'body="$(jq -r \'.head_sha\' <<< "$json")"\nset -- "$body" --editor\ngh issue create --body "prefix$@suffix"'],
+    ["function forwarding of positional options", 'body="$(jq -r \'.head_sha\' <<< "$json")"\nreport(){ gh issue create --body "$@"; }\nreport "$body" --editor'],
+    ["braced positional option expansion", 'gh issue create --body "${@}"'],
+    ["named array option expansion", 'gh issue create --body "${items[@]}"'],
+    ["shell arithmetic reevaluation", 'echo "$((value))"'],
+    ["a prompt expansion", 'echo "${value@P}"'],
+    ["a file write", 'printf "%s" "$data" > program'],
+    ["a dispatch payload", "jq -r '.client_payload' <<< \"$data\""],
+    ["an actual head ref", 'gh api -- "repos/example/repo/git/ref/refs/pull/1/head"'],
+    ["a malformed shell", 'if then'],
+  ]) assert.ok(judge(declared(script)).length > 0, why);
+  const action = declared(metadata);
+  const actionDocument = JSON.parse(action.text);
+  actionDocument.jobs.report.steps.push({ uses: "actions/checkout@0123456789abcdef0123456789abcdef01234567" });
+  assert.ok(judge({ ...action, text: JSON.stringify(actionDocument) }).length > 0, "an action use loses the data-only exemption");
+  const interpreter = JSON.parse(action.text);
+  interpreter.jobs.report.steps[0].shell = "node {0}";
+  assert.ok(judge({ ...action, text: JSON.stringify(interpreter) }).length > 0, "Bash syntax cannot certify a different interpreter");
+  const envIndirection = JSON.parse(action.text);
+  envIndirection.jobs.report.env.HEAD_SHA = "${{ github.event.workflow_run.head_sha }}";
+  assert.ok(judge({ ...action, text: JSON.stringify(envIndirection) }).length > 0, "head env indirection has no exemption");
+  const missingTempRoot = JSON.parse(action.text);
+  delete missingTempRoot.jobs.report.steps[0].env.TMPDIR;
+  assert.ok(judge({ ...action, text: JSON.stringify(missingTempRoot) }).length > 0, "an omitted temp root is refused");
+  const eventTempRoot = JSON.parse(action.text);
+  eventTempRoot.jobs.report.steps[0].env.TMPDIR = "${{ github.event.workflow_run.head_branch }}";
+  assert.ok(judge({ ...action, text: JSON.stringify(eventTempRoot) }).length > 0, "event data cannot choose a temp root");
+  const jobTempRoot = JSON.parse(action.text);
+  delete jobTempRoot.jobs.report.steps[0].env.TMPDIR;
+  jobTempRoot.jobs.report.env.TMPDIR = "${{ runner.temp }}";
+  assert.ok(judge({ ...action, text: JSON.stringify(jobTempRoot) }).length > 0, "runner context is unavailable at job.env; the binding belongs at step.env");
+  const outside = JSON.parse(action.text);
+  outside.jobs.another = { "runs-on": "ubuntu-24.04", steps: [{ shell: "bash", run: metadata }] };
+  assert.ok(judge({ ...action, text: JSON.stringify(outside) }).length > 0, "metadata outside the one declared job stays refused");
 });
 
 test("no live workflow inlines an outsider-controlled expression into a script", () => {
