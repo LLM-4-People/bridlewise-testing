@@ -84,6 +84,16 @@ source.
 - `source-walk.ts` — THE ownership-pruned source walk both suites use (`walk`, `walkTs`, `repositoryOwnedEntries`, `gitTrackedPaths`): prunes by the versioned ignore rules, takes declared narrowings (`ignore`, `exclude`, `experimentExclusion`), refuses a missing or ignored root, and refuses a result smaller than the git index for the same narrowing.
 - `event-loop-callbacks.ts` — the event-loop callback census (SCALE-CR1 C3, SCALE-CR1-FIX N3): every timer (bare or a member, e.g. `globalThis.setTimeout`), emitter/event-target listener (by name or computed), watch/request/listen callback, node-style completion callback (`COMPLETION_CALLBACK_APIS`: a stream's write/end, exec, the fs/crypto/zlib/dns forms; `get`/`request` of a node HTTP client) and `on<event> =` handler in `server/` and `engine/src/` registered through `guarded(owner, fn)` (or a promise settler); names resolved through their LEXICAL SCOPES (a same-named binding elsewhere, a reassigned `let`, a shadowing parameter are not guards); parsed with `@babel/parser`. The fault policy's doors (`processDoorFindings`, SCALE-CR1-FIX H2): `installProcessFaultPolicy` only in `FAULT_POLICY_DOORS`, and every `new Worker(` spelled `new Worker(...bootstrappedWorker(…))`. And the user-defined SQL function census (`sqliteUserFunctions`: closing a database inside one is a SIGSEGV). Judged by `tests/prevention/guarded-callbacks.test.ts` (counts 0, no allowlist).
 
+- `writing-code.ts` finds authored comments and displayed strings in JavaScript and TypeScript.
+- `writing-css.ts` locates displayed text and forced capitalization in stylesheets.
+- `writing-data.ts` locates authored labels and descriptions in structured metadata.
+- `writing-html.ts` locates visible text and accessible names in HTML.
+- `writing-markdown.ts` locates text in documents that combine Markdown, metadata and HTML.
+- `writing-markup.ts` routes Markdown and site source to their format parsers.
+- `writing-other.ts` finds authored comments in maintained scripts and native source.
+- `writing-sources.ts` checks introduced lines or audits the selected Git tree.
+- `writing-svelte.ts` locates static text in Svelte components.
+
 ## Where it lives
 
 The folder lives at `engine/scripts/verification/`.

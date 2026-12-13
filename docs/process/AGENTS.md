@@ -9,6 +9,8 @@ experimental developer preview and is not production ready.
 Read the [repository briefing](../../AGENTS.md). Every change follows the
 [workflow](WORKFLOW.md); the rules on this page bind it.
 
+Follow the [writing rules](../decisions/WRITING-STYLE-human-facing-text.md) when changing text that people will read.
+
 ## Evidence
 
 - Focused checks for the area you changed must pass after the final edit. A

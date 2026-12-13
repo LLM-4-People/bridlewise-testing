@@ -359,18 +359,22 @@ const REPOSITORY_GUARD = `"$root/${COMMIT_GUARD_REPOSITORY_PATH}"`;
 const HOOK_SHEBANG = "#!/bin/sh";
 
 /**
- * THE CANONICAL BODY of a guarded hook: the one text every guarded hook runs
- * (`set -e`, the root from git, then `exec` of the guard so its status IS the
- * hook's). `program` is the guard as the hook names it: the repository's own
- * (`"$root/engine/scripts/commit-guard.ts"`, the default) or, for a throwaway
- * repository, {@link COMMIT_GUARD_PATH}.
+ * Each hook runs the commit guard with the repository root. A message hook
+ * checks writing after the guard accepts the staged content and message.
+ * Fixtures may supply the absolute {@link COMMIT_GUARD_PATH}.
  */
 export function guardHookBody(hook: (typeof GUARDED_HOOKS)[number], program: string = REPOSITORY_GUARD): readonly string[] {
+  const checkWriting = hook === "commit-msg";
+  const runGuard = checkWriting ? "node" : "exec node";
   return Object.freeze([
     "set -e",
     "root=$(git rev-parse --show-toplevel)",
-    "exec node --experimental-strip-types \\",
+    `${runGuard} --experimental-strip-types \\`,
     `  ${[program, '"$root"', ...HOOK_GUARD_ARGUMENTS[hook]].join(" ")}`,
+    ...(checkWriting ? [
+      `guard=${program}`,
+      'exec node "${guard%/*}/verification/writing-sources.ts" --staged --root "$root"',
+    ] : []),
   ]);
 }
 
