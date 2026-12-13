@@ -4,8 +4,8 @@
  *
  *   - 64px closed → 280px open, from the token owner (the two heights are
  *     `--desk-h` / `--desk-open-h`, never literals in the component);
- *   - keyboard reachable: the grip is a real button carrying the platform
- *     chord in its label, and the desk chord toggles it;
+ *   - keyboard reachable: the grip is a real button with a visible name
+ *     and a platform chord in its tooltip, and the desk chord toggles it;
  *   - the ONE-REVEAL law is untouched: the panel outlet mounts only from
  *     the reveal frame and the desk opens ONLY from a user action — never
  *     from boot or from a live event;
@@ -13,6 +13,7 @@
  *     closes an open one (a jump is not a toggle).
  */
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { getByRole } from "@testing-library/svelte/pure";
 import { flushSync, mount, unmount } from "svelte";
 
 vi.mock("../../src/cockpit/shell/outlets.ts", async (importOriginal) => {
@@ -144,22 +145,20 @@ describe("the desk in the shell — gestures only, one-reveal intact", () => {
     expect(panelMounted()).toBe(false);
   });
 
-  test("the grip is keyboard reachable and teaches the platform chord", async () => {
-    const g = grip();
+  test("the grip keeps its visible name when toggled and teaches the platform chord", async () => {
+    const name = "Context & tools";
+    const g = getByRole(host, "button", { name, expanded: false });
     expect(g.tagName).toBe("BUTTON"); // focusable by construction, no tabindex hack
-    expect(g.getAttribute("aria-expanded")).toBe("false");
-    expect(g.getAttribute("aria-label")).toBe("Conversation setup");
+    expect(g.textContent?.trim()).toBe(name);
     expect(g.title).toMatch(/Ctrl\+\.|⌘\./);
 
-    // A keyboard activation of the focused grip (Enter on a button) opens it.
     g.focus();
     expect(document.activeElement).toBe(g);
     g.click();
     flushSync();
     await until(() => panelMounted());
     expect(rightMenu.get() === "setup").toBe(true);
-    expect(grip().getAttribute("aria-expanded")).toBe("true");
-    expect(grip().getAttribute("aria-label")).toBe("Conversation setup");
+    expect(getByRole(host, "button", { name, expanded: true })).toBe(g);
   });
 
   test("the desk chord toggles the desk both ways", async () => {

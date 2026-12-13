@@ -39,7 +39,7 @@
     <button type="button" class="verb model-summary" data-verb-id="composer.model" title="Choose the model for this conversation"
       onclick={() => openInspectorSection("setup-sec-model")}><span class="model-name">{model}</span><span aria-hidden="true">⌄</span></button>
     <button type="button" class="verb grip" data-verb-id="desk.toggle" data-chord-target="desk"
-      title={mouseTitleFor("desk")} aria-label="Conversation setup" aria-expanded={$rightMenu === "setup"}
+      title={mouseTitleFor("desk")} aria-expanded={$rightMenu === "setup"}
       onclick={() => toggleRightMenu("setup")} use:warmOnIntent={revealed && $rightMenu !== "setup" ? planForTarget("desk") : null}>Context & tools</button>
     <div class="gauge-slot">
       {#if gauge !== null}{@const Gauge = gauge}<Gauge {shell} />{/if}
