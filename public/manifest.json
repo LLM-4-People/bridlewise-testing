@@ -1,7 +1,7 @@
 {
-  "name": "bridlewise",
-  "short_name": "harness",
-  "description": "Web-based LLM coding harness — chat, tools, code intelligence, metrics, and timeline.",
+  "name": "Bridlewise",
+  "short_name": "Bridlewise",
+  "description": "Chat with a coding agent, review tool calls, and inspect the run timeline.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
