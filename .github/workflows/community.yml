@@ -16,8 +16,6 @@ on:
     types: [opened]
   push:
     branches: [main]
-  schedule:
-    - cron: "17 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -110,7 +108,7 @@ jobs:
 
   welcome-pulls:
     name: Welcome newcomers' pull requests
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: publish

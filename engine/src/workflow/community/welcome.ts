@@ -5,15 +5,14 @@
  * marker (`welcome-<n>`, `thanks-<n>`), so a re-run edits and never posts
  * twice.
  *
- * Who is "first" is GitHub's own count, asked through the search API (the
- * author's issues, pull requests or merged pull requests in this repository),
- * never guessed. `author_association` only chooses the greeting's words; it
- * authorises nothing. A bot is never greeted.
+ * Issues and first landings use GitHub's search counts. The open-pull-request
+ * pass selects newcomers by `author_association`, which also chooses the
+ * greeting's words; it authorises nothing. A bot is never greeted.
  *
  * Fork pull requests run CI on `pull_request` with a read-only token, so no
- * job triggered by one can comment: the pull-request welcome is a scheduled
- * pass over the open pull requests ({@link welcomeOpenPullRequests}), on
- * `main`'s code, never on a fork's.
+ * job triggered by one can comment. A maintainer requests the on-demand
+ * open-pull-request pass ({@link welcomeOpenPullRequests}) through the
+ * Community workflow's trusted repository checkout.
  */
 import { z } from "zod";
 
@@ -84,7 +83,7 @@ export async function welcomeIssue(executor: CommunityExecutor, payload: unknown
 
 const OPEN_PULL = z.looseObject({ number: z.number().int().positive(), user: USER, author_association: z.string() });
 
-/** Welcome every open pull request whose author is a newcomer (the scheduled pass; see the header). */
+/** Welcome every open pull request whose author is a newcomer (the on-demand pass; see the header). */
 export async function welcomeOpenPullRequests(executor: CommunityExecutor, maxPages: number): Promise<readonly WelcomeOutcome[]> {
   const pulls = await executor.client.paginate<unknown>({ path: `/repos/${executor.owner}/${executor.repository}/pulls`, query: { state: "open" } }, { maxPages, perPage: 100 });
   const templates = readReplyTemplates(executor.repositoryRoot);
