@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { buildAtlas, readInventory } from "../../scripts/floor/atlas.mjs";
 import { parse } from "yaml";
+import { JSDOM } from "jsdom";
 
 import { buildSiteSource } from "../../scripts/floor/site.mjs";
 import { buildStatus } from "../../scripts/floor/status.mjs";
@@ -57,7 +58,7 @@ test("the floor atlas reconciles its generated counts with tracked sources", () 
   assert.equal(serialized.includes(ROOT), false, "atlas must not leak an absolute checkout path");
 });
 
-test("the one site's source is this tree's docs/, with no second repository", async () => {
+test("the one site's source is this tree's docs/, with no second repository", async (t) => {
   const work = mkdtempSync(join(tmpdir(), "bridlewise-site-"));
   const out = join(work, "site");
   try {
@@ -93,6 +94,29 @@ test("the one site's source is this tree's docs/, with no second repository", as
     assert.equal(readFileSync(join(out, "product/moved.js"), "utf8"), 'location.replace("/bridlewise/");\n');
     assert.ok(result.pages > 100);
     assert.deepEqual(result.versions, []);
+    await t.test("the run page renders the record shipped beside its entry module", async () => {
+      const page = pathToFileURL(join(out, "run/index.html"));
+      const recordFile = new URL("run-record.json", page);
+      const record = JSON.parse(readFileSync(recordFile, "utf8"));
+      record.run.title = "A title supplied only by the JSON";
+      record.beats[0].title = "A beat supplied only by the JSON";
+      writeFileSync(recordFile, JSON.stringify(record));
+
+      const { window } = new JSDOM(readFileSync(page, "utf8"), { url: page.href });
+      const { document } = window;
+      window.matchMedia = () => ({ matches: false });
+      Object.assign(globalThis, { window, document });
+      try {
+        const entry = document.querySelector('script[type="module"][src]');
+        await import(entry.src);
+        assert.equal(document.querySelector("#run-title-label").textContent, record.run.title);
+        assert.ok(document.querySelector("#beat-list .beat").textContent.includes(record.beats[0].title));
+      } finally {
+        delete globalThis.window;
+        delete globalThis.document;
+        window.close();
+      }
+    });
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
