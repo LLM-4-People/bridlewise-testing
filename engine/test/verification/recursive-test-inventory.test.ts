@@ -511,6 +511,41 @@ test("inventory authority rejects omitted or renamed tests within a covered sour
     /does not exactly match the current test-source projection/u);
 });
 
+test("checking inventory digests releases file contents and still detects changed bytes", (t) => {
+  const root = temporaryRoot(t);
+  const a = "test/a.test.ts";
+  const b = "test/b.test.ts";
+  writeTest(root, a, 'test("one", () => undefined);\n');
+  writeTest(root, b, 'test("two", () => undefined);\n');
+  const inventory = buildTestInventory(root);
+  const snapshot = {
+    scope: inventory.scope,
+    recognizablePaths: listRecognizableTestPaths(root),
+    sourceHashes: new Map(inventory.tests.map((entry) => [entry.sourceId, entry.sourceHash])),
+  };
+
+  const completedSnapshots: unknown[] = [];
+  const observe = t.mock.method(Object, "freeze", new Proxy(Object.freeze, {
+    apply(target, receiver, args) {
+      const rows = args[0]?.sources;
+      if (Array.isArray(rows) && rows.length === 2 && rows[0].sourceId === a && rows[1].sourceId === b) {
+        completedSnapshots.push(rows);
+      }
+      return Reflect.apply(target, receiver, args);
+    },
+  }));
+  try {
+    assertTestInventorySourceSnapshot(root, inventory, snapshot);
+  } finally {
+    observe.mock.restore();
+  }
+  const digests = inventory.tests.map(({ sourceId, sourceHash }) => ({ sourceId, sourceHash }));
+  assert.deepEqual(completedSnapshots, [digests], "the completed verification snapshot retains only the source identities and digests");
+
+  writeTest(root, a, 'test("one", () => undefined); // Edited after discovery.\n');
+  assert.throws(() => assertTestInventorySourceSnapshot(root, inventory, snapshot), /source hash is invalid/u);
+});
+
 test("worker and coverage accounting reject skipped, cancelled, incomplete, duplicate, and forged inventory runs", async (t) => {
   const root = temporaryRoot(t);
   writeTest(root, "test/skipped.test.ts", [
