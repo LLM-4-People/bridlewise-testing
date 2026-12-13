@@ -9,13 +9,15 @@ permalink: /contribute/
 <section class="hero">
   <p class="eyebrow">Development floor <span class="dot" aria-hidden="true"></span> Contributor hub <span class="dot" aria-hidden="true"></span> AGPL-3.0</p>
   <h1>Build the harness.<br><span class="beam-text">Break it honestly.</span></h1>
-  <p class="lede">Bridlewise is built in the open, in one repository. Next to the product it carries the tests, prevention guards, benchmarks, decision records, and verification machinery. This page is where contributors start.</p>
+  <p class="lede">Bridlewise is built in the open. The development repository holds the source, tests, prevention guards, benchmarks, decisions, and verification machinery. Start contributions here{% if site.preview_pages_url and site.preview_pages_url != empty %}, or try the published product demo{% endif %}.</p>
   <div class="actions">
     <a class="button primary" href="{{ '/floor/help/' | relative_url }}">Find a way to help</a>
-    <a class="button" href="{{ '/floor/roadmap/' | relative_url }}">Read the roadmap</a>
-    <a class="button" href="{{ site.repository_url }}">Open the repository</a>
+    {% if site.preview_pages_url and site.preview_pages_url != empty %}
+    <a class="button" href="{{ site.preview_pages_url | append: 'run-preview/' | escape }}">Try the product demo</a>
+    {% endif %}
+    <a class="button" href="{{ site.repository_url }}">Open the development repository</a>
   </div>
-  <p class="hero-note">Node 24 · Linux first · public gate green · full suite incomplete · not production-ready</p>
+  <p class="hero-note">Node 24 · Linux first · <a href="{{ '/floor/status/' | relative_url }}">View status</a> · full suite incomplete · not production-ready</p>
 </section>
 
 <div class="callout-warning" role="note">
@@ -24,9 +26,9 @@ permalink: /contribute/
 
 <section class="section">
   <div class="section-head">
-    <p class="eyebrow">One repository</p>
-    <h2>The product and its floor live together.</h2>
-    <p class="section-lede">One repository, one site, one set of checks. The product is a projection of the same tree, never a second copy.</p>
+    <p class="eyebrow">Choose your destination</p>
+    <h2>Find the source and the published product.</h2>
+    <p class="section-lede">{% if site.repository_url != site.product_repository_url %}The development repository and its contributor site are separate from the published product repository.{% else %}The configured repository holds the development source and the published product.{% endif %} Use the development repository below for issues and pull requests.</p>
   </div>
   <div class="prose">
     <table>
@@ -34,9 +36,9 @@ permalink: /contribute/
         <tr><th>Part</th><th>What it is for</th><th>Start here</th></tr>
       </thead>
       <tbody>
-        <tr><td><strong><code>main</code></strong></td><td>The source: the product code, its tests, guards, benchmarks, decisions, and evidence records. Every change lands here through a pull request.</td><td><a href="{{ site.repository_url }}">Repository</a> · <a href="{{ '/floor/help/' | relative_url }}">How to help</a></td></tr>
-        <tr><td><strong><code>product</code></strong></td><td>The shipped tree, projected from <code>main</code> after each land. Releases are tagged on it.</td><td><a href="{{ site.repository_url }}/releases">Releases</a> · <a href="{{ '/quickstart/' | relative_url }}">Quickstart</a></td></tr>
-        <tr><td><strong>This site</strong></td><td>The product documentation and the floor pages, built from <code>docs/</code> on <code>main</code>. Each release keeps its own documentation.</td><td><a href="{{ '/' | relative_url }}">Product home</a> · <a href="{{ site.versions_url }}">Versions</a></td></tr>
+        <tr><td><strong>Development</strong></td><td>The source, tests, guards, benchmarks, decisions, and evidence records. Changes target this repository’s <code>main</code> through pull requests.</td><td><a href="{{ site.repository_url }}">Repository</a> · <a href="{{ site.repository_url }}/issues">Issues</a> · <a href="{{ site.repository_url }}/pulls">Pull requests</a></td></tr>
+        <tr><td><strong>Published product</strong></td><td>Inspect the published product repository{% if site.preview_pages_url and site.preview_pages_url != empty %}, or try the guided demo{% endif %}.</td><td>{% if site.preview_pages_url and site.preview_pages_url != empty %}<a href="{{ site.preview_pages_url | escape }}">Product home</a> · <a href="{{ site.preview_pages_url | append: 'run-preview/' | escape }}">Guided demo</a> · {% endif %}<a href="{{ site.product_repository_url }}">Product repository</a></td></tr>
+        <tr><td><strong>This contributor site</strong></td><td>The contributor hub, development documentation, and dated verification pages, built from <code>docs/</code> on development <code>main</code>.</td><td><a href="{{ '/floor/help/' | relative_url }}">How to help</a> · <a href="{{ '/floor/status/' | relative_url }}">Current status</a> · <a href="{{ site.versions_url }}">Documentation versions</a></td></tr>
       </tbody>
     </table>
   </div>
@@ -163,7 +165,7 @@ permalink: /contribute/
   </div>
   <div class="prose">
     <pre><code>git clone {{ site.repository_url }}.git
-cd bridlewise
+cd {{ site.repository | split: '/' | last }}
 npm ci
 npm --prefix engine ci
 npm run bootstrap:hooks
