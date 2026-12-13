@@ -195,27 +195,7 @@ export type ConcurrencyConfig = Readonly<{
  * multiplicative-decreases. Off by default so behavior is deterministic unless
  * a caller opts in.
  */
-export type AdaptiveConfig = Readonly<{
-  enabled?: boolean;
-  /** Floor the controller never goes below (default 1). */
-  minConcurrency?: number;
-  /** Ceiling the controller never exceeds (default 50). */
-  maxConcurrency?: number;
-  /** Additive increase step per calm window (default 1). */
-  increaseStep?: number;
-  /** Multiplicative decrease factor in (0, 1) (default 0.5). */
-  decreaseFactor?: number;
-  /** Error-rate fraction above which the controller decreases (default 0.5). */
-  errorThreshold?: number;
-  /** Sample window size before a decision is made (default 20). */
-  sampleWindow?: number;
-  /** Avg latency (ms) below which the controller increases (default 1000). */
-  fastLatencyMs?: number;
-  /** Avg latency (ms) above which the controller decreases (default 10000). */
-  slowLatencyMs?: number;
-  /** How much a rate-limit (429) error counts toward the error rate (default 1.0). */
-  rateLimitWeight?: number;
-}>;
+export type AdaptiveConfig = Readonly<Partial<z.output<typeof ADAPTIVE_CONFIG_SCHEMA>>>;
 
 export type LLMConfig = Readonly<{
   baseUrl: string;
@@ -356,7 +336,7 @@ const DEFAULT_QUEUE: Readonly<Required<QueueConfig>> = Object.freeze({
  * `concurrencyPolicy`, and that field is the answer. */
 const DEFAULT_CONCURRENCY_POLICY: Readonly<ConcurrencyConfig> = Object.freeze({});
 
-export const DEFAULT_ADAPTIVE: Readonly<Required<AdaptiveConfig>> = Object.freeze({
+export const DEFAULT_ADAPTIVE = Object.freeze({
   enabled: false,
   minConcurrency: 1,
   maxConcurrency: 50,
@@ -367,6 +347,27 @@ export const DEFAULT_ADAPTIVE: Readonly<Required<AdaptiveConfig>> = Object.freez
   fastLatencyMs: 1000,
   slowLatencyMs: 10_000,
   rateLimitWeight: 1,
+});
+
+/** Resolve and validate the complete profile before the client creates its controller. */
+const ADAPTIVE_CONFIG_SCHEMA = z.strictObject({
+  enabled: z.boolean().default(DEFAULT_ADAPTIVE.enabled),
+  minConcurrency: z.number().int().positive().default(DEFAULT_ADAPTIVE.minConcurrency),
+  maxConcurrency: z.number().int().positive().default(DEFAULT_ADAPTIVE.maxConcurrency),
+  increaseStep: z.number().int().positive().default(DEFAULT_ADAPTIVE.increaseStep),
+  decreaseFactor: z.number().gt(0).lt(1).default(DEFAULT_ADAPTIVE.decreaseFactor),
+  errorThreshold: z.number().min(0).max(1).default(DEFAULT_ADAPTIVE.errorThreshold),
+  sampleWindow: z.number().int().positive().default(DEFAULT_ADAPTIVE.sampleWindow),
+  fastLatencyMs: z.number().nonnegative().default(DEFAULT_ADAPTIVE.fastLatencyMs),
+  slowLatencyMs: z.number().nonnegative().default(DEFAULT_ADAPTIVE.slowLatencyMs),
+  rateLimitWeight: z.number().nonnegative().default(DEFAULT_ADAPTIVE.rateLimitWeight),
+}).superRefine((profile, context) => {
+  if (profile.minConcurrency > profile.maxConcurrency) {
+    context.addIssue({ code: "custom", path: ["minConcurrency"], message: "must be <= adaptive.maxConcurrency" });
+  }
+  if (profile.fastLatencyMs > profile.slowLatencyMs) {
+    context.addIssue({ code: "custom", path: ["fastLatencyMs"], message: "must be <= adaptive.slowLatencyMs" });
+  }
 });
 
 export type ResolvedLLMConfig = Readonly<{
@@ -422,8 +423,8 @@ export function resolveQueueConfig(
 }
 
 export function resolveLLMConfig(config: LLMConfig): ResolveResult {
-  const error = validateLLMConfig(config);
-  if (error !== null) return { config: null, error };
+  const inspected = inspectLLMConfig(config);
+  if (inspected.error !== null) return { config: null, error: inspected.error };
   const maxRetries: Record<ErrorType, number> = { ...DEFAULT_MAX_RETRIES };
   if (config.maxRetries) {
     for (const key of Object.keys(config.maxRetries) as ErrorType[]) {
@@ -453,10 +454,6 @@ export function resolveLLMConfig(config: LLMConfig): ResolveResult {
     perModel: { ...Object.fromEntries((config.models ?? []).filter(m => m.concurrency !== undefined).map(m => [m.model, m.concurrency!])), ...config.concurrencyPolicy?.perModel },
     perProvider: { ...Object.fromEntries((config.providers ?? []).filter(p => p.concurrency !== undefined).map(p => [p.id, p.concurrency!])), ...config.concurrencyPolicy?.perProvider },
   };
-  const adaptive: Required<AdaptiveConfig> = {
-    ...DEFAULT_ADAPTIVE,
-    ...(config.adaptive ?? {}),
-  };
   const resolved: ResolvedLLMConfig = Object.freeze({
     baseUrl: trimTrailingSlash(config.baseUrl),
     apiKey: config.apiKey,
@@ -480,12 +477,28 @@ export function resolveLLMConfig(config: LLMConfig): ResolveResult {
     providers: deepFreeze((config.providers ?? []).map(provider => ({ ...provider, requestDefaults: snapshotResponseDefaults(provider.requestDefaults), ...(provider.headers === undefined ? {} : { headers: { ...provider.headers } }), ...(provider.retries === undefined ? {} : { retries: { ...provider.retries } }) }))),
     queue: Object.freeze(queue),
     concurrencyPolicy: deepFreeze(concurrencyPolicy),
-    adaptive: Object.freeze(adaptive),
+    adaptive: inspected.adaptive,
   });
   return { config: resolved, error: null };
 }
 
 export function validateLLMConfig(config: LLMConfig): string | null {
+  return inspectLLMConfig(config).error;
+}
+
+function inspectLLMConfig(config: LLMConfig):
+  | Readonly<{ error: string; adaptive: null }>
+  | Readonly<{ error: null; adaptive: Readonly<Required<AdaptiveConfig>> }> {
+  const error = validateBaseLLMConfig(config);
+  if (error !== null) return { error, adaptive: null };
+  const profile = ADAPTIVE_CONFIG_SCHEMA.safeParse(config.adaptive === undefined ? {} : config.adaptive);
+  if (!profile.success) {
+    return { error: profile.error.issues.map((issue) => `adaptive${issue.path.length === 0 ? "" : `.${issue.path.join(".")}`}: ${issue.message}`).join("; "), adaptive: null };
+  }
+  return { error: null, adaptive: Object.freeze(profile.data) };
+}
+
+function validateBaseLLMConfig(config: LLMConfig): string | null {
   if (typeof config.baseUrl !== "string" || config.baseUrl.length === 0) return "baseUrl must be a non-empty string";
   if (!isProviderBaseUrl(config.baseUrl)) return "baseUrl must be an HTTP(S) URL without user information, query or fragment";
   if (config.responsesPath !== undefined && !isResponsesPath(config.responsesPath)) return "responsesPath must be an absolute path without query or fragment";
@@ -573,31 +586,6 @@ export function validateLLMConfig(config: LLMConfig): string | null {
     }
     if (cp.global !== undefined && (!Number.isInteger(cp.global) || cp.global < 1)) {
       return "concurrencyPolicy.global must be an integer >= 1";
-    }
-  }
-  if (config.adaptive !== undefined) {
-    const a = config.adaptive;
-    if (a.enabled !== undefined && typeof a.enabled !== "boolean") return "adaptive.enabled must be a boolean";
-    if (a.minConcurrency !== undefined && (!Number.isInteger(a.minConcurrency) || a.minConcurrency < 1)) return "adaptive.minConcurrency must be an integer >= 1";
-    if (a.maxConcurrency !== undefined && (!Number.isInteger(a.maxConcurrency) || a.maxConcurrency < 1)) return "adaptive.maxConcurrency must be an integer >= 1";
-    if (a.minConcurrency !== undefined && a.maxConcurrency !== undefined && a.minConcurrency > a.maxConcurrency) {
-      return "adaptive.minConcurrency must be <= adaptive.maxConcurrency";
-    }
-    if (a.increaseStep !== undefined && (!Number.isInteger(a.increaseStep) || a.increaseStep < 1)) return "adaptive.increaseStep must be an integer >= 1";
-    if (a.decreaseFactor !== undefined && (!Number.isFinite(a.decreaseFactor) || a.decreaseFactor <= 0 || a.decreaseFactor >= 1)) {
-      return "adaptive.decreaseFactor must be in (0, 1)";
-    }
-    if (a.errorThreshold !== undefined && (!Number.isFinite(a.errorThreshold) || a.errorThreshold < 0 || a.errorThreshold > 1)) {
-      return "adaptive.errorThreshold must be in [0, 1]";
-    }
-    if (a.sampleWindow !== undefined && (!Number.isInteger(a.sampleWindow) || a.sampleWindow < 1)) return "adaptive.sampleWindow must be an integer >= 1";
-    if (a.fastLatencyMs !== undefined && (!Number.isFinite(a.fastLatencyMs) || a.fastLatencyMs < 0)) return "adaptive.fastLatencyMs must be >= 0";
-    if (a.slowLatencyMs !== undefined && (!Number.isFinite(a.slowLatencyMs) || a.slowLatencyMs < 0)) return "adaptive.slowLatencyMs must be >= 0";
-    if (a.fastLatencyMs !== undefined && a.slowLatencyMs !== undefined && a.fastLatencyMs > a.slowLatencyMs) {
-      return "adaptive.fastLatencyMs must be <= adaptive.slowLatencyMs";
-    }
-    if (a.rateLimitWeight !== undefined && (!Number.isFinite(a.rateLimitWeight) || a.rateLimitWeight < 0)) {
-      return "adaptive.rateLimitWeight must be >= 0";
     }
   }
   return null;

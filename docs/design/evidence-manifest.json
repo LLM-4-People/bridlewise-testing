@@ -1,0 +1,24 @@
+{
+  "schema": "bridlewise-evidence-manifest/v1",
+  "entries": [
+    {"path":"docs/design/evidence/adaptive-concurrency/after-effective-profile-final.log","sha256":"8d167465a6c3080e47ac5dcf919ad92eea807814756b6ab222f8c855c73b6b8c","size":4693,"mode":"0644"},
+    {"path":"docs/design/evidence/adaptive-concurrency/after-effective-profile.log","sha256":"84b53fe3a1ae4024f83a4919d9a88be79352511f4e2c42e4813ca5720843b8a2","size":4692,"mode":"0644"},
+    {"path":"docs/design/evidence/adaptive-concurrency/after-queue-file-initial-bound.log","sha256":"a9f35b54faf7d1a3bbbf80aee9c798fe5cabbe34ba4e07f7ac5582e9b7e44900","size":12302,"mode":"0644"},
+    {"path":"docs/design/evidence/adaptive-concurrency/after-queue-file.log","sha256":"1d04e82b803b7f3f6510f10252855e7c55be6f239a3fa74454c5e0f8060be53e","size":12134,"mode":"0644"},
+    {"path":"docs/design/evidence/adaptive-concurrency/author-subject-2cd59e52bdd352b75820b7a1beecaa705df35f0aa605c626cbbe3aacc7fc19ee.json","sha256":"2cd59e52bdd352b75820b7a1beecaa705df35f0aa605c626cbbe3aacc7fc19ee","size":5087,"mode":"0644"},
+    {"path":"docs/design/evidence/adaptive-concurrency/author-subject-4a25ef526f0a30370d64195852c6fbe4e3a9817a25d8116a04ba9f644ee7bab2.json","sha256":"4a25ef526f0a30370d64195852c6fbe4e3a9817a25d8116a04ba9f644ee7bab2","size":4344,"mode":"0644"},
+    {"path":"docs/design/evidence/adaptive-concurrency/author-subject-b2c0da0be3709c1d995d32455755246092dec56486ff567725d16984644572fa.json","sha256":"b2c0da0be3709c1d995d32455755246092dec56486ff567725d16984644572fa","size":5382,"mode":"0644"},
+    {"path":"docs/design/evidence/adaptive-concurrency/before-effective-profile.log","sha256":"fcb45d8f768e8faf20fbc027569eae1a4cdebd248fcfb192674ea17433c8f626","size":6431,"mode":"0644"},
+    {"path":"docs/design/evidence/adaptive-concurrency/before-initial-queue.log","sha256":"e827a327167b0c8a8afe540939702f9656ec28c85f6b2e18436f701477a67da1","size":1294,"mode":"0644"},
+    {"path":"docs/design/evidence/adaptive-concurrency/canonical-roadmap-before-record-correction.log","sha256":"2dc0bf4e1a404f675495cf842c600267b2e09469b3dc7b55fb9034beb3d490d3","size":180,"mode":"0644"},
+    {"path":"docs/design/evidence/adaptive-concurrency/engine-typecheck-after-type-fix.log","sha256":"01d9abfba481ed69211fe29da472b8c6b2cfebebe4d030f7e5e69404db83c4d8","size":529,"mode":"0644"},
+    {"path":"docs/design/evidence/adaptive-concurrency/engine-typecheck-initial-bound.log","sha256":"01d9abfba481ed69211fe29da472b8c6b2cfebebe4d030f7e5e69404db83c4d8","size":529,"mode":"0644"},
+    {"path":"docs/design/evidence/adaptive-concurrency/engine-typecheck.log","sha256":"f37f0f6bd8621c06a301252e2032c3cd4615706279ed8aed2c0b504e91ffd683","size":2182,"mode":"0644"},
+    {"path":"docs/design/evidence/adaptive-concurrency/governed-export-before.log","sha256":"1ce3fdf7f1718740ead8f37ab98ac4a61a7b5a87dec08d1982f8c2688234cd24","size":256,"mode":"0644"},
+    {"path":"docs/design/evidence/adaptive-concurrency/governed-source-initial-bound.log","sha256":"f730501926684387207d5e0987f26ef351be9da1e60ff280418022ae8e67f605","size":299,"mode":"0644"},
+    {"path":"docs/design/evidence/adaptive-concurrency/independent-correctness-15235f9b3077a9830b1f2ee612b35a5110cb200da9aae6c188a3b8e78bc6fcf8.json","sha256":"15235f9b3077a9830b1f2ee612b35a5110cb200da9aae6c188a3b8e78bc6fcf8","size":1550,"mode":"0644"},
+    {"path":"docs/design/evidence/adaptive-concurrency/roadmap-before-record-correction.log","sha256":"b9a39472776272c8573dfb5f4bd8598f634582ad87d2b6c7792abeee4cb5c028","size":229,"mode":"0644"},
+    {"path":"docs/design/evidence/adaptive-concurrency/sync-after-record-correction.log","sha256":"a85d0144f5bec3615a0be8690e08a4df586164bfe31b932c90b283f2f7efa0d9","size":106248,"mode":"0644"},
+    {"path":"docs/design/evidence/adaptive-concurrency/sync-with-bundle.log","sha256":"b5f7e20d827a5731a719c432486983f1daa025ee67a76320ba683c8cf1bb9f37","size":107620,"mode":"0644"}
+  ]
+}
