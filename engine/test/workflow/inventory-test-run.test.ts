@@ -91,6 +91,8 @@ type SubprocessResult = Readonly<{
   passed: boolean;
   counts: Readonly<{ discovered: number; passed: number; failed: number; skipped: number; todo: number; cancelled: number }>;
   loadCrashCount: number;
+  abortedFileCount: number;
+  nativeFileEndings?: readonly Readonly<{ file: string; failureType: string | null; exitCode: number | null; signal: string | null }>[];
   runnerSummary: Readonly<{ eventCount: number; successful: boolean }>;
   reasons: readonly string[];
   failures: readonly string[];
@@ -99,6 +101,8 @@ type SubprocessResult = Readonly<{
   testCpu: readonly Readonly<{ identity: string; cpuMs: number }>[];
 }>;
 
+type AbruptFileWitness = Readonly<{ file: string; name: string; passedName: string; releasePath: string }>;
+
 /** Writes `files` and the executor helper (the production entry point, driven in its own process); returns the helper's path. */
 function executorHelper(
   root: string,
@@ -106,6 +110,7 @@ function executorHelper(
   concurrency: boolean | number | "auto",
   parallelConcurrency?: number,
   extraOptions: Readonly<Record<string, unknown>> = {},
+  abruptFileWitness?: AbruptFileWitness,
 ): string {
   for (const f of files) writeTestFile(root, f.path, f.source);
   const opts: string[] = [JSON.stringify({
@@ -120,9 +125,34 @@ function executorHelper(
     `const root = ${JSON.stringify(root)};\n` +
     `const files = ${JSON.stringify(files.map((f) => f.path))};\n` +
     `const opts = ${opts[0]!};\n` +
+    `const witness = ${JSON.stringify(abruptFileWitness ?? null)};\n` +
+    `const nativeFileEndings = [];\n` +
+    `if (witness !== null) {\n` +
+    `  const { Transform } = await import("node:stream");\n` +
+    `  const { writeFileSync } = await import("node:fs");\n` +
+    `  const { resolve } = await import("node:path");\n` +
+    `  const file = resolve(root, witness.file); let released = false; let enqueued = false; let priorPassed = false;\n` +
+    `  const reporter = new Transform({ objectMode: true, transform(event, _encoding, done) {\n` +
+    `    const data = event.data;\n` +
+    `    if (event.type === "test:enqueue" && data?.file === file && data.name === witness.name) {\n` +
+    `      if (enqueued) { done(new Error("duplicate abrupt-file enqueue")); return; }\n` +
+    `      enqueued = true;\n` +
+    `    }\n` +
+    `    if (event.type === "test:pass" && data?.file === file && data.name === witness.passedName) priorPassed = true;\n` +
+    `    if (!released && enqueued && priorPassed) {\n` +
+    `      released = true; writeFileSync(witness.releasePath, "go", { flag: "wx", mode: 0o600 });\n` +
+    `    }\n` +
+    `    if (event.type === "test:fail" && data?.file === file && data.name === file) {\n` +
+    `      const error = data.details?.error;\n` +
+    `      nativeFileEndings.push({ file, failureType: typeof error?.failureType === "string" ? error.failureType : null, exitCode: typeof error?.exitCode === "number" ? error.exitCode : null, signal: typeof error?.signal === "string" ? error.signal : null });\n` +
+    `    }\n` +
+    `    done();\n` +
+    `  } }); reporter.resume(); opts.reporter = reporter;\n` +
+    `}\n` +
     `const manifest = createTestSurfaceDispositionManifest(files.map((path) => ({ path, language: "javascript-typescript", disposition: "canonical-node-test", rationale: "fixture", evidenceLinks: [], blocksFullRepositoryClaim: false })));\n` +
     `const inventory = buildTestInventory(root, { dispositionManifest: manifest });\n` +
     `const accounting = await executeInventoryTestRun(root, inventory, opts);\n` +
+    `if (witness !== null) process.stderr.write(JSON.stringify({ kind: "abrupt-file-native-witness", nativeFileEndings, counts: accounting.counts }) + "\\n");\n` +
     `const { createTestReceipt, createTestResultReceipt, parseTestResultReceiptValue } = await import(${JSON.stringify(resolve(process.cwd(), "scripts/tooling/test-receipt.ts"))});\n` +
     `const { CANDIDATE_MANIFEST_SCHEMA_VERSION } = await import(${JSON.stringify(resolve(process.cwd(), "scripts/verification/candidate-manifest.ts"))});\n` +
     // Synthetic candidate identity belongs only to this receipt fixture.
@@ -130,7 +160,7 @@ function executorHelper(
     `const receipt = createTestReceipt(candidate, inventory, accounting.discoveredIds, accounting.passedIds, accounting.counts, accounting.gatedTestIds, accounting.loadCrashCount, accounting.abortedFileCount);\n` +
     `const result = createTestResultReceipt(receipt, accounting.runnerSummary, candidate, accounting.failures, accounting.unknownTests, accounting.failureDetails);\n` +
     `const parsed = parseTestResultReceiptValue(JSON.parse(JSON.stringify(result)));\n` +
-    `process.stdout.write(JSON.stringify({ passed: accounting.passed, counts: accounting.counts, loadCrashCount: accounting.loadCrashCount, runnerSummary: accounting.runnerSummary, reasons: accounting.reasons, failures: accounting.failures, failureDetails: accounting.failureDetails, receiptDetails: parsed.result.diagnostic?.failureDetails ?? [], testCpu: accounting.testCpu }));\n`;
+    `process.stdout.write(JSON.stringify({ passed: accounting.passed, counts: accounting.counts, loadCrashCount: accounting.loadCrashCount, abortedFileCount: accounting.abortedFileCount, ...(witness === null ? {} : { nativeFileEndings }), runnerSummary: accounting.runnerSummary, reasons: accounting.reasons, failures: accounting.failures, failureDetails: accounting.failureDetails, receiptDetails: parsed.result.diagnostic?.failureDetails ?? [], testCpu: accounting.testCpu }));\n`;
   const helperPath = join(root, "helper.mts");
   writeFileSync(helperPath, helperSource, "utf8");
   return helperPath;
@@ -142,8 +172,9 @@ function runExecutorSubprocess(
   concurrency: boolean | number | "auto",
   parallelConcurrency?: number,
   extraOptions: Readonly<Record<string, unknown>> = {},
+  abruptFileWitness?: AbruptFileWitness,
 ): SubprocessResult {
-  const helperPath = executorHelper(root, files, concurrency, parallelConcurrency, extraOptions);
+  const helperPath = executorHelper(root, files, concurrency, parallelConcurrency, extraOptions, abruptFileWitness);
   const result = spawnSync(process.execPath, [helperPath], {
     encoding: "utf8",
     timeout: 60_000,
@@ -647,6 +678,38 @@ test("executeInventoryTestRun: an ordinary failing test is named ONCE — the fi
   // compares these identities across runs).
   assert.equal(out.counts.failed, 1);
   assert.deepEqual(out.failures, ["test/fails.test.ts::fail"]);
+});
+
+test("executeInventoryTestRun: an abrupt own-file SIGKILL after enqueue keeps a failed receipt and its unfinished test", () => {
+  const root = makeRoot("abrupt-file");
+  const file = "test/abrupt.test.ts";
+  const releasePath = join(root, "release-abrupt-file");
+  const name = "ends only its own process";
+  const source = [
+    'import test from "node:test";',
+    'import { existsSync, watch } from "node:fs";',
+    `const releasePath = ${JSON.stringify(releasePath)};`,
+    `const directory = ${JSON.stringify(root)};`,
+    'test("pass before abrupt exit", () => {});',
+    `test(${JSON.stringify(name)}, async () => {`,
+    '  await new Promise((resolveReleased) => {',
+    '    const watcher = watch(directory, () => { if (existsSync(releasePath)) { watcher.close(); resolveReleased(); } });',
+    '    if (existsSync(releasePath)) { watcher.close(); resolveReleased(); }',
+    '  });',
+    '  process.kill(process.pid, "SIGKILL");',
+    '});',
+  ].join("\n");
+  const out = runExecutorSubprocess(root, [{ path: file, source }], false, undefined, {}, { file, name, passedName: "pass before abrupt exit", releasePath });
+  assert.deepEqual(out.nativeFileEndings, [{ file: join(root, file), failureType: "testCodeFailure", exitCode: null, signal: "SIGKILL" }],
+    "the fixture ended its own dispatched file after the parent observed the earlier pass and its enqueue");
+  assert.equal(out.passed, false);
+  assert.deepEqual(out.counts, { discovered: 2, passed: 1, failed: 1, skipped: 0, todo: 0, cancelled: 1 });
+  assert.equal(out.loadCrashCount, 0, "the file completed a real test before its process ended");
+  assert.equal(out.abortedFileCount, 1, "one actually emitted file terminal is reconciled");
+  assert.equal(out.failures.length, 2);
+  assert.ok(out.failures.includes(`${file}::${name}`), "the unfinished discovered test stays a named cancellation");
+  assert.ok(out.failures.includes(`${file} (the test process ended before completing its tests)`));
+  assert.deepEqual(out.receiptDetails, out.failureDetails, "the failed receipt survives the existing serialize/parse roundtrip");
 });
 
 test("executeInventoryTestRun: MANY load-crashed files keep the counts identity, so the receipt reports failures instead of crashing", () => {

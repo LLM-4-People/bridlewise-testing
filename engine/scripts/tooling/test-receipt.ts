@@ -74,10 +74,10 @@ const TEST_RECEIPT_SCHEMA = z.strictObject({
    */
   loadCrashCount: z.number().int().nonnegative().default(0),
   /**
-   * Files the suite watchdog killed: node counts each as one more (aborted)
-   * file-level test with no inventory id, the same kind of overhang as a load
-   * crash. Written only when non-zero, so every earlier receipt keeps its bytes
-   * and its integrity hash.
+   * Interrupted files: a watchdog abort or an emitted native process-ending
+   * wrapper after child tests started contributes one file-level terminal
+   * without an inventory id, like a load crash. Written only when non-zero,
+   * so every earlier receipt keeps its bytes and its integrity hash.
    */
   abortedFileCount: z.number().int().positive().optional(),
   integrityHash: z.string().regex(/^[0-9a-f]{64}$/u),
@@ -457,7 +457,7 @@ function assertObservedTestIds(
   discoveredTestIds: readonly string[],
   passedTestIds: readonly string[],
   counts: TestCounts,
-  /** The file-level terminals with no inventory id: load crashes plus watchdog-killed files. */
+  /** The observed file-level terminals with no inventory id: load crashes plus interrupted files. */
   fileLevelTerminals = 0,
 ): void {
   // The expected set is the WHOLE inventory. It used to be the inventory MINUS
