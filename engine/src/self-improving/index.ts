@@ -69,15 +69,7 @@ export class SelfImprovingWorkflow {
    * RoundResult + the identified inefficiencies and recommendations. No
    * workflow-improvement actuator is invoked by this analysis.
    */
-  runRound(options?: {
-    verifications?: ReadonlyMap<string, VerificationOutcome>;
-    expectedResults?: ReadonlyMap<string, string>;
-    contextBudget?: number;
-    declaredTasks?: ReadonlyMap<string, string>;
-    knownFiles?: ReadonlySet<string>;
-    cleanSet?: readonly CleanOperation[];
-    source?: string;
-  }): {
+  runRound(options?: Parameters<typeof runLearningRound>[6] & { source?: string }): {
     roundResult: RoundResult;
     inefficiencies: InefficiencyFinding[];
     /** Legacy result field; empty because this analysis applies no improvement. */
