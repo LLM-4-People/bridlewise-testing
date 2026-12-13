@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import { HarnessError, InputError } from "../kernel/errors.ts";
@@ -10,6 +10,7 @@ import { DEFAULT_TIMELINE_QUERY_LIMIT, type TimelineConfig, type WorkspaceIsolat
 import {
   bindTransientWriteRootCapability,
   compileExactWriteLease,
+  assertExactWriteAuthorized,
   EXACT_WRITE_LEASE_OPERATIONS,
   type ExactWriteEffect,
 } from "../modules/effect-boundary/domain/write-lease.ts";
@@ -19,6 +20,10 @@ import type { StatusEntry, WorktreeGitPort } from "../git/worktree-port.ts";
 import { snapshotWorkingTree, type WorkingTreeSnapshot } from "../git/working-copy.ts";
 import { indexFilePath } from "../git/repository-ownership.ts";
 import { atomicWriteFile } from "../filesystem/atomic-write.ts";
+import { createTransactionalEditor, type EditRequest, type EditResult } from "../editor/transactional-editor.ts";
+import { isPlainObject } from "../shared/type-guards.ts";
+import { requireSuccessfulCommandDependency, type CommandDependencyNative, type CommandDependencyPublication } from "./command-result.ts";
+
 import { blobSizes, ignoredCopies } from "../git/ignored-copies.ts";
 import { createTimelineStore } from "../timeline/timeline-store.ts";
 import type { EventLedgerStoragePort } from "../timeline/timeline-types.ts";
@@ -26,12 +31,13 @@ import { auditEvent } from "../shared/debug/debug-system.ts";
 import { currentQualificationOutcome, qualificationTerminal, runForInvocation, diffRunFailures, failureIdentityFile, importJudgedRuns, latestRunOfTree, readRunHistory, runsOfTree, suiteLedgerPaths, type SuiteLedgerName } from "../shared/run-history.ts";
 import { openBoardRows, ownersOf } from "./failure-owners.ts";
 import { finiteNumber, type JudgedRunRecord, type RunQualificationTerminal } from "../shared/budget-verdict.ts";
-import { acquireLock } from "./resource-lock.ts";
+import { acquireLock, lockPathFor } from "./resource-lock.ts";
+import { tryAcquireFileLock } from "../filesystem/file-lock.ts";
 import { generatedOutputPaths, isGenerationOnlyChange } from "./hash-binding-registry.ts";
 import { frozenAcceptancesBetween } from "./record-links.ts";
 import { applyCheckoutFiles, assertSameFilesystem, removeGateLogs, runCheckoutPhase, runDeclaredCommands, settleCheckout, type CheckoutCommand, type CheckoutPhase, type CheckoutStep } from "./checkout-setup.ts";
 import { LandingError, branchCheckout, commitCandidate, landCommit, refuseUndeclaredWrites } from "./tree-landing.ts";
-import { importWorkspaceTimelineShard, openWorkspaceTimelineShard } from "./timeline-shard.ts";
+import { assertWorkspaceTimelineIdentities, importWorkspaceTimelineShard, openWorkspaceTimelineShard } from "./timeline-shard.ts";
 import { createWorkspaceRecordStore, refuseOwnedByOlder, workspaceRecordStores, type WorkspaceRecordStore } from "./workspace-registry.ts";
 import { remoteTrackingRef } from "../git/git-port.ts";
 import { fetchForgeBranches, publishBranch, queuePreflightConflict, remoteUrlOf, resolveForgeTarget, type ForgePullRequest, type ForgeTarget, type PublishedRound, type WorkspaceForge, type WorkspaceForgeFactory } from "./workspace-forge.ts";
@@ -42,6 +48,8 @@ import {
   assertWorkspaceAgentName,
   assertWorkspaceTransition,
   canonicalizeWriteSetPath,
+  isPathWithinWriteSet,
+  parseWorkspaceRecord,
   computeMergedSinceConflicts,
   computePendingWriteSetConflicts,
   computeUnleasedPaths,
@@ -254,10 +262,62 @@ export type WorkspaceCreateRequest = Readonly<{
   stackOn?: string;
 }>;
 
+export type WorkspaceEditExpectation = Readonly<{
+  revision: number;
+  generation: number;
+  writeSetIdentity: string;
+  worktreePath: string;
+}>;
+
+export type WorkspaceManagedEdit = Readonly<{
+  expected: WorkspaceEditExpectation;
+  edit: EditRequest;
+  /** The existing editor policy for unsupported text formats, not a syntax bypass. */
+  skipUnknownExtensions?: boolean;
+}>;
+
+export type WorkspaceExtensionExpectation = Readonly<{
+  workspaceId: string;
+  revision: number;
+  generation: number;
+  worktreePath: string;
+  paths: readonly string[];
+}>;
+
+/**
+ * The workspace-specific dependency parser owns action, record and scope.
+ * The native argument is the OUTERMOST prerequisite outcome, never a nested
+ * child0 from an enclosing refused/drifted wrapper1.
+ */
+export function afterSuccessfulWorkspaceExtension<Result>(
+  native: CommandDependencyNative,
+  publication: CommandDependencyPublication,
+  envelope: unknown,
+  expected: WorkspaceExtensionExpectation,
+  use: (record: WorkspaceRecord) => Result,
+): Result {
+  const answer = requireSuccessfulCommandDependency(native, publication, envelope, "workspace extend");
+  const value = answer.result;
+  if (!isPlainObject(value) || value["action"] !== "extend") {
+    throw new InputError("The dependency did not return an extension record", "workspace_edit_dependency_invalid");
+  }
+  const record = parseWorkspaceRecord(value["record"]);
+  if (record.workspaceId !== expected.workspaceId || record.revision !== expected.revision ||
+    record.lease.generation !== expected.generation || record.lease.worktreePath !== expected.worktreePath ||
+    record.lease.kind !== "feature" || expected.paths.length === 0 ||
+    expected.paths.some((path) => canonicalizeWriteSetPath(path) !== path || !isPathWithinWriteSet(path, record.lease.writeSet))) {
+    throw new InputError("The extension dependency returned a different scope or epoch", "workspace_edit_dependency_invalid");
+  }
+  return use(record);
+}
+
+
 export type WorkspaceManager = Readonly<{
   registry: RepositoryRegistry;
   create(request: WorkspaceCreateRequest): Promise<WorkspaceRecord>;
   extend(workspaceId: string, writeSet: readonly string[]): Promise<WorkspaceRecord>;
+  /** A finite admitted edit through the existing transactional editor. */
+  edit(workspaceId: string, request: WorkspaceManagedEdit): Promise<EditResult>;
   validate(workspaceId: string, options?: Readonly<{ full?: boolean }>): Promise<ValidationReport>;
   /** Publishes the branch's new commits as signed twins and opens (or regenerates) its draft pull request. */
   publish(workspaceId: string): Promise<WorkspacePublication>;
@@ -1081,6 +1141,7 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions): Worksp
     const readOnly = request.mode === "read-only";
     const nonce = generateId("nonce").replaceAll("-", "").slice(-WORKSPACE_NONCE_CHARACTERS);
     const workspaceId = `${request.agentName}-${nonce}`;
+    if (timeline !== null) assertWorkspaceTimelineIdentities(workspaceId, request.agentName);
     const worktreePath = join(workspaceRoot, workspaceId);
     assertWorkspaceRootPlacement();
     const invokingBranch = git.symbolicBranch(checkoutRoot, timeouts.inspectMs);
@@ -1203,6 +1264,107 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions): Worksp
     auditEvent("workspace-created", { workspaceId, kind: record.lease.kind, targetBranch, baseSha, overlay: overlay?.commit ?? null, writeSet, stackedOn });
     return record;
   }
+
+function editAdmitted(workspaceId: string, input: WorkspaceManagedEdit): Promise<EditResult> {
+  const request: WorkspaceManagedEdit = deepFreeze({
+    expected: {
+      revision: input.expected.revision,
+      generation: input.expected.generation,
+      writeSetIdentity: input.expected.writeSetIdentity,
+      worktreePath: input.expected.worktreePath,
+    },
+    edit: { path: input.edit.path, preimageHash: input.edit.preimageHash,
+      operation: { ...input.edit.operation } },
+    skipUnknownExtensions: input.skipUnknownExtensions ?? false,
+  });
+  return withWorkspaceOperation(workspaceId, () =>
+    withRepositoryLock(config.admissionLock, `workspace-edit-admission:${workspaceId}`,
+      () => editWithinAdmission(workspaceId, request)));
+}
+
+async function editWithinAdmission(workspaceId: string, input: WorkspaceManagedEdit): Promise<EditResult> {
+  const expected = input.expected;
+  const request = input.edit;
+  const skipUnknownExtensions = input.skipUnknownExtensions ?? false;
+  const record = requireOwnedRecord(workspaceId);
+  // Use the existing pure expiry predicate. A refused edit must not call the
+  // legacy lifecycle assertLeaseLive, which aborts/quarantines on expiry.
+  if (leaseExpired(record, now().getTime())) throw new WorkspaceLeaseExpiredError(workspaceId);
+  if (!git.verifyWorktreeIntact(record.lease.worktreePath, timeouts.inspectMs)) {
+    throw new WorkspaceIntegrityError(workspaceId, "worktree .git entry missing or gitdir unreadable");
+  }
+
+  function currentRecord(): WorkspaceRecord {
+    const current = requireOwnedRecord(workspaceId);
+    // PASS validation leaves VALIDATING persisted; FAIL returns ACTIVE.
+    // Owning the shared operation key excludes an in-flight validation.
+    if ((current.state !== "active" && current.state !== "validating") || current.lease.kind !== "feature" ||
+      current.forge === null || isLegacyForgeState(current.forge) ||
+      current.forge.ready || current.forge.land !== null) {
+      throw new InputError("Workspace edit requires an editable draft feature", "workspace_edit_not_admitted");
+    }
+    if (leaseExpired(current, now().getTime())) throw new WorkspaceLeaseExpiredError(workspaceId);
+    if (current.revision !== expected.revision || current.lease.generation !== expected.generation ||
+      current.lease.writeSetIdentity !== expected.writeSetIdentity ||
+      current.lease.worktreePath !== expected.worktreePath ||
+      resolve(current.lease.worktreePath) !== current.lease.worktreePath ||
+      realpathSync(current.lease.worktreePath) !== current.lease.worktreePath) {
+      throw new InputError("Workspace edit authority changed from the reviewed epoch", "workspace_edit_epoch_changed");
+    }
+    if (canonicalizeWriteSetPath(request.path) !== request.path ||
+      !isPathWithinWriteSet(request.path, current.lease.writeSet)) {
+      throw new InputError("Workspace edit path is not currently leased", "workspace_edit_path_unleased");
+    }
+    assertAdmissible(workspaceId, current.lease.writeSet, stackParentOf(current));
+    return current;
+  }
+
+  const admitted = currentRecord();
+  const root = admitted.lease.worktreePath;
+  const rootIdentity = lstatSync(root, { bigint: true });
+  if (!rootIdentity.isDirectory() || rootIdentity.isSymbolicLink()) {
+    throw new InputError("Workspace edit root is not a directory", "workspace_edit_root_changed");
+  }
+  const rootCapability = bindTransientWriteRootCapability(deepFreeze({
+    workspaceId, root, revision: admitted.revision, generation: admitted.lease.generation,
+    device: rootIdentity.dev.toString(), inode: rootIdentity.ino.toString(),
+  }));
+  const effect = deepFreeze({ operation: "write-file" as const, relativePath: request.path });
+  const lease = compileExactWriteLease(rootCapability, [effect]);
+  const writer = (absolutePath: string, content: string): Readonly<{ success: boolean; reason?: string }> => {
+    try {
+      currentRecord();
+      const currentRoot = lstatSync(root, { bigint: true });
+      if (!currentRoot.isDirectory() || currentRoot.isSymbolicLink() ||
+        currentRoot.dev !== rootIdentity.dev || currentRoot.ino !== rootIdentity.ino ||
+        currentRoot.uid !== rootIdentity.uid || currentRoot.gid !== rootIdentity.gid ||
+        currentRoot.mode !== rootIdentity.mode || absolutePath !== join(root, request.path)) {
+        throw new InputError("Workspace edit root or target changed", "workspace_edit_root_changed");
+      }
+      assertExactWriteAuthorized(lease, rootCapability, effect);
+      return atomicWriteFile(absolutePath, content);
+    } catch (error) {
+      // Existing editor translates writer refusal into zero-delta/rollback
+      // feedback. Do not persist arbitrary exception messages or source bytes.
+      const code = error instanceof HarnessError ? error.code : "workspace_edit_write_refused";
+      return { success: false, reason: code };
+    }
+  };
+  // The Set contains ONLY the actual current admitted request. No caller Set,
+  // proposed path union or serialized permission token reaches this door.
+  const result = createTransactionalEditor({ repositoryRoot: root, writeSet: new Set([request.path]),
+    atomicWriter: writer, skipUnknownExtensions }).applyEdit(request);
+  if (!result.success) {
+    throw new HarnessError("Workspace edit failed", "workspace_edit_failed", false, {
+      editError: result.feedback?.errorType ?? "unknown",
+      rolledBack: result.rolledBack,
+      rollbackFailed: result.rollbackFailed,
+      zeroDeltaVerified: result.zeroDeltaVerified,
+    });
+  }
+  return result;
+}
+
 
   async function extend(workspaceId: string, paths: readonly string[]): Promise<WorkspaceRecord> {
     return withRepositoryLock(config.admissionLock, `workspace-extend:${workspaceId}`, async () => {
@@ -2041,15 +2203,32 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions): Worksp
    * the first round opens the DRAFT pull request (or adopts the one a crashed
    * round opened), every later one regenerates its title and body.
    */
-  async function publish(workspaceId: string): Promise<WorkspacePublication> {
-    // One round at a time per workspace: two concurrent publishes would both make twins.
+  function publicationLockName(workspaceId: string): string {
+    return `workspace-publish.${workspaceId.toLowerCase()}`;
+  }
+
+  /** The existing publisher resource is the one operation key for this workspace. */
+  function withWorkspaceOperation<Result>(
+    workspaceId: string,
+    operation: () => Promise<Result>,
+    timeoutMs = config.mergeLock.timeoutMs,
+  ): Promise<Result> {
+    return withRepositoryLock({ ...config.mergeLock, name: publicationLockName(workspaceId), timeoutMs },
+      `workspace-operation:${workspaceId}`, operation);
+  }
+
+  /** The existing synchronous snapshot API refuses a busy operation, never waits. */
+  function coordinatedSnapshot(workspaceId: string, label: string): WorkingTreeSnapshot {
     ensurePrivateStateDirectory(lockDirectory);
-    const lock = await acquireLock(registry.root, `workspace-publish.${workspaceId.toLowerCase()}`, { lockDirectory, timeoutMs: config.mergeLock.timeoutMs, unreadableAfterMs: config.mergeLock.staleMs, owner: `workspace-publish:${workspaceId}` });
-    try {
-      return await publishRound(workspaceId);
-    } finally {
-      lock.release();
-    }
+    const attempt = tryAcquireFileLock(lockPathFor(registry.root, publicationLockName(workspaceId), lockDirectory), {
+      holder: `workspace-snapshot:${workspaceId}`, unreadableAfterMs: config.mergeLock.staleMs,
+    });
+    if (attempt.state !== "taken") throw new InputError(`workspace ${workspaceId} has an operation in flight`, "workspace_operation_busy");
+    try { return snapshotWorkspace(workspaceId, label); } finally { attempt.handle.release(); }
+  }
+
+  async function publish(workspaceId: string): Promise<WorkspacePublication> {
+    return withWorkspaceOperation(workspaceId, () => publishRound(workspaceId));
   }
 
   async function publishRound(workspaceId: string): Promise<WorkspacePublication> {
@@ -2206,49 +2385,52 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions): Worksp
     const swept: string[] = [];
     const orphaned: string[] = [];
     const nowMs = now().getTime();
-    for (const record of store.list()) {
-      // A workspace known only to the legacy store is older code's: this code never sweeps it (until the P7 cutover).
-      if (store.olderRecord(record.workspaceId) !== null) continue;
-      if (record.state === "merging") {
-        // A merging record whose integrator is gone (the merge lock is free)
-        // is recovered; a running integrator's is left to it.
+    for (const listed of store.list()) {
+      if (store.olderRecord(listed.workspaceId) !== null) continue;
+      await withWorkspaceOperation(listed.workspaceId, async () => {
+        const record = requireOwnedRecord(listed.workspaceId);
+        // A workspace known only to the legacy store is older code's: this code never sweeps it (until the P7 cutover).
+        if (record.state === "merging") {
+          // A merging record whose integrator is gone (the merge lock is free)
+          // is recovered; a running integrator's is left to it.
+          try {
+            if ((await recover(record.workspaceId)).state !== "merging") swept.push(record.workspaceId);
+          } catch (error) {
+            if ((error as { code?: unknown }).code !== "workspace_recover_denied") throw error;
+          }
+          return;
+        }
+        if (!isTerminalWorkspaceState(record.state)) {
+          if (leaseExpired(record, nowMs)) {
+            await abortInternal(record, config.preserveOnFailure, "lease-expired");
+            swept.push(record.workspaceId);
+          } else if (!existsSync(record.lease.worktreePath)) {
+            // A live record whose worktree is gone (removed by hand, a lost
+            // disk): reported, never silently dropped — its owner aborts it.
+            orphaned.push(record.workspaceId);
+            auditEvent("workspace-orphaned", { workspaceId: record.workspaceId, worktreePath: record.lease.worktreePath, state: record.state });
+          }
+          return;
+        }
+        if (record.state !== "quarantined") return;
+        const lastTransition = record.history.at(-1);
+        const worktreePath = record.lease.worktreePath;
+        if (lastTransition === undefined || !existsSync(worktreePath) || nowMs <= new Date(lastTransition.at).getTime() + config.quarantineTtlMs) return;
+        // A quarantined worktree is LOCKED (`worktree lock`): `remove --force`
+        // refuses a locked one, so it is unlocked first.
         try {
-          if ((await recover(record.workspaceId)).state !== "merging") swept.push(record.workspaceId);
+          git.worktreeUnlock({ repoRoot: checkoutRoot, worktreePath, timeoutMs: timeouts.worktreeMs });
         } catch (error) {
-          if ((error as { code?: unknown }).code !== "workspace_recover_denied") throw error;
+          // Not locked (quarantined before it could be): nothing to unlock.
+          if (!(error instanceof HarnessError)) throw error;
         }
-        continue;
-      }
-      if (!isTerminalWorkspaceState(record.state)) {
-        if (leaseExpired(record, nowMs)) {
-          await abortInternal(record, config.preserveOnFailure, "lease-expired");
-          swept.push(record.workspaceId);
-        } else if (!existsSync(record.lease.worktreePath)) {
-          // A live record whose worktree is gone (removed by hand, a lost
-          // disk): reported, never silently dropped — its owner aborts it.
-          orphaned.push(record.workspaceId);
-          auditEvent("workspace-orphaned", { workspaceId: record.workspaceId, worktreePath: record.lease.worktreePath, state: record.state });
-        }
-        continue;
-      }
-      if (record.state !== "quarantined") continue;
-      const lastTransition = record.history.at(-1);
-      const worktreePath = record.lease.worktreePath;
-      if (lastTransition === undefined || !existsSync(worktreePath) || nowMs <= new Date(lastTransition.at).getTime() + config.quarantineTtlMs) continue;
-      // A quarantined worktree is LOCKED (`worktree lock`): `remove --force`
-      // refuses a locked one, so it is unlocked first.
-      try {
-        git.worktreeUnlock({ repoRoot: checkoutRoot, worktreePath, timeoutMs: timeouts.worktreeMs });
-      } catch (error) {
-        // Not locked (quarantined before it could be): nothing to unlock.
-        if (!(error instanceof HarnessError)) throw error;
-      }
-      // Its branch and recovery points go with the worktree (A5-correctness
-      // L2: the branch outlived the sweep); the record stays, the terminal
-      // account of what was quarantined and why.
-      removeWorktreeAndBranch(record);
-      auditEvent("workspace-swept", { workspaceId: record.workspaceId, worktreePath });
-      swept.push(record.workspaceId);
+        // Its branch and recovery points go with the worktree (A5-correctness
+        // L2: the branch outlived the sweep); the record stays, the terminal
+        // account of what was quarantined and why.
+        removeWorktreeAndBranch(record);
+        auditEvent("workspace-swept", { workspaceId: record.workspaceId, worktreePath });
+        swept.push(record.workspaceId);
+      });
     }
     return deepFreeze({ swept: deepFreeze(swept), orphaned: deepFreeze(orphaned) });
   }
@@ -2256,15 +2438,16 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions): Worksp
   return deepFreeze({
     registry,
     create,
-    extend,
-    validate,
+    extend: (workspaceId: string, paths: readonly string[]) => withWorkspaceOperation(workspaceId, () => extend(workspaceId, paths)),
+    edit: editAdmitted,
+    validate: (workspaceId: string, options?: Parameters<WorkspaceManager["validate"]>[1]) => withWorkspaceOperation(workspaceId, () => validate(workspaceId, options)),
     publish,
-    ready,
-    merge,
-    land,
+    ready: (workspaceId: string) => withWorkspaceOperation(workspaceId, () => ready(workspaceId)),
+    merge: (workspaceId: string) => withWorkspaceOperation(workspaceId, () => merge(workspaceId)),
+    land: (workspaceId: string) => withWorkspaceOperation(workspaceId, () => land(workspaceId)),
     recover,
-    abort,
-    snapshot: snapshotWorkspace,
+    abort: (workspaceId: string, options?: Parameters<WorkspaceManager["abort"]>[1]) => withWorkspaceOperation(workspaceId, () => abort(workspaceId, options)),
+    snapshot: coordinatedSnapshot,
     list: (): readonly WorkspaceRecord[] => store.list(),
     status: requireRecord,
     sweep,

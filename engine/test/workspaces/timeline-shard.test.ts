@@ -11,6 +11,7 @@ import { TIMELINE_RECORD_KINDS, TIMELINE_DOMAIN, TIMELINE_SCHEMA_VERSION, type T
 import { createTimelineStore } from "../../src/timeline/timeline-store.ts";
 import { createTimelineRecorder } from "../../src/timeline/timeline-recorder.ts";
 import {
+  assertWorkspaceTimelineIdentities,
   importWorkspaceTimelineShard,
   openWorkspaceTimelineShard,
   verifyWorkspaceShardChain,
@@ -495,4 +496,34 @@ test("shard import refuses legacy invalid inline documents without rewriting sou
       assert.equal(canonical.verifyChain().valid, true);
     }
   } finally { raw.close(); shard.close(); canonical.close(); }
+});
+
+
+for (const [workspaceId, agentName] of [
+  ["sensitive-memory-private-storage-eb309637312e", "sensitive-memory-private-storage"],
+  ["private-launcher-temp-c50e80297277", "private-launcher-temp"],
+] as const) {
+  test(`workspace timeline admission refuses the observed composed identity before storage: ${agentName}`, () => {
+    assert.throws(() => assertWorkspaceTimelineIdentities(workspaceId, agentName), { code: "timeline_sensitive_identifier" });
+  });
+}
+
+test("workspace timeline admission keeps legacy ledger and raw task correlation through reopen and import", () => {
+  const workspaceId = "worker-abc123def456";
+  assertWorkspaceTimelineIdentities(workspaceId, "worker");
+  const stateRoot = mkWorkspaceTempDir("ws-timeline-admission");
+  let shard = openWorkspaceTimelineShard({ stateRootAbsolute: stateRoot, workspaceId });
+  const event = appendShardEvent(shard, "admitted", { correlation: { agentId: "worker", taskId: workspaceId } });
+  shard.close();
+  shard = openWorkspaceTimelineShard({ stateRootAbsolute: stateRoot, workspaceId });
+  const canonical = createTimelineStore({ path: join(stateRoot, "canonical.db"), ledgerId: "workspace-integrator" });
+  try {
+    assert.equal(shard.ledgerId, `workspace-${workspaceId}`);
+    assert.equal(shard.query({ taskId: workspaceId })[0]!.eventId, event.eventId);
+    assert.equal(shard.getEvent(event.eventId)!.taskId, workspaceId);
+    assert.deepEqual(importWorkspaceTimelineShard({ shard, canonical }), { sourceEvents: 1, imported: 1, skipped: 0 });
+    assert.equal(canonical.query({ taskId: workspaceId })[0]!.taskId, workspaceId);
+    assert.equal(shard.verifyChain().valid, true);
+    assert.equal(canonical.verifyChain().valid, true);
+  } finally { shard.close(); canonical.close(); }
 });
