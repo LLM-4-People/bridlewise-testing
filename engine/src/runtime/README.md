@@ -1,33 +1,33 @@
 # Runtime
 
-The engine's runtime: the bootstrap, the provider and tool adapters, capability negotiation, the SSE event parser, and the runtime capability probe that decides what the host supports.
+An interactive session keeps the conversation history, sends requests through a provider adapter and dispatches tool calls through a registry. The runtime also starts process logging and records actions on the harness timeline.
 
 ## What each file does
 
-- `admitted-node-runtime.ts` — the admitted-node-runtime module.
-- `agent-tools.ts` — the agent-tools module.
-- `capability-negotiation.ts` — the capability-negotiation module.
-- `cli-debug.ts` — `bootstrapProcess({ role })`, the ONE process bootstrap every process entry point runs first (the main guard of every CLI and tool, the commit guard, the farm child, the long-task unit): it installs the process fault policy for the role FIRST (`src/process/fault-policy.ts`: a `cli` or `worker` fails closed, exit 70, on a lost rejection or a guarded callback fault — SCALE-CR1-FIX H1/H2), then central logging — the debug system configured from the config document's `debug` section, read as DATA through `inspectConfigDocument` so the bootstrap never throws (an unreadable document is the tool's own typed refusal; logging then runs on the declared defaults: audit on, redaction on, the console sink), so an audit event (a sweep, a journal rollback or recovery) reaches stderr in CLI processes too; idempotent, a host that configured already (the web server) keeps its own. `engine/test/runtime/cli-debug.test.ts` derives the entry points by scanning.
-- `entry-point.ts` — `isEntryPoint(import.meta.url)`, THE ONE MAIN-NESS TEST (by real path), in a leaf module of node built-ins only, so the dependency-free CI utilities (the docs-link check, the built-site crawler, the shard toolchain) ask it too; `cli-debug.ts` re-exports it beside the bootstrap.
-- `event-state.ts` — the event-state module.
-- `extension-tools.ts` — the extension-tools module.
-- `git-tools.ts` — the git-tools module.
-- `harness-bootstrap.ts` — Harness runtime bootstrap — the ONE place a production entry point makes.
-- `intelligence-tools.ts` — the intelligence-tools module.
-- `interactive-session.ts` — the interactive-session module.
-- `response-turn.ts` — collects lossless native Responses evidence and releases projections only after the stream and observer settle. `ResponseTurn.stream` is the single provider-turn driver for every foreground host (receipt capture, failure evidence before the native observer, `retireReceipt`), and `turnRequest` freezes a turn's request once. A failed terminal resource carries its failure, classified once by the stream decoder under the configured limits.
-- `governed-tool-dispatch.ts` — preflights a completed action batch through the existing tool gate and dispatches through the configured executor.
-- `orchestrator-tools.ts` — the orchestrator-tools module.
-- `provider-adapter.ts` — OpenAI-compatible provider adapter — façade over the v2 `SharedLLMClient`.
-- `quality-tools.ts` — the quality-tools module.
-- `runtime-capabilities.ts` — the runtime-capabilities module.
-- `runtime-config.ts` — the runtime-config module.
-- `sse-parser.ts` — the sse-parser module.
-- `tool-args.ts` — the tool-args module.
-- `tool-registry.ts` — the tool-registry module.
+- `admitted-node-runtime.ts` pins the Node executable and binds its identity and the configured principal to an operation. The binding lasts until the operation finishes, including asynchronous work.
+- `agent-tools.ts` exposes configured agent profiles, delegates a task to an agent and reports the state of agents run in the session.
+- `capability-negotiation.ts` derives the capabilities a model request needs, then selects a compatible protocol and reports any unavailable preferences.
+- `cli-debug.ts` calls the process fault policy before configuring logging at CLI and worker process entry. A lost rejection or guarded callback fault sets exit status 70 and lets those processes drain. If the configuration is unreadable, `bootstrapProcess({ role })` uses the defaults for audit logging, redaction and stderr output so the tool can report its configuration error. An already configured host keeps its log settings.
+- `entry-point.ts` compares a module's real path with the program Node was asked to run. It uses only Node built-ins, so tools such as the docs-link checker can use it without loading the CLI. The bootstrap also re-exports `isEntryPoint`.
+- `event-state.ts` interprets Chat Completions chunks and Responses events, tracking what each stream has delivered and when it ends.
+- `extension-tools.ts` lists the entries in the session's extension manifest.
+- `git-tools.ts` registers tools for status, diffs, history, branch creation and commits when workspace Git is configured.
+- `harness-bootstrap.ts` registers the harness exposure catalog and connects recorded effects and completions to the timeline ledger.
+- `intelligence-tools.ts` builds the repository map on first use and exposes symbol search, reuse candidates and dependency information for the session.
+- `interactive-session.ts` keeps message history and token totals across turns. It calls the provider and executes requested tools within the configured iteration limit.
+- `response-turn.ts` freezes each request and waits for the observer before yielding a provider event. It preserves native output and failure evidence for the host and lets the host release the receipt when the turn ends.
+- `governed-tool-dispatch.ts` checks an entire batch of completed tool calls before sending them to the executor or registry.
+- `orchestrator-tools.ts` delegates a set of tasks to configured agents and returns the plan's results, including write conflicts.
+- `provider-adapter.ts` translates chat requests for the native Responses client and exposes streaming and collected completions.
+- `quality-tools.ts` runs the applicable language checks over selected files or the repository and reports their diagnostics. The session tool and post-edit hook share the runner.
+- `runtime-capabilities.ts` reads the Unicode and ICU versions reported by the running Node process.
+- `runtime-config.ts` reads the runtime settings from the central configuration and resolves provider, model and tool defaults.
+- `sse-parser.ts` frames server-sent events from decoded text chunks. It handles line endings, reconnect metadata, configured size limits and the end-of-stream marker.
+- `tool-args.ts` validates required and optional strings, booleans and bounded positive integers supplied to tools.
+- `tool-registry.ts` registers tool definitions and handlers, looks them up by name and dispatches calls. The built-in filesystem tools read within the repository root.
 
 ## Where it lives
 
-The folder lives at `engine/src/runtime/`.
+Production code lives in `engine/src/runtime/`. The tests exercise session behavior and the provider and tool contracts. [Runtime tests](../../test/runtime/README.md)
 
-The request adapter currently remains a request-shape facade, but its legacy ProviderError mapping is removed. Native LLMError identity, code and observed status pass through unchanged; unknown session failures use a fixed private diagnostic. ResponseTurn classifies admitted failed resources before host observation, preserving known failure through observer/abort/generic-finish paths and retaining an actual supplied native error instance. Interactive sessions and agent runtimes stop subsequent work on the same instance after exact policy refusal, before message/history mutation, hooks or provider dispatch. This does not yet qualify persisted/restored engine conversation authority; native host/intake adoption remains required.
+Provider failures keep their native `LLMError`, code and observed HTTP status. A failed Responses turn keeps its recorded failure if an observer rejects, the operation is aborted or the stream ends with a generic error. Unknown session failures use a fixed diagnostic. A native `llm_misalignment_policy_violation` stops later turns on the same session or agent instance before they can change history, run hooks or call the provider. Restoring a persisted conversation still requires validation by the host.
