@@ -665,3 +665,9 @@ export const INTENT_DWELL_MS = 120;
  * `shared/*` is the seam every query builder can reach.
  */
 export const TIMELINE_QUERY_LIMIT = 200;
+
+/** Maximum number of distinct project IDs the chat batch reader accepts. */
+export const CHATS_BATCH_MAX_PROJECTS = 100;
+
+/** Maximum chat summaries in one batch response. Callers can request a smaller page. */
+export const CHATS_BATCH_MAX_ROWS = 500;

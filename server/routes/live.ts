@@ -27,7 +27,7 @@
  *
  *   retry:  the reconnect cadence (LIVE_STREAM_RETRY_MS) — see above;
  *   ping    a REAL event on the keepalive cadence, deliberately not the SSE
- *           COMMENT `server/sse.ts` already writes. A comment keeps
+ *           COMMENT `server/router/sse.ts` already writes. A comment keeps
  *           intermediaries from closing the socket but fires nothing in the
  *           browser — and the failure this exists to catch is a server whose
  *           event loop has WEDGED, which holds its socket open and simply
@@ -72,7 +72,7 @@
  * that was perfectly healthy — a false statement produced by our own limiter.
  * A bigger shared number would only move the point at which it lies; a
  * separate budget removes the competition. See `SSE_CONNECTION_CLASSES` in
- * `server/sse.ts` and `DEFAULT_SSE_MAX_LIVENESS_CONNECTIONS_PER_USER`.
+ * `server/router/sse.ts` and `DEFAULT_SSE_MAX_LIVENESS_CONNECTIONS_PER_USER`.
  */
 
 import type { Router } from "../router/router.ts";

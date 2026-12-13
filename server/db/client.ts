@@ -39,6 +39,9 @@ import { checkpointSqlite, establishWalJournal, recordFieldsBound, resolveLocati
  */
 
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { z } from "zod";
+import { CHATS_BATCH_MAX_PROJECTS, CHATS_BATCH_MAX_ROWS } from "../../shared/constants.ts";
+import type { ProjectChatsBatch } from "../../shared/wire-types.ts";
 import { admitDatabaseProvenance, databaseProvenanceOf, type DatabaseProvenance } from "../../engine/src/filesystem/database-provenance.ts";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -211,6 +214,15 @@ function parseChatRow(row: Record<string, unknown>, crypto: DbCrypto, owner: str
     trashed_at: (row["trashed_at"] as string | null | undefined) ?? null,
   });
 }
+
+// The complete list and every page share the same visibility and total order.
+const PROJECT_CHATS_SELECT = `SELECT c.*, c.rowid AS chat_order FROM chats c
+  JOIN projects p ON p.id = c.project_id
+  WHERE c.project_id = :projectId AND p.user_id = :userId
+    AND c.trashed_at IS NULL AND p.trashed_at IS NULL`;
+const PROJECT_CHATS_ORDER = "ORDER BY pinned DESC, updated_at DESC, chat_order DESC";
+const REQUESTED_CHAT_PROJECTS = `SELECT p.id FROM json_each(:requested) r CROSS JOIN projects p ON p.id = r.value
+  WHERE p.user_id = :userId AND p.trashed_at IS NULL`;
 
 function parseMessageRow(row: Record<string, unknown>, crypto: DbCrypto, owner: string): MessageRow {
   const open = openRow(crypto, "messages", row, owner);
@@ -467,6 +479,34 @@ const CURSOR_SEPARATOR = "\0";
  * where it starts.
  */
 const ISO_TIMESTAMP_SHAPE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+
+// The cursor carries the public project and a position in its chat order.
+// A continuation independently rechecks live ownership inside its transaction.
+const PROJECT_CHATS_CURSOR = z.tuple([
+  CHAT_ROW.shape.project_id,
+  z.int().nonnegative(),
+  CHAT_ROW.shape.updated_at,
+  z.int().nonnegative(),
+]);
+
+function encodeProjectChatsCursor(row: Record<string, unknown>): string {
+  const tuple = PROJECT_CHATS_CURSOR.parse([row["project_id"], row["pinned"], row["updated_at"], row["chat_order"]]);
+  return Buffer.from(encodeJson(tuple), "utf8").toString("base64url");
+}
+
+function decodeProjectChatsCursor(cursor: string, projectId: string): z.infer<typeof PROJECT_CHATS_CURSOR> {
+  const bytes = Buffer.from(cursor, "base64url");
+  if (bytes.toString("base64url") === cursor) {
+    try {
+      const parsed = PROJECT_CHATS_CURSOR.safeParse(decodeJsonOrNull(bytes.toString("utf8")));
+      if (parsed.success && parsed.data[0] === projectId) return parsed.data;
+    } catch (error) {
+      if (!(error instanceof WebError && error.code === "db_json_invalid")) throw error;
+    }
+  }
+  throw new ValidationError("Invalid project chats cursor", "invalid_query");
+}
+
 
 /**
  * Refuse a cursor whose createdAt is not the shape this database writes.
@@ -1328,17 +1368,94 @@ export class DbClient {
   // ── Chats ──
 
   listChats(projectId: string, userId: string): readonly ChatRow[] {
-    // Sort by recency: pinned chats first (pinned DESC), then most
-    // recently active (updated_at DESC, rowid DESC as a stable
-    // tiebreaker). The JOIN enforces that the project belongs to the
-    // caller — a non-owned projectId yields an empty list (no leak).
-    const rows = this.#statement`SELECT c.* FROM chats c
-         JOIN projects p ON c.project_id = p.id
-         WHERE c.project_id = ? AND p.user_id = ?
-           AND c.trashed_at IS NULL AND p.trashed_at IS NULL
-         ORDER BY c.pinned DESC, c.updated_at DESC, c.rowid DESC`
-      .all(projectId, userId) as ReadonlyArray<Record<string, unknown>>;
+    const rows = this.#statement`${PROJECT_CHATS_SELECT} ${PROJECT_CHATS_ORDER}`.all({ projectId, userId });
     return rows.map((r) => parseChatRow(r, this.crypto, userId));
+  }
+
+  /** A fitting batch is one set read, including empty projects. Overflow
+   * preserves whole groups in request order, with a keyset continuation for
+   * a single group larger than the entire budget. Each request has one
+   * snapshot. Its cursor survives an edit or deletion of the boundary row. */
+  listChatsForProjects(
+    projectIds: readonly string[], userId: string, rowLimit: number, cursor?: string,
+  ): ProjectChatsBatch<ChatRow> {
+    if (!Number.isSafeInteger(rowLimit) || rowLimit < 1 || rowLimit > CHATS_BATCH_MAX_ROWS) {
+      throw new ValidationError("Invalid project chats row budget", "invalid_query");
+    }
+    const requested = [...new Set(projectIds)];
+    if (requested.length > CHATS_BATCH_MAX_PROJECTS) {
+      throw new ValidationError("Too many projects for one chats request", "invalid_query");
+    }
+    if (cursor !== undefined && requested.length !== 1) {
+      throw new ValidationError("A project chats cursor requires one project", "invalid_query");
+    }
+
+    const byProject: Record<string, ChatRow[]> = Object.create(null);
+    const complete: ProjectChatsBatch<ChatRow> = { byProject, deferredProjectIds: [], partial: null };
+    const ownership = { requested: encodeJson(requested), userId };
+    return this.withTransaction(() => {
+      let ordered = requested;
+      let position: z.infer<typeof PROJECT_CHATS_CURSOR> | null = null;
+      if (cursor !== undefined) {
+        if (!this.#statement`${REQUESTED_CHAT_PROJECTS}`.get(ownership)) return complete;
+        position = decodeProjectChatsCursor(cursor, requested[0]!);
+      } else {
+        // The request drives point lookups even for a user with many projects.
+        // First collect only indexed row positions, capped before the count,
+        // join or sort. Over budget the answer carries just the owned IDs.
+        const sample = this.#statement`WITH owned AS MATERIALIZED (${REQUESTED_CHAT_PROJECTS}),
+          pick AS MATERIALIZED (
+            SELECT c.project_id, c.rowid AS chat_order FROM owned o CROSS JOIN chats c
+            WHERE c.project_id = o.id AND c.trashed_at IS NULL LIMIT :lookahead
+          )
+          SELECT o.id AS batch_project, size.over_budget, c.*, c.rowid AS chat_order
+          FROM owned o CROSS JOIN (SELECT COUNT(*) > :rowLimit AS over_budget FROM pick) size
+          LEFT JOIN pick ON pick.project_id = o.id AND size.over_budget = 0
+          LEFT JOIN chats c ON c.rowid = pick.chat_order
+          ${PROJECT_CHATS_ORDER}`.all({ ...ownership, rowLimit, lookahead: rowLimit + 1 });
+        const visible = new Set(sample.map((r) => String(r["batch_project"])));
+        ordered = requested.filter((id) => visible.has(id));
+        if (sample[0]?.["over_budget"] !== 1) {
+          for (const id of ordered) byProject[id] = [];
+          for (const row of sample) {
+            if (row["chat_order"] !== null) byProject[String(row["batch_project"])]!.push(parseChatRow(row, this.crypto, userId));
+          }
+          return complete;
+        }
+      }
+
+      let remaining = rowLimit;
+      for (const [index, projectId] of ordered.entries()) {
+        const params = { projectId, userId, limit: remaining + 1 };
+        // A row-value comparison only seeks through updated_at and re-scans
+        // rowid ties. These disjoint ranges each seek to their exact boundary.
+        const rows = position === null
+          ? this.#statement`${PROJECT_CHATS_SELECT} ${PROJECT_CHATS_ORDER} LIMIT :limit`.all(params)
+          : this.#statement`${PROJECT_CHATS_SELECT} AND c.pinned = :pinned AND c.updated_at = :updatedAt AND c.rowid < :rowid
+              UNION ALL ${PROJECT_CHATS_SELECT} AND c.pinned = :pinned AND c.updated_at < :updatedAt
+              UNION ALL ${PROJECT_CHATS_SELECT} AND c.pinned < :pinned
+              ${PROJECT_CHATS_ORDER} LIMIT :limit`.all({ ...params, pinned: position[1], updatedAt: position[2], rowid: position[3] });
+        const more = rows.length > remaining;
+        if (more && remaining !== rowLimit) {
+          return { byProject, deferredProjectIds: ordered.slice(index), partial: null };
+        }
+        if (more || position !== null) {
+          const page = more ? rows.slice(0, remaining) : rows;
+          return {
+            byProject,
+            deferredProjectIds: ordered.slice(index + 1),
+            partial: {
+              projectId,
+              rows: page.map((row) => parseChatRow(row, this.crypto, userId)),
+              nextCursor: more ? encodeProjectChatsCursor(page[page.length - 1]!) : null,
+            },
+          };
+        }
+        byProject[projectId] = rows.map((row) => parseChatRow(row, this.crypto, userId));
+        remaining -= rows.length;
+      }
+      return complete;
+    });
   }
 
   getChat(id: string, userId: string): ChatRow | null {

@@ -79,8 +79,9 @@ import { DEFAULT_PASSWORD_MIN_LENGTH } from "../kernel/config.ts";
  * v19: MCP tool names take the naming owner's spec-legal spelling.
  * v20: every encrypted field is bound to its table, column, row and owner
  * (`BOUND_FIELDS_SCHEMA_VERSION`).
+ * v21: index live chats by project in sidebar order, including the rowid tie.
  */
-export const SCHEMA_VERSION_LATEST = 20;
+export const SCHEMA_VERSION_LATEST = 21;
 
 /**
  * The first migration that writes `enc:` fields under the persisted key (v5).

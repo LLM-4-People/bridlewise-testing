@@ -8,7 +8,7 @@
  * POST /api/awareness/invalidate — invalidate cache
  *
  * (filesystem access owner): project-ownership is enforced at the
- * BRIDGE (awareness-bridge.ts via server/fs-gate.ts), NOT in the route.
+ * BRIDGE (awareness-bridge.ts via server/filesystem/fs-gate.ts), NOT in the route.
  * The route resolves the authenticated user + passes the `FsGate` to the
  * bridge; the bridge calls `assertProjectPathOwnership` at the choke
  * point. The per-route `requireProjectByPath` is removed.

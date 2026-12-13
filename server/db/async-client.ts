@@ -71,6 +71,7 @@ import type {
   UserRow,
 } from "./schema.ts";
 import type { DurabilityFacts } from "./client.ts";
+import type { ProjectChatsBatch } from "../../shared/wire-types.ts";
 
 /** One operation inside `transaction(...)`. */
 export type DbOp = Readonly<{ method: string; args: readonly unknown[] }>;
@@ -564,6 +565,14 @@ export class AsyncDbClient {
 
   listChats(projectId: string, userId: string): Promise<readonly ChatRow[]> {
     return this.call("listChats", projectId, userId);
+  }
+  listChatsForProjects(
+    projectIds: readonly string[],
+    userId: string,
+    rowLimit: number,
+    cursor?: string,
+  ): Promise<ProjectChatsBatch<ChatRow>> {
+    return this.call("listChatsForProjects", projectIds, userId, rowLimit, cursor);
   }
   getChat(id: string, userId: string): Promise<ChatRow | null> {
     return this.call("getChat", id, userId);

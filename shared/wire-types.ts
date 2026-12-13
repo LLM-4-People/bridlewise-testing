@@ -43,6 +43,13 @@
  * assertion. A NEW plain duplication is caught — deny-by-default.
  */
 
+/** Whole project groups and the continuation of a single oversized group. */
+export type ProjectChatsBatch<T> = Readonly<{
+  byProject: Readonly<Record<string, readonly T[]>>;
+  deferredProjectIds: readonly string[];
+  partial: Readonly<{ projectId: string; rows: readonly T[]; nextCursor: string | null }> | null;
+}>;
+
 // ── Memory wire types ──
 
 /**
