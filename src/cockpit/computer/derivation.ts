@@ -22,19 +22,24 @@ export type DerivationStep = Readonly<{
   count: number;
 }>;
 
-export type Derivation = Readonly<{
+type DerivationInputs = Readonly<{
   /** The join, spelled in plain words, one sentence. */
   method: string;
   steps: readonly DerivationStep[];
   /** `asOf` of the OLDEST input (epoch ms) — staleness is visible. */
   asOf: number;
-  /**
-   * Present exactly when the finding is an extrapolation: the measured input
-   * window ("your last 10 messages"). §4.4: extrapolations must include the
-   * word "projection" AND their input window.
-   */
-  window?: string;
 }>;
+
+/** Stored untagged findings keep their contract; new producers state meaning. */
+export type Derivation = DerivationInputs & (
+  | Readonly<{ kind?: undefined; window?: string }>
+  | Readonly<{ kind: "measured"; window?: never }>
+  /** A projection always carries its actual measured input window. */
+  | Readonly<{ kind: "projection"; window: string }>
+);
+
+/** The same contract, requiring a declared meaning when making a finding. */
+export type ProducedDerivation = Extract<Derivation, { kind: string }>;
 
 /**
  * Validate a derivation at the render boundary. Throws with a plain sentence
@@ -77,16 +82,28 @@ export function assertDerivation(
       `finding "${truncateForError(sentence)}" has no asOf — the oldest input's age is mandatory (§4.4)`,
     );
   }
-  // Extrapolation clause: a sentence that projects must say "projection" and
-  // carry its input window; a derivation with a window must be labeled.
+  // Meaning comes from the producer, never from a query, symbol or path in
+  // measured text. Untagged stored findings retain their exact legacy checks.
+  const kind = derivation.kind;
+  if (kind !== undefined && kind !== "measured" && kind !== "projection") {
+    throw new ClientError("cockpit_contract",
+      `finding "${truncateForError(sentence)}" has an unknown derivation meaning (§4.4)`,
+    );
+  }
   const isProjectionSentence = sentence.toLowerCase().includes("projection");
   const hasWindow = typeof derivation.window === "string" && derivation.window.length > 0;
-  if (isProjectionSentence && !hasWindow) {
+  const isProjection = kind === "projection" || (kind === undefined && isProjectionSentence);
+  if (isProjection && !hasWindow) {
     throw new ClientError("cockpit_contract", 
       `finding "${truncateForError(sentence)}" is a projection without its input window — "projection from <window>" is mandatory (§4.4)`,
     );
   }
-  if (hasWindow && !isProjectionSentence) {
+  if (kind === "measured" && derivation.window !== undefined) {
+    throw new ClientError("cockpit_contract",
+      `finding "${truncateForError(sentence)}" declares measured data but carries a projection window (§4.4)`,
+    );
+  }
+  if ((kind === "projection" || (kind === undefined && hasWindow)) && !isProjectionSentence) {
     throw new ClientError("cockpit_contract", 
       `finding "${truncateForError(sentence)}" carries an input window but never says "projection" — an extrapolation must label itself (§4.4)`,
     );

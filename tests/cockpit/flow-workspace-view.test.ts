@@ -28,6 +28,7 @@
  */
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { cleanup, render } from "@testing-library/svelte";
+import { tick } from "svelte";
 
 import Flow from "../../src/cockpit/flow/Flow.svelte";
 import {
@@ -454,4 +455,37 @@ describe("a measurement reaches only the index of the workspace that drew it", (
         "index position, a different reservation",
     ).toBe(SHAPE_HEIGHT["full"]);
   });
+});
+
+test("standalone Flow leaves a focused result button its Enter key", async () => {
+  activateLog(activeWorkspaceId.get()!);
+  const beat = {
+    ...turn("keyboard-result", "model", "A result with an available action."),
+    verbs: [{ id: "result.open", label: "Open result", wired: true, run: vi.fn() }],
+  };
+  appendBeat(beat);
+  const onOpen = vi.fn();
+  const view = render(Flow, { props: { ingest: false, onOpen } });
+  await tick();
+  const flow = view.getByRole("listbox");
+  const button = view.getByRole("button", { name: "Open result" });
+  const press = (element: Element, key: string) =>
+    element.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+
+  flow.focus();
+  expect(press(flow, "ArrowDown")).toBe(false);
+  await tick();
+  expect(flow.getAttribute("aria-activedescendant")).toBe("beat-" + beat.id);
+  button.focus();
+  expect(document.activeElement).toBe(button);
+  expect(press(button, "Enter")).toBe(true);
+  expect(onOpen).not.toHaveBeenCalled();
+
+  flow.focus();
+  expect(press(flow, "Enter")).toBe(false);
+  expect(onOpen).toHaveBeenCalledExactlyOnceWith(beat);
+  button.focus();
+  press(button, "Escape");
+  await tick();
+  expect(flow.hasAttribute("aria-activedescendant")).toBe(false);
 });

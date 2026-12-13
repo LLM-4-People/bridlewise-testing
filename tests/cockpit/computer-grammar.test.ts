@@ -28,6 +28,7 @@ describe("? — ask the computer", () => {
       "code.impact",
       "code.path",
       "code.reuse",
+      "code.search",
     ]);
   });
 
@@ -53,6 +54,18 @@ describe("? — ask the computer", () => {
     const unknown = parseAsk("? weather tomorrow");
     expect(unknown.ok).toBe(false);
     if (!unknown.ok) expect(unknown.hint).toMatch(/no computable question/);
+  });
+
+  test("indexed symbol search keeps the whole query and requires one", () => {
+    const parsed = parseAsk("? symbols request handler");
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.parsed.question.blockId).toBe("code.search");
+      expect(parsed.parsed.args).toEqual(["request", "handler"]);
+    }
+    const missing = parseAsk("? symbols");
+    expect(missing.ok).toBe(false);
+    if (!missing.ok) expect(missing.hint).toContain("? symbols <query>");
   });
 });
 

@@ -80,6 +80,7 @@
   import { grammarMenuFor, routeComposerSubmission } from "./composer-router.ts";
   import { dockImpactFinding } from "./effect-findings.ts";
   import type { ShellApi } from "../shell/contract.ts";
+  import { isNativeKeyTarget } from "../shell/keyboard.ts";
   import BeatView from "./Beat.svelte";
   import BeatScope from "./BeatScope.svelte";
   import WaitLine from "./WaitLine.svelte";
@@ -1460,7 +1461,7 @@
     } else if (e.key === "ArrowLeft") {
       e.preventDefault();
       overrideFocused("collapse");
-    } else if (e.key === "Enter") {
+    } else if (e.key === "Enter" && !isNativeKeyTarget(e.target, e.key)) {
       e.preventDefault();
       openFocused();
     } else if (e.key === "Escape") {

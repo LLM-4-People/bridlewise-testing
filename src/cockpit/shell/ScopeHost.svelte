@@ -1,9 +1,9 @@
 <script lang="ts">
   import { VERB_MARK, VERB_MARK_WORD } from "./verb-marks.ts";
   /**
-   * SCOPE host (§2 shell grammar) — the inspector. A right sheet
-   * min(560px, 42vw). At ≥1900px viewport the shell side-docks it (the
-   * FLOW narrows — see Cockpit.svelte's grid); below, it overlays.
+   * SCOPE host (§2 shell grammar) — the inspector. The preferred width
+   * and shared inspector floor come from the design tokens, capped to the
+   * host. Side-docking follows the shell's layout decision; below, it overlays.
    * Esc closes (shell keyboard owner). Bodies are supplied by surfaces
    * via `shell.openScope({ title, component, props })`.
    */
@@ -119,7 +119,7 @@
     top: 0;
     right: 0;
     bottom: 0;
-    width: var(--scope-w);
+    width: min(100%, max(var(--scope-w), var(--right-menu-min-w)));
     z-index: 20;
     background: var(--ground-3);
     border-left: var(--hairline-w) solid var(--line-2);

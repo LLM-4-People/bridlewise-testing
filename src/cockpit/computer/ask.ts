@@ -3,7 +3,7 @@
  *
  * `?` asks the COMPUTER, not the model: deterministic computed questions
  * against the intelligence blocks that already exist (code.impact,
- * code.path, code.reuse). The answer is a finding — sentence + derivation +
+ * code.path, code.reuse, code.search). The answer is a finding — sentence + derivation +
  * verbs — rendered in the flow, zero model tokens.
  *
  * The askable list below is the autocomplete's source: it enumerates ONLY
@@ -21,7 +21,7 @@
  *
  * `read()` applies all of it, and the derivation's `asOf` comes back out of
  * the Broker's own provenance record for the read it just performed. None of
- * these three blocks declares `until`, so an ask during a past view REFUSES
+ * these blocks declares `until`, so an ask during a past view REFUSES
  * in plain words rather than answering about the wrong instant — which is
  * the correct answer to "what does the graph say at 10:14:21" when nothing
  * recorded the graph at 10:14:21.
@@ -30,10 +30,22 @@
 import { read, readKey } from "../../data/broker.ts";
 import { ClientError } from "../../data/errors.ts";
 import { serverAsOfFor } from "../../state/lens.ts";
+import { requestShellView } from "../shell/view-request.ts";
 import type { ComputedFinding } from "./findings.ts";
 
-export type AskableQuestion = Readonly<{
-  id: "impact" | "path" | "reuse";
+/** The read-only fields this surface consumes from the code.search block. */
+type IndexedSymbolAnswer = Readonly<{
+  results: readonly Readonly<{
+    filePath: string;
+    symbol: Readonly<{ name: string; location: Readonly<{ line: number }> }>;
+  }>[];
+  queryClass: string;
+  biasDetected: boolean;
+  sealFired: boolean;
+}>;
+
+type AskableQuestionDefinition = Readonly<{
+  id: string;
   /** How you type it. */
   usage: string;
   /** What it computes, in plain words (mirrors the block's own honesty). */
@@ -42,7 +54,7 @@ export type AskableQuestion = Readonly<{
   blockId: string;
 }>;
 
-export const ASKABLE: readonly AskableQuestion[] = [
+export const ASKABLE = [
   {
     id: "impact",
     usage: "? impact <file>",
@@ -64,7 +76,19 @@ export const ASKABLE: readonly AskableQuestion[] = [
       "existing symbols with similar names — candidates to reuse instead of writing something new (name similarity, not behavior)",
     blockId: "code.reuse",
   },
-];
+  {
+    id: "symbols",
+    usage: "? symbols <query>",
+    description:
+      "ranked indexed symbol names and file locations — results can be limited",
+    blockId: "code.search",
+  },
+] as const satisfies readonly AskableQuestionDefinition[];
+
+/** The menu's declaration also owns the accepted keywords; no second list. */
+export type AskableQuestion = Readonly<Omit<AskableQuestionDefinition, "id"> & {
+  id: (typeof ASKABLE)[number]["id"];
+}>;
 
 export type ParsedAsk = Readonly<{
   question: AskableQuestion;
@@ -159,6 +183,39 @@ export async function runAsk(
 ): Promise<ComputedFinding> {
   const { question, args } = parsed;
   switch (question.id) {
+    case "symbols": {
+      const q = args.join(" ");
+      const { data, asOf } = await readAnswered<IndexedSymbolAnswer>(question.blockId, { path: projectPath, q });
+      if (!Array.isArray(data.results)) {
+        throw new ClientError("malformed_envelope", "Symbol search did not return a ranked result list — no answer can be shown");
+      }
+      const results = data.results;
+      const first = results[0];
+      const limit = "results may be capped and are limited to indexed code";
+      const sentence = first === undefined
+        ? `No indexed symbol matches returned for “${q}” — ${limit}`
+        : `${results.length} indexed ${results.length === 1 ? "match" : "matches"} returned for “${q}” — first: ${first.symbol.name} at ${first.filePath}:${first.symbol.location.line}; ${limit}`;
+      // Retained findings may be acted on after switching projects. Bind the
+      // file to the searched root; the editor's existing project gate then
+      // refuses another project's path rather than opening its namesake.
+      const root = projectPath.endsWith("/") ? projectPath : `${projectPath}/`;
+      return {
+        sentence,
+        derivation: {
+          kind: "measured",
+          method: `used the existing index's ${data.queryClass}-query ranking and kept its returned order; these are candidate matches, not proof of runtime behavior${data.biasDetected ? "; the ranker reported possible bias" : ""}${data.sealFired ? "; the top result met the ranker's confidence threshold" : ""}`,
+          steps: [{ source: "indexed symbol matches returned", sourceId: question.blockId, count: results.length }],
+          asOf,
+        },
+        verbs: results.map((result, index) => ({
+          id: `code.search.open/${index}`,
+          label: `open ${result.symbol.name} — ${result.filePath}:${result.symbol.location.line}`,
+          wired: true,
+          writes: false,
+          run: () => requestShellView({ kind: "room", id: "editor", path: `${root}${result.filePath}` }),
+        })),
+      };
+    }
     case "impact": {
       const file = args[0]!;
       const { data: d, asOf } = await readAnswered<{
@@ -174,6 +231,7 @@ export async function runAsk(
       return {
         sentence,
         derivation: {
+          kind: "measured",
           method:
             "walked the indexed import graph in reverse from this file: files importing it directly, then everything importing those",
           steps: [
@@ -198,6 +256,7 @@ export async function runAsk(
       return {
         sentence: d.summary,
         derivation: {
+          kind: "measured",
           method:
             "searched the indexed import graph for a chain of import statements between the two files, in both directions",
           steps: [{ source: "import steps on the found chain", sourceId: "code.path", count: hops }],
@@ -216,6 +275,7 @@ export async function runAsk(
       return {
         sentence,
         derivation: {
+          kind: "measured",
           method:
             "scored every indexed exported symbol's NAME against your search (name similarity plus small export bonuses) — the code bodies are not compared",
           steps: [{ source: "similar symbol names found", sourceId: "code.reuse", count: list.length }],

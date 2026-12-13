@@ -25,7 +25,7 @@ export function dockAskFinding(finding: FindingBody): Beat {
     at: Date.now(),
     abnormal: false,
     bleed: true,
-    verbs: [],
+    verbs: finding.verbs ?? [],
     finding,
   };
   appendBeat(beat);
