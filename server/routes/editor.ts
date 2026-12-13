@@ -7,7 +7,7 @@
  * PUT /api/editor/edit — transactional edit (preimage match)
  *
  * (filesystem access owner): project-ownership is now enforced at
- * the BRIDGE (editor-bridge.ts via server/fs-gate.ts), NOT in the route.
+ * the BRIDGE (editor-bridge.ts via server/filesystem/fs-gate.ts), NOT in the route.
  * The route resolves the authenticated user (`requireUserContext`) + passes
  * the `FsGate` to the bridge; the bridge calls `assertProjectPathOwnership`
  * at the choke point. A route that forgets the gate cannot leak — the

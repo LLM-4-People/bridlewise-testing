@@ -5,7 +5,7 @@
  * GET /api/quality?path=<project> — quality indicator (score, grade, issues, recommendations)
  *
  * (filesystem access owner): project-ownership is enforced at the
- * BRIDGE (quality-bridge.ts via server/fs-gate.ts), NOT in the route.
+ * BRIDGE (quality-bridge.ts via server/filesystem/fs-gate.ts), NOT in the route.
  * The route resolves the authenticated user + passes the `FsGate` to the
  * bridge; the bridge calls `assertProjectPathOwnership` at the choke
  * point. The per-route `requireProjectByPath` is removed.
