@@ -112,7 +112,7 @@ A milestone is not "done" because a page says so. A close is a claim: an item is
 - A promotion gate that reads runs at the exact commit, waits for in\-flight checks, and emits a receipt\.
 - <code>v0.0.3-preview</code>, published through the gate with checksums and attestations\.
 
-**Evidence\:** [Floor status](status.md) · [Evidence commands](evidence.md) · [Promotion contract](promotion.md) · [Release]({{ site.repository_url }}/releases/tag/v0.0.3-preview)
+**Evidence\:** [Floor status](status.md) · [Evidence commands](evidence.md) · [Promotion contract](promotion.md) · [Release](https://github.com/LLM-4-People/bridlewise/releases/tag/v0.0.3-preview)
 
 Carried from the hand\-kept roadmap plan when the roadmap became generated from tracker items\.
 

@@ -253,6 +253,7 @@ export async function buildSiteSource({ root, out, baseurl, versionsDir = null, 
     product_repository_url: coordinates.productRepositoryUrl,
     docs_url: coordinates.docsUrl,
     preview_repository_url: coordinates.previewRepositoryUrl,
+    preview_pages_url: coordinates.previewPagesUrl,
     versions_url: `${siteBase.replace(/\/$/u, "")}/${VERSIONS_FOLDER}/`,
     release_version: release ?? "",
   }));
@@ -310,6 +311,34 @@ export async function buildSiteSource({ root, out, baseurl, versionsDir = null, 
   };
 }
 
+// Only the currently served text endpoints have these address fields. Release
+// snapshots and examples in the reading guide retain the bytes they shipped.
+function publicTextFindings(siteRoot) {
+  const findings = [];
+  const fieldsByFile = {
+    "humans.txt": ["Contact", "Contributors", "How to contribute"],
+    "robots.txt": ["Sitemap"],
+    "llms.txt": [],
+    ".well-known/security.txt": ["Contact", "Canonical", "Policy"],
+  };
+  for (const [name, fields] of Object.entries(fieldsByFile)) {
+    const file = join(siteRoot, name);
+    if (!existsSync(file)) continue;
+    const text = readFileSync(file, "utf8");
+    if (/^\s*(?:<!doctype\s+html[^>]*>\s*)?<html(?:\s|>)/iu.test(text)) {
+      findings.push(`text: ${name} was rendered as an HTML document`);
+      continue;
+    }
+    for (const line of text.split(/\r?\n/u)) {
+      const field = /^[ \t]*([^:]+):[ \t]*(.*)$/u.exec(line);
+      if (field && fields.includes(field[1]) && /^(?:https?:\/\/[^\s`]*?)?\{\{-?\s*site(?:\.|\[)/u.test(field[2])) {
+        findings.push(`text: ${name} has an unresolved site value in ${field[1]}`);
+      }
+    }
+  }
+  return findings;
+}
+
 /**
  * Step 3 (see the header): merge each snapshot of `versionsDir` into
  * `site/v/<version>/`, then judge the whole output. Throws with every
@@ -332,6 +361,7 @@ export function finishSite({ site, baseurl, versionsDir = null }) {
   const links = crawlSiteLinks({ siteRoot, baseurl });
   const design = coverage(siteRoot, { exclude: versions.map((version) => `/${VERSIONS_FOLDER}/${version}/`) });
   const findings = [
+    ...publicTextFindings(siteRoot),
     // An allow-list judged on what was built: every HTML file Pages serves
     // carries the site's two policies first, whatever produced it.
     ...builtPolicyViolations({ siteRoot, baseurl, versions }).map((finding) => `policy: ${finding}`),
