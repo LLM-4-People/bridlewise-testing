@@ -12,15 +12,18 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 
 import { HarnessError } from "../../src/kernel/errors.ts";
 import { gitBlobId } from "../../src/kernel/integrity.ts";
 import { directoryGitEnvironment } from "../../src/git/repository-ownership.ts";
+import { gitOutput } from "../../src/git/tree-reader.ts";
+import { createRepoWithCommit, withGitAdapter } from "../support/git-fixtures.ts";
 import { createTempDir } from "../support/temp-dir.ts";
-import { WorktreeGitError, WorktreeGitTimeout, type PushOutcome, type WorktreeGitPort } from "../../src/git/worktree-port.ts";
-import { LandingError, commitCandidate, createCandidate, landingGitFailure, pushVerdict, remoteFailureClass, runLandingPhase } from "../../src/workflow/tree-landing.ts";
+import { configuredGitRepository, configuredWorktreeGitPort, WorktreeGitError, WorktreeGitTimeout, type PushOutcome, type WorktreeGitPort } from "../../src/git/worktree-port.ts";
+import { LandingError, commitCandidate, createCandidate, landingGitFailure, pushVerdict, remoteFailureClass, runLandingPhase, sweepCandidates } from "../../src/workflow/tree-landing.ts";
 
 const T = "a".repeat(40);
 const S = "b".repeat(40);
@@ -150,3 +153,41 @@ test("gitBlobId: the id git itself gives a blob, in a SHA-1 and in a SHA-256 rep
     }
   }
 });
+
+function checkSweepPreservesUnrelatedIndex(hasCandidate: boolean): void {
+  withGitAdapter((git, _runtime, directory) => {
+    const root = createRepoWithCommit(git, directory, "repository");
+    const repository = configuredGitRepository({}, root);
+    const owner = configuredWorktreeGitPort({});
+    const timeoutMs = repository.timeoutMs;
+    const commitSha = gitOutput(repository, ["rev-parse", "HEAD"]).stdout.toString().trim();
+    const addWorktree = (worktreePath: string): void => owner.worktreeAddDetached({ repoRoot: root, worktreePath, commitSha, timeoutMs });
+    const candidates = join(directory, "candidates");
+    const candidate = join(candidates, "candidate-one");
+    mkdirSync(candidates);
+    if (hasCandidate) addWorktree(candidate);
+
+    const unrelated = join(directory, "unrelated");
+    addWorktree(unrelated);
+    const other = configuredGitRepository({}, unrelated);
+    writeFileSync(join(unrelated, "only-staged.txt"), "only held by the unrelated index\n");
+    gitOutput(other, ["add", "--", "only-staged.txt"]);
+    const index = gitOutput(other, ["rev-parse", "--path-format=absolute", "--git-path", "index"]).stdout.toString().trim();
+    const staged = gitOutput(other, ["rev-parse", ":only-staged.txt"]).stdout.toString().trim();
+    const indexBefore = readFileSync(index);
+    rmSync(unrelated, { recursive: true });
+    const registration = () => owner.worktreeList(root, timeoutMs).find(entry => entry.path === unrelated);
+    assert.equal(registration()?.prunable, true, "Git identifies the absent checkout as eligible for pruning");
+
+    const removed = sweepCandidates(owner, root, candidates, name => name.startsWith("candidate-"), false, timeoutMs);
+    assert.deepEqual(removed, hasCandidate ? [candidate] : []);
+    assert.equal(existsSync(candidate), false);
+    assert.equal(registration()?.prunable, true, "sweeping candidates must preserve the unrelated registration");
+    assert.deepEqual(readFileSync(index), indexBefore, "the complete staged-only index remains recoverable");
+    assert.equal(gitOutput(repository, ["cat-file", "-t", staged]).stdout.toString().trim(), "blob");
+  });
+}
+
+test("an empty candidate sweep preserves an unrelated absent worktree's staged index", () => checkSweepPreservesUnrelatedIndex(false));
+
+test("removing a selected candidate preserves an unrelated absent worktree's staged index", () => checkSweepPreservesUnrelatedIndex(true));
