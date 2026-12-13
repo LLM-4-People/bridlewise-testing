@@ -29,7 +29,7 @@ import type {
 // SPO: the view mappers are the chat-history REST egress choke point —
 // every DB row returned to the browser passes through them. PII is redacted
 // HERE, at the lowest level, by reusing the single redaction owner
-// (server/redaction.ts — NOT a rebuild). The LLM history rebuild
+// (server/llm/redaction.ts — NOT a rebuild). The LLM history rebuild
 // (chat-history.ts) reads RAW DB rows directly (it does NOT use these
 // mappers), so redacting here only affects the user-facing REST response —
 // never the LLM-bound context. Secrets in message content, tool-call

@@ -20,7 +20,7 @@
  * simple `POST /api/chats` form. The nested form is canonical.
  *
  * WITHDRAWING PART OF A CONVERSATION IS NOT HERE. It is one verb with one
- * owner — `run.compose/rewind` → `server/rewind.ts` — which APPENDS a ledger
+ * owner — `run.compose/rewind` → `server/run/rewind.ts` — which APPENDS a ledger
  * event naming what was withdrawn and leaves every row in place. This module
  * used to carry a second door for the same question, `POST
  * /api/chats/:id/rollback`, and that one DELETED `messages` rows: the same
@@ -104,7 +104,7 @@ const TIMELINE_REF_CREATE_SCHEMA = z.strictObject({
 // that was duplicated here AND in routes/auto-checks.ts is removed. Routes
 // THROW `NotFoundError` and the router's centralized error mapping produces
 // the 404 `{ error: "not_found", message }` body. One owner for error
-// mapping (server/router.ts), not a copy per route.
+// mapping (server/router/router.ts), not a copy per route.
 
 // Single-Party-Owner: the caller-gated `checkProjectUser` /
 // `checkChatUser` helpers (which did `projectBelongsToUser` / `chatBelongsToUser`

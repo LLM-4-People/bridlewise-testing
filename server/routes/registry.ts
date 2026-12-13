@@ -22,7 +22,7 @@
  * lives here, next to the route modules that declare public routes (auth +
  * health), so the gate's exemptions are visible at the registration site.
  *
- * The router (`server/router.ts`) owns the auth + CSRF + rate-limit +
+ * The router (`server/router/router.ts`) owns the auth + CSRF + rate-limit +
  * error-mapping MIDDLEWARE LOGIC; this module owns the DATA (which routes
  * exist, which are public). `index.ts` wires them: it creates the router
  * with `{ db, isPublicPath }` and calls `registerAllRoutes(router, db)`.
