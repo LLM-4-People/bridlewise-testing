@@ -45,11 +45,17 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { tap, type TestEvent } from "node:test/reporters";
 
+import { ensureTestProcessSupervisor } from "../../guardian/build.ts";
+import { observeFiles } from "../../scripts/tooling/test-file-events.ts";
 import { engineTestBoundsImport } from "../../scripts/tooling/engine-test-bounds.ts";
 import { doorNodeArgs, doorRun } from "../../scripts/tooling/test-guards.ts";
 import { readSourceView } from "../../scripts/verification/source-view.ts";
 import { createTempDir } from "../support/temp-dir.ts";
+import { HarnessError } from "../../src/kernel/errors.ts";
+import { runBoundedTestProcess } from "../../src/process/supervised-run.ts";
+import { readTestExecutionConfig } from "../../src/workflow/test-result-collector.ts";
 import { DEFAULT_TEST_HANG_BACKSTOP_MS } from "../../src/workflow/workflow-config.ts";
 import { createRepositoryLocalTemporaryDirectory, removeRepositoryLocalTemporaryDirectory } from "../support/repository-local-temporary.ts";
 
@@ -101,6 +107,34 @@ test("the web vitest config pins its root and neutralizes the no-tests exit", ()
   );
 });
 
+/** Keep the native boundary distinct from the dead-end's domain assertions. */
+function assertVitestDeadEnd(run: ReturnType<typeof runBoundedTestProcess>, elapsedMs?: number): void {
+  const output = `stdout:\n${run.stdout}\nstderr:\n${run.stderr}`;
+  const diagnostic = `native outcome ${JSON.stringify({
+    pid: run.pid,
+    status: run.status,
+    signal: run.signal,
+    elapsedMs,
+    error: run.error === undefined ? null : {
+      name: run.error.name, code: run.error.code, message: run.error.message,
+    },
+    supervision: run.supervision,
+  })}\n${output}`;
+  assert.equal(run.error, undefined, `vitest did not complete its native boundary: ${diagnostic}`);
+  assert.equal(run.supervision.timedOut, false, `vitest exceeded its native ceiling: ${diagnostic}`);
+  assert.equal(run.supervision.interrupted, false, `vitest was interrupted: ${diagnostic}`);
+  assert.equal(run.supervision.noOwnedChildren, true, `vitest left owned children: ${diagnostic}`);
+  assert.equal(
+    run.status,
+    0,
+    `vitest rooted in the engine exited ${run.status} (expected 0 — a clean dead-end): ${diagnostic}`,
+  );
+  assert.ok(
+    /No test files found/i.test(output),
+    `the dead-end should report an empty suite, got: ${diagnostic}`,
+  );
+}
+
 test("a vitest run rooted in the engine dead-ends clean (live drive)", () => {
   // The behavioural half: drive vitest from a scratch cwd INSIDE the engine —
   // the honest shape, because the defect only ever fires for a caller whose
@@ -111,27 +145,79 @@ test("a vitest run rooted in the engine dead-ends clean (live drive)", () => {
   // the engine, outside the web root), never in the live source tree.
   const scratch = createRepositoryLocalTemporaryDirectory("vitest-dead-end-");
   try {
-    const run = spawnSync(
+    const supervisor = ensureTestProcessSupervisor();
+    const killGraceMs = readTestExecutionConfig(ROOT).engineSuiteWatchdog.killGraceMs;
+    const startedAt = performance.now();
+    const run = runBoundedTestProcess(
+      supervisor,
       process.execPath,
       [
         join(WEB_ROOT, "node_modules", "vitest", "dist", "cli.js"),
         "run",
         "test/editor/",
       ],
-      { cwd: scratch, encoding: "utf8", timeout: 120_000 },
+      {
+        cwd: scratch,
+        timeoutMs: 120_000,
+        killGraceMs,
+      },
     );
-    const output = `${run.stdout}\n${run.stderr}`;
-    assert.equal(
-      run.status,
-      0,
-      `vitest rooted in the engine exited ${run.status} (expected 0 — a clean dead-end): ${output.slice(-600)}`,
-    );
-    assert.ok(
-      /No test files found/i.test(output),
-      `the dead-end should report an empty suite, got: ${output.slice(-600)}`,
-    );
+    assertVitestDeadEnd(run, Math.round(performance.now() - startedAt));
   } finally {
     removeRepositoryLocalTemporaryDirectory(scratch);
+  }
+});
+
+test("the vitest dead-end retains native attribution and complete output without accepting boundary failures", () => {
+  // Synthetic terminal records exercise this guard's interpretation only.
+  // The existing process owner supplies validated receipts and owns real
+  // stop/tree-cleanup drives in test/process/supervised-run.test.ts.
+  // These records assert no actual timeout or signal event.
+  const firstOutput = "controlled-prefix-before-the-last-600-characters";
+  const stderr = "controlled-original-stderr";
+  const clean: ReturnType<typeof runBoundedTestProcess> = {
+    pid: 42,
+    status: 0,
+    signal: null,
+    stdout: `${firstOutput}\n${"x".repeat(700)}\nNo test files found\n`,
+    stderr,
+    error: undefined,
+    supervision: {
+      commandPid: 42, status: 0, timedOut: false, interrupted: false,
+      reaped: [], commandKilled: false, waitedCpuUs: 1,
+      supervisorCpuUsBeforeReceipt: 1, noOwnedChildren: true, killed: [],
+    },
+  };
+  assert.doesNotThrow(() => assertVitestDeadEnd(clean, 1));
+  const natural143 = {
+    ...clean, status: 143, supervision: { ...clean.supervision, status: 143 },
+  };
+  const timeout143 = {
+    ...natural143,
+    error: new HarnessError("controlled native ceiling", "test_process_boundary_exceeded"),
+    supervision: { ...natural143.supervision, timedOut: true },
+  };
+  const signalled = {
+    ...clean, status: null, signal: "SIGTERM" as const,
+    supervision: { ...clean.supervision, status: -15 },
+  };
+  const unclosed = {
+    ...clean, supervision: { ...clean.supervision, noOwnedChildren: false },
+  };
+  for (const [name, run, fragments] of [
+    ["natural 143", natural143, ['"status":143', '"error":null', '"timedOut":false']],
+    ["timeout-marked 143", timeout143, ['"status":143', '"timedOut":true', '"code":"test_process_boundary_exceeded"']],
+    ["signal termination", signalled, ['"status":null', '"signal":"SIGTERM"']],
+    ["unclosed child", unclosed, ['"status":0', '"noOwnedChildren":false']],
+  ] as const) {
+    assert.throws(() => assertVitestDeadEnd(run, 1), (error: unknown) => {
+      assert.ok(error instanceof assert.AssertionError, name);
+      for (const fragment of [firstOutput, stderr, '"elapsedMs":1', ...fragments]) {
+        assert.ok(error.message.includes(fragment), `${name} lost ${fragment}: ${error.message}`);
+      }
+      if (name === "natural 143") assert.ok(!error.message.includes("test_process_boundary_exceeded"));
+      return true;
+    }, name);
   }
 });
 
@@ -203,7 +289,7 @@ test("the subset door REFUSES a no-argument run (it would discover non-test .mjs
   );
 });
 
-test("the subset door runs its test files under the SUITE'S OWN bounds: a per-test wall timeout is refused and the CPU judgement reads every test, exactly as in the suite", () => {
+test("the subset door runs its test files under the SUITE'S OWN bounds: a per-test wall timeout is refused and the CPU judgement reads every test, exactly as in the suite", (t) => {
   // Before, a targeted run (`test:unit`, and `harness flake reproduce`, which
   // runs here) ran plain `node --test`: no CPU judgement and no backstop, so
   // a CPU-class failure could never be seen or reproduced (#615).
@@ -215,11 +301,66 @@ test("the subset door runs its test files under the SUITE'S OWN bounds: a per-te
     'test("clean", () => {});',
   ].join("\n"));
   // The door is a runner of its own, never a test file of this run.
-  const { NODE_TEST_CONTEXT: _ownContext, ...env } = process.env;
-  const run = spawnSync(process.execPath, ["--experimental-strip-types", "scripts/tooling/test-guards.ts", file], { cwd: ROOT, encoding: "utf8", env, timeout: DEFAULT_TEST_HANG_BACKSTOP_MS });
+  const { NODE_TEST_CONTEXT: _ownContext, NODE_OPTIONS: _callerOptions, ...env } = process.env;
+  // The working directory is outside the engine. Only the engine fixture has an inventory identity.
+  const local = createRepositoryLocalTemporaryDirectory("guard-progress-");
+  t.after(() => removeRepositoryLocalTemporaryDirectory(local));
+  const knownFile = join(local, "known.test.mjs");
+  writeFileSync(knownFile, 'import test from "node:test"; test("in engine", () => {});');
+  const files = [file, knownFile].toSorted();
+  const run = spawnSync(process.execPath, ["--experimental-strip-types", join(ROOT, "scripts/tooling/test-guards.ts"), ...files], { cwd: dir, encoding: "utf8", env, timeout: DEFAULT_TEST_HANG_BACKSTOP_MS });
   assert.equal(run.status, 1, `the refused timeout fails the run: ${run.stdout.slice(-600)}`);
   assert.match(run.stdout, /bounded by a 1234 ms wall timeout: a per-test wall timeout is not allowed/u, "the suite's wall-bound refusal ran in the targeted file's process");
+  const progress = run.stdout.split("\n").filter((line) => line.startsWith("# guard-file-progress "));
+  assert.deepEqual(JSON.parse(progress.at(-1)!.slice("# guard-file-progress ".length)), {
+    selected: 2, observed: 1, completed: 1, active: [], unknown: [files.indexOf(file)],
+  });
+  const reason = run.stdout.indexOf("bounded by a 1234 ms wall timeout");
+  const nextCase = run.stdout.search(/^(?:ok \d+ - |✔ )clean\b/mu);
+  assert.ok(nextCase > reason, "a piped run emits the failure reason before reporting the next case");
   assert.match(run.stdout, /cpu-work \d+ ms; wall \d+ ms \(recorded, not judged\)/u, "the suite's CPU judgement read the test");
+});
+
+test("guard file progress keeps concurrent files distinct and withholds unidentifiable positions", async () => {
+  const outside = join(ROOT, "..", "a-external.test.mjs");
+  const first = join(ROOT, "first.test.mjs");
+  const second = join(ROOT, "second.test.mjs");
+  const nested = join(ROOT, "nested", "one.test.mjs");
+  const backslash = join(ROOT, "nested\\one.test.mjs");
+  const dequeue = (file: string): TestEvent => ({ type: "test:dequeue", data: { file, name: file, nesting: 0, type: "test" } });
+  const complete = (file: string, name = file, nesting = 0): Extract<TestEvent, { type: "test:complete" }> => ({
+    type: "test:complete", data: { file, name, nesting, testNumber: 1, details: { duration_ms: 1, passed: true } },
+  });
+  async function* events(): Parameters<typeof tap>[0] {
+    yield dequeue(first);
+    yield dequeue(second);
+    yield complete(first, "ordinary case");
+    yield complete(first, first, 1);
+    const sameName = complete(first);
+    const childCase = { ...sameName, data: { ...sameName.data, entryFile: first } };
+    yield childCase;
+    yield dequeue(outside);
+    yield dequeue(nested);
+    yield complete(backslash);
+    yield complete(second);
+    yield complete(second);
+    yield { type: "test:diagnostic", data: { nesting: 0, level: "info", message: "ordinary diagnostic" } };
+    yield complete(first);
+  }
+  let output = "";
+  for await (const chunk of tap(observeFiles(events(), [outside, first, second, nested, backslash], ROOT))) output += chunk;
+  assert.match(output, /^# ordinary diagnostic$/mu);
+  const prefix = "# guard-file-progress ";
+  const states = output.split("\n").filter((line) => line.startsWith(prefix)).map((line) => JSON.parse(line.slice(prefix.length)));
+  const state = (observed: number, completed: number, active: number[], unknown: number[]) => ({ selected: 5, observed, completed, active, unknown });
+  assert.deepEqual(states, [
+    state(0, 0, [], [0, 3, 4]),
+    state(1, 0, [1], [0, 3, 4]),
+    state(2, 0, [1, 2], [0, 3, 4]),
+    state(2, 1, [1], [0, 3, 4]),
+    state(2, 0, [1], [0, 3, 4, 2]),
+    state(2, 1, [], [0, 3, 4, 2]),
+  ]);
 });
 
 test("the subset door hands node EXACTLY the files it bounds: a file as given and a glob's matches, each flag a known boolean or --name=value; a folder, an unmatched pattern, a space-form flag value and a run naming no file are each refused typed", () => {
@@ -258,14 +399,34 @@ test("the door hands node EXACTLY its own argv — the bounds' preload, --test w
   writeFileSync(join(dir, "a.test.ts"), "");
   const door = doorRun(["a.test.ts", "--test-name-pattern=x"], dir);
   const bounds = { hangBackstopMs: 600_000, cpuClasses: null, repositoryRoot: dir, files: door.files };
-  assert.deepEqual(doorNodeArgs(bounds, door), [
+  const prefix = [
     "--experimental-strip-types",
     engineTestBoundsImport(bounds),
     "--test",
     "--test-timeout=600000",
-    "--test-name-pattern=x",
-    join(dir, "a.test.ts"),
-  ]);
+  ];
+  const original = [...prefix, ...door.flags, ...door.files];
+  const reporter = new URL("../../scripts/tooling/test-file-events.ts", import.meta.url).href;
+  assert.deepEqual(doorNodeArgs(bounds, door, true, ""), original);
+  for (const nodeOptions of ["--no-warnings", '--require "/path with --test-reporter=dot preload.cjs"']) {
+    assert.deepEqual(doorNodeArgs(bounds, door, false, nodeOptions), [...prefix, `--test-reporter=${reporter}`, ...door.flags, ...door.files]);
+  }
+  for (const flags of [["--test-isolation=none"], ["--experimental-test-isolation=none"]]) {
+    assert.deepEqual(doorNodeArgs(bounds, { ...door, flags }, false, ""), [...prefix, "--test-reporter=tap", ...flags, ...door.files]);
+  }
+  assert.deepEqual(doorNodeArgs(bounds, door, false, "--test_isolation none"), [...prefix, "--test-reporter=tap", ...door.flags, ...door.files]);
+  for (const nodeOptions of ['"--test_repor"ter=dot', "--test-reporter-destination stdout"]) {
+    assert.deepEqual(doorNodeArgs(bounds, door, false, nodeOptions), original);
+  }
+  for (const flags of [
+    ["--test-reporter=dot"],
+    ["--test-reporter-destination=stdout"],
+    ["--test-reporter=spec", "--test-reporter-destination=stdout", "--test-reporter=./machine-reporter.mjs", "--test-reporter-destination=report.json"],
+    ["--env-file-if-exists=runner.env"],
+    ["--experimental-config-file=config.json"],
+  ]) {
+    assert.deepEqual(doorNodeArgs(bounds, { ...door, flags }, false, ""), [...prefix, ...flags, ...door.files]);
+  }
   // The run main makes is that argv: a door that handed node its raw arguments again would not call it.
   const source = readSourceView(join(ROOT, "scripts", "tooling", "test-guards.ts")).code();
   const mainBody = source.slice(source.indexOf("export async function main"));
