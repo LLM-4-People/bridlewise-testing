@@ -25,13 +25,11 @@ etc".
 - Nothing is posted by hand, and no drift is possible: a projection can be
   rebuilt from the records at any time.
 
-Done so far: the docs site is built from the repository on every push to
-(`.github/workflows/pages.yml`), and the roadmap's status tables are
-generated from the tracker (`scripts/floor/roadmap-status.ts`), with
-`tests/prevention/roadmap-status-owner.test.ts` refusing a page that differs
-from the generator's output.
+The implementation note of 2026-10-21 recorded the Pages build and the
+tracker-backed roadmap. The GitHub projector was still planned, and a
+separate workflow opened failure issues.
 
-Still missing: issues, the project board, milestones, releases and
-discussions are not yet projected from the records (the projector, P5.2), and
-the automatic failure issues are opened by a separate workflow rather than by
-the projection.
+The [projector reference](../../engine/src/workflow/forge/projector/README.md)
+identifies the GitHub fields it manages and the evidence behind each receipt.
+The [floor status page](../floor/status.md) explains how to read the public
+snapshot and its limits.
