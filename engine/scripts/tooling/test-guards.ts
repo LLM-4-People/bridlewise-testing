@@ -1,40 +1,14 @@
 /**
- * THE `node --test` DOOR OF THE ONE-INSTRUMENT LOCK.
+ * Run bounded Node tests through the shared admission and supervision APIs.
  *
- * Acquires the lock in THIS process — the one that outlives the run — then
- * delegates to `node --test` with the arguments it was handed, forwarding
- * the child's exit code exactly.
+ * `enforceTestRunLock` owns heavy-run admission and nested borrowing
+ * (NO-LOAD-BLOCK). This wrapper supplies the selected files and bounds,
+ * labels the run from npm's lifecycle event when available, and forwards
+ * the supervised result.
  *
- * ── WHY A WRAPPER AND NOT `--import` ──────────────────────────────────────
- *
- * Measured on node 24.18: under `--test`, an `--import` module is preloaded
- * in the per-file CHILDREN and never in the supervisor (probe: exactly one
- * load, in the child, with the test file as argv). A lock taken by a child
- * dies with that child's file and refuses its own siblings. The holder must
- * be the process that outlives the whole run, and only a wrapper is that
- * process.
- *
- * ── SIGNALS ───────────────────────────────────────────────────────────────
- *
- * No signal handlers, deliberately: npm runs this script in the terminal's
- * process group, so Ctrl-C reaches the `node --test` child directly and its
- * own teardown runs. If this wrapper is killed outright the lock goes stale
- * and the next runner breaks it by liveness — recovery is automatic, and a
- * handler here would only race the child's.
- *
- * The runner name is derived from the npm lifecycle event rather than
- * hardcoded, so a second `node --test` script routed through this wrapper
- * names itself without an edit here.
- *
- * ── A PRIVATE KEY HOME, LIKE EVERY RUNNER ─────────────────────────────────
- *
- * The run's processes are under test, and a process under test without a
- * key home is refused (`key_home_unset_under_test`): this wrapper arms one
- * (`armTestKeyHome`, the canonical worker's and the vitest config's owner),
- * exported to `node --test` and every file it spawns, removed at exit. Before
- * it did, `npm run test:guards` was red by construction on every guard that
- * opens a timeline or a database, and a targeted `npm run test:unit <file>`
- * refused the same way (L-2026-09-29-targeted-runs-need-a-private-key-home).
+ * `superviseCommand` owns signal handling and descendant cleanup. The child
+ * and its test files inherit the private key home armed by `armTestKeyHome`
+ * (L-2026-09-29-targeted-runs-need-a-private-key-home).
  */
 
 import { globSync, statSync } from "node:fs";
@@ -107,19 +81,29 @@ export function doorRun(args: readonly string[], cwd: string): Readonly<{ flags:
 }
 
 /**
- * THE ARGV the door hands node, EXACTLY and nothing else: the bounds'
- * preload, `--test` with the backstop as its per-test timeout, the door's
- * flags, then the very files it bounds — never the arguments it was given.
+ * TAP emits the assertion with the failed test. The default spec reporter
+ * defers it until the final summary, which an interrupted run might never emit.
+ * Interactive callers and callers configuring their own reporter keep Node's
+ * selection. An env or config file can set it too; only Node reads those files.
  */
-export function doorNodeArgs(bounds: EngineTestBounds, door: ReturnType<typeof doorRun>): readonly string[] {
-  return ["--experimental-strip-types", engineTestBoundsImport(bounds), "--test", `--test-timeout=${String(bounds.hangBackstopMs)}`, ...door.flags, ...door.files];
+export function doorNodeArgs(
+  bounds: EngineTestBounds,
+  door: ReturnType<typeof doorRun>,
+  interactive = process.stdout.isTTY === true,
+  nodeOptions = process.env.NODE_OPTIONS ?? "",
+): readonly string[] {
+  // Keep quoted NODE_OPTIONS values together: a preload path can contain spaces
+  // and option-looking text. Node accepts quoted fragments and escaped characters.
+  const configuresReporter = /^--(?:test-reporter(?:-destination)?|env-file(?:-if-exists)?|experimental-(?:default-)?config-file)(?:=|$)/u;
+  const tokens = nodeOptions.match(/(?:[^\s"]|"(?:[^"\\]|\\.)*")+/gu) ?? [];
+  const inherited = tokens.map((token) => token.replace(/["\\]/gu, ""));
+  const configured = [...door.flags, ...inherited].some((flag) => configuresReporter.test(flag.replaceAll("_", "-")));
+  const reporter = interactive || configured ? [] : ["--test-reporter=tap"];
+  return ["--experimental-strip-types", engineTestBoundsImport(bounds), "--test", `--test-timeout=${String(bounds.hangBackstopMs)}`, ...reporter, ...door.flags, ...door.files];
 }
 
 export async function main(): Promise<void> {
   const runner = `engine ${process.env.npm_lifecycle_event ?? "node --test"}`;
-  // THE FILES FIRST, and none is a refusal (`boundedTestFiles`): every file
-  // this door runs runs under the suite's bounds, and node --test never
-  // discovers files of its own.
   let door: ReturnType<typeof doorRun>;
   try {
     door = doorRun(process.argv.slice(2), process.cwd());
@@ -129,16 +113,8 @@ export async function main(): Promise<void> {
     process.exitCode = 1;
     return;
   }
-  // HEAVY-RUN ADMISSION (src/process/instrument-lock.ts): a run of the
-  // configured number of test files or more (the guards: a few hundred) is
-  // admitted at once, under its per-run caps, and never waits for another
-  // run; a targeted run of fewer is light and records nothing.
   const lock: TestRunLock = enforceTestRunLock(runner, { testFileCount: door.files.length });
   armTestKeyHome();
-  // UNDER THE NATIVE SUPERVISOR (adopted into the run this door admitted): a
-  // door killed outright leaves its `node --test` stopped with every process
-  // it started, and the lock held until that is done — never a run orphaned
-  // beside the next holder.
   const engineRoot = fileURLToPath(new URL("../../", import.meta.url));
   const testExecution = readTestExecutionConfig(engineRoot);
   const { engineSuiteWatchdog } = testExecution;
