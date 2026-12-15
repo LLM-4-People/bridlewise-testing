@@ -73,6 +73,11 @@ export function hasSecondName(nlink: bigint | number): boolean {
   return typeof nlink === "bigint" ? nlink > 1n : nlink > 1;
 }
 
+/** A held regular file has exactly one name; an unlinked descriptor has none. */
+export function hasExactlyOneName(nlink: bigint | number): boolean {
+  return typeof nlink === "bigint" ? nlink === 1n : nlink === 1;
+}
+
 /**
  * THE FACT, FROM A PATH: are the bytes this path names also reachable by
  * another name?

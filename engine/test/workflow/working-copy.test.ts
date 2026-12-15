@@ -178,9 +178,9 @@ test("checkout setup: links, the config mode, then the declared commands in orde
     phases: { setup: ["marker", "broken", "never"], validate: [], regenerate: [], merge: [] },
   }, checkoutCommandRunner(target, supervisedRunner()));
   assert.deepEqual(steps.map((step) => [step.step, step.status]), [
-    ["link corpus", "pass"], ["config-mode", "pass"], ["marker", "pass"], ["broken", "fail"], ["never", "skip"],
+    ["link corpus", "pass"], ["config-mode", "pass"], ["file-modes", "pass"], ["marker", "pass"], ["broken", "fail"], ["never", "skip"],
   ]);
-  assert.match(steps[3]!.message, /exited 3/u);
+  assert.match(steps[4]!.message, /exited 3/u);
   assert.equal(readlinkSync(join(target, "corpus")), join(source, "corpus"));
   assert.equal(statSync(join(target, "engine", ROOT_POLICY.configuration.basename)).mode & 0o777,
     Number.parseInt(ROOT_POLICY.configuration.requiredConfigFileMode, 8));
