@@ -37,7 +37,7 @@ import { chromium, type Browser, type BrowserContext, type CDPSession, type Fram
 
 import { bootstrapProcess, isEntryPoint } from "../../engine/src/runtime/cli-debug.ts";
 import { SERVED_HTML, SITE_THEME_STORAGE } from "../../shared/site-page.ts";
-import { FRAMES_NOT_JUDGED, FUTURE_MS, JUDGE_LIMITS, KIT, RENDER_STATES, RENDERED_RULES, STEP_MS, type PageRule, type Recorded, type Scope, type RenderState, type RequestRule, type Surface } from "./rules.ts";
+import { FRAMES_NOT_JUDGED, FUTURE_MS, JUDGE_LIMITS, KIT, RENDERED_RULES, STEP_MS, statesOf, type PageRule, type Recorded, type Scope, type RenderState, type RequestRule, type Surface } from "./rules.ts";
 
 class RenderedRefusal extends Error {
   readonly code: string;
@@ -735,8 +735,6 @@ export async function judgeFuture(page: Page, surface: Surface, rules?: readonly
   return [...first].map(([finding, moment]) => `(${moment}) ${finding}`);
 }
 
-const statesOf = (surface: Surface): readonly RenderState[] => RENDER_STATES.filter((s) => s.surfaces.includes(surface));
-
 /**
  * THE LOAD UNDER STRESS: `page`, opened in a context instrumented with
  * `loadStress`, has had every font, image and stylesheet its first paint did
@@ -816,7 +814,7 @@ function sitePages(siteRoot: string, baseurl: string): readonly string[] {
   return pages;
 }
 
-/** Judges every page of a built site in both of its themes and every site render state; returns the findings, each with its page. */
+/** Judges every page of a built site in both of its themes and every applicable site render state; returns the findings, each with its page. */
 async function judgeSite(siteRoot: string, baseurl: string, executable: string | null): Promise<readonly string[]> {
   if (!existsSync(siteRoot)) throw new RenderedRefusal("rendered_site_missing", `${siteRoot} is not a built site`);
   const pages = sitePages(siteRoot, baseurl);
@@ -843,7 +841,7 @@ async function judgeSite(siteRoot: string, baseurl: string, executable: string |
       for (const path of pages) {
         current = path;
         await navigate(page, `${origin}${path}`);
-        for (const finding of await judgeStates(page, "site", siteRestore())) findings.add(`${path} [${theme}] ${finding}`);
+        for (const finding of await judgeStates(page, "site", siteRestore(), undefined, statesOf("site", path, baseurl))) findings.add(`${path} [${theme}] ${finding}`);
         for (const finding of await judgeFuture(page, "site")) findings.add(`${path} [${theme}] ${finding}`);
       }
       await context.close();
