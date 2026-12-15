@@ -4975,7 +4975,7 @@ export function computeBodyHashes(
 
 // ============================================================================
 // Debug exports (underscore-prefixed, NOT part of the public API).
-// Used by probes in /home/example/code-harness-workspaces/landlock-self-protection-v1/probes/
+// Used by the historical landlock self-protection workspace's probes
 // to dump the EXACT token streams the detector produces for V3/V4/V5 fixture
 // pairs. Keeping these here (vs re-implementing walkV2 in each probe) avoids
 // the stale-probe drift problem documented in the V3 run.mjs stale-probe warning.

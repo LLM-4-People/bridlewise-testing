@@ -110,15 +110,27 @@ export function readmeFront(m: Words, claims: readonly Claim[], decisions: Reado
   return [`# ${md(m.name)}`, "", readmeHero(m, claims, decisions)].join("\n");
 }
 
+/** The homepage and its metadata use the same preview declaration. */
+function hasGuidedDemo(m: Words): boolean {
+  return Boolean(m.previewPagesUrl);
+}
+
 /** The site home's hero text (written by `harness sync` between {@link FRONT_DOORS}' site markers, inside the page's hero section), in the site's own components. */
 export function siteFront(m: Words): string {
+  const demo = hasGuidedDemo(m);
   return [
     `  <p class="eyebrow">${h(m.name)} <span class="dot" aria-hidden="true"></span> ${h(m.license)} <span class="dot" aria-hidden="true"></span> Developer preview</p>`,
     `  <h1>${h(m.promise)}</h1>`,
+    ...(demo ? [
+      `  <div class="actions">`,
+      `    <a class="button primary" href="{{ site.preview_pages_url | append: 'run-preview/' | escape }}">Try the guided demo</a>`,
+      `  </div>`,
+      `  <p>Follow a recorded code change from the failing test to the fix and the passing check. No installation or model key required.</p>`,
+    ] : []),
     `  <p class="lede">${h(m.summary)}</p>`,
     `  <p class="lede">${h(m.repository)}</p>`,
     `  <div class="actions">`,
-    `    <a class="button primary" href="{{ '/quickstart/' | relative_url }}">Start with a disposable copy</a>`,
+    `    <a class="button${demo ? "" : " primary"}" href="{{ '/quickstart/' | relative_url }}">Start with a disposable copy</a>`,
     `    <a class="button" href="{{ '/floor/claims/' | relative_url }}">Check every claim</a>`,
     `    <a class="button" href="{{ '/floor/roadmap/' | relative_url }}">Read the roadmap</a>`,
     `    <a class="button" href="{{ site.repository_url }}">Read the source</a>`,
@@ -149,7 +161,12 @@ export const FRONT_DOORS: readonly Readonly<{ path: string; begin: string; end: 
     path: "docs/index.md",
     begin: "# BEGIN GENERATED: the site's title and description, from docs/brand/messaging.json (harness sync)",
     end: "# END GENERATED: the site's title and description",
-    render: (m) => [`title: ${JSON.stringify(`${m.name}: ${m.promise}`)}`, `description: ${JSON.stringify(m.description)}`].join("\n"),
+    render: (m) => {
+      const description = hasGuidedDemo(m)
+        ? `${m.description} Follow a fix from its failing test to its passing check in the guided demo.`
+        : m.description;
+      return [`title: ${JSON.stringify(m.promise)}`, `description: ${JSON.stringify(description)}`].join("\n");
+    },
   },
 ]);
 
