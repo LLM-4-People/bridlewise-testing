@@ -25,6 +25,7 @@
  * Nothing here waits or retries: a budget refusal (rate limit, content
  * budget) stops the run typed, with when to resume.
  */
+import { lintAuthoredLabel } from "../../shared/writing-policy.ts";
 import { deepFreeze } from "../../kernel/integrity.ts";
 import { debugLog } from "../../shared/debug/debug-system.ts";
 import { FORGE_APPS, type ForgeAppRole } from "./app-registry.ts";
@@ -170,6 +171,18 @@ async function planObjects(context: LiveContext, objects: readonly ForgeObject[]
     const body = verdict.body;
     try {
       const found = await KIND_ADAPTERS[object.kind].read(context, object);
+      // Check newly authored prose before any apply writes; names and unchanged live descriptions are preserved.
+      if (object.kind === "label") {
+        const description = (body as { description?: unknown } | null)?.description;
+        const previous = (found?.live as { description?: unknown } | undefined)?.description;
+        if (typeof description === "string" && description !== previous) {
+          const findings = lintAuthoredLabel(description);
+          if (findings.length > 0) {
+            const diagnostics = findings.map(({ line, rule }) => `${rule} at line ${String(line)}`);
+            throw new ForgeError("forge_declaration_invalid", `The label description does not meet the writing policy: ${diagnostics.join("; ")}.`, { field: "description", findings: diagnostics });
+          }
+        }
+      }
       // A required check is added only once it has reported on main: one nobody runs blocks every pull request.
       const unreported = await unreportedRequiredChecks(context, objects, object, body, found);
       if (unreported.length > 0) {
