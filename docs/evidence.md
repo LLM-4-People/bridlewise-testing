@@ -5,6 +5,10 @@ description: "What a visitor can verify about Bridlewise: CI runs, smoke tests, 
 permalink: /evidence/
 ---
 
+{% assign development_repo = site.testing_url | default: site.repository_url %}
+{% assign product_repo = site.product_repository_url | default: site.repository_url %}
+{% assign preview_repo = site.preview_repository_url | default: site.repository_url %}
+
 # Evidence, not vibes
 
 A claim is a hypothesis until someone can rerun the check. This page lists the checks a visitor can perform without trusting the prose, the command that performs each one, and the part it still does not prove.
@@ -15,17 +19,17 @@ All observations below are from the **2026-10-19** public snapshot unless a row 
 
 | Claim | Artifact | Status at snapshot |
 |---|---|---|
-| The product gate is green | [CI workflow]({{ site.repository_url }}/actions/workflows/ci.yml) | Verified: latest run `success` |
-| The development floor gate is green | [Testing CI]({{ site.repository_url }}/actions/workflows/ci.yml) | Verified: latest run `success` |
+| The product gate is green | [CI workflow]({{ product_repo }}/actions/workflows/ci.yml) | Verified: latest run `success` |
+| The development floor gate is green | [Testing CI]({{ development_repo }}/actions/workflows/ci.yml) | Verified: latest run `success` |
 | Product smoke tests pass | `npm run test:public` | Verified: 11/11 |
 | Development-floor smoke tests pass | `npm run test:public` on `main` | Recorded green at the floor's 2026-10-20 tracker head; run the command for the current count |
 | Guardian checks pass | `make -C engine/guardian all test` | Verified: 40/40 in CI; 44/44 locally where the mount-namespace checks run |
-| CodeQL analysis runs | [CodeQL workflow]({{ site.repository_url }}/actions/workflows/codeql.yml) | Verified: latest run `success` |
-| CodeQL is clean | [Security tab]({{ site.repository_url }}/security) | **Not claimed**: 0 open security-query alerts; test-only and false positives are dismissed with reasons, and a dismissal is not a fix |
+| CodeQL analysis runs | [CodeQL workflow]({{ product_repo }}/actions/workflows/codeql.yml) | Verified: latest run `success` |
+| CodeQL is clean | [Security tab]({{ product_repo }}/security) | **Not claimed**: 0 open security-query alerts; test-only and false positives are dismissed with reasons, and a dismissal is not a fix |
 | The secret scanner passes | `npm run check:secrets` | Verified: `secret scan: clean` |
 | The audited dependency trees are clean | `npm audit` in the root and engine | Verified: 0 vulnerabilities at the lockfile snapshot |
-| Scorecard runs | [Scorecard]({{ site.repository_url }}/actions/workflows/scorecard.yml) | Verified: score 5.8; heuristic, not an audit |
-| Release assets match their checksums | [v0.0.3-preview]({{ site.repository_url }}/releases/tag/v0.0.3-preview) | Verified with `sha256sum -c` for six listed assets (seven published); prerelease; attestation verified; promotion receipt included |
+| Scorecard runs | [Scorecard]({{ product_repo }}/actions/workflows/scorecard.yml) | Verified: score 5.8; heuristic, not an audit |
+| Release assets match their checksums | [v0.0.3-preview]({{ preview_repo }}/releases/tag/v0.0.3-preview) | Verified with `sha256sum -c` for six listed assets (seven published); prerelease; attestation verified; promotion receipt included |
 | Releases are signed | — | **Not present** |
 | The docs site deploys | [Pages](index.md) | Verified: HTTP 200 |
 | Relative docs links resolve | `npm run docs:links` | Verified: `docs links: clean` |
@@ -47,7 +51,7 @@ gh run list \
 Expected shape at the snapshot:
 
 ```json
-[{"conclusion":"success","headSha":"2e9f0a350ab37a8b4d4ec87f17d446429c9ca0b2","url":"{{ site.repository_url }}/actions/runs/39342916053"}]
+[{"conclusion":"success","headSha":"2e9f0a350ab37a8b4d4ec87f17d446429c9ca0b2","url":"{{ product_repo }}/actions/runs/39342916053"}]
 ```
 
 Read the jobs, not only the run:
@@ -84,7 +88,7 @@ CI runs the tracked hooks, both typechecks, the secret scan, the public smoke su
 ## 2. The public smoke suite
 
 ```bash
-git clone {{ site.repository_url }}.git
+git clone {{ product_repo }}.git bridlewise
 cd bridlewise
 npm ci
 npm --prefix engine ci
@@ -150,7 +154,7 @@ gh api \
 
 At the snapshot this returned **15** CodeQL security-query alerts. The queue was then triaged: test-only, benchmark, and documented-limitation findings were dismissed with path-specific reasons; unknown server errors were changed to a fixed message, HTML script-tag parsing was made case-insensitive, and action references were pinned. The current queue reports **0 open security-query alerts**. A dismissal is not a fix unless its comment says so, and a new commit can introduce a new finding. The queue also holds OpenSSF Scorecard checks, which are not CodeQL findings.
 
-This command requires an authenticated `gh` session with access to code scanning. Without it, use the [Security tab]({{ site.repository_url }}/security).
+This command requires an authenticated `gh` session with access to code scanning. Without it, use the [Security tab]({{ product_repo }}/security).
 
 ### Dependabot
 
@@ -160,7 +164,7 @@ gh api \
   --jq 'length'
 ```
 
-At the snapshot this returned **21** open alerts on the then-separate product repository, mostly transitive or development dependencies. The lockfiles were then updated: `npm audit` reports zero vulnerabilities in the root and engine trees, and the former `@xenova/transformers` tree was moved to an optional peer so its vulnerable `sharp`/`protobufjs` chain is not installed by default. The product repository now reports **0 open Dependabot alerts**; the testing floor also reports 0. Re-run the command for the current count. An alert is not proof of an exploitable path, and a clean audit is not proof that none exists.
+At the snapshot this returned **21** open alerts on the product repository, mostly transitive or development dependencies. The lockfiles were then updated: `npm audit` reports zero vulnerabilities in the root and engine trees, and the former `@xenova/transformers` tree was moved to an optional peer so its vulnerable `sharp`/`protobufjs` chain is not installed by default. The product repository now reports **0 open Dependabot alerts**; the testing floor also reports 0. Re-run the command for the current count. An alert is not proof of an exploitable path, and a clean audit is not proof that none exists.
 
 ### Dependencies
 
@@ -177,35 +181,43 @@ install it only if you accept its transitive advisories and isolate it.
 
 ### Scorecard
 
-The [Scorecard viewer](https://scorecard.dev/viewer/?uri=github.com/{{ site.repository }}) reported **5.8** at publication. The score is a heuristic over repository settings and workflow hygiene, not an audit. It cannot review the threat model, the auth design, or the Landlock policy.
+The [Scorecard viewer](https://scorecard.dev/viewer/?uri=github.com/{{ site.product_repository }}) reported **5.8** at publication. The score is a heuristic over repository settings and workflow hygiene, not an audit. It cannot review the threat model, the auth design, or the Landlock policy.
 
 ## 5. The release
 
-```bash
-curl -LO {{ site.repository_url }}/releases/download/v0.0.3-preview/SHA256SUMS
-curl -LO {{ site.repository_url }}/releases/download/v0.0.3-preview/bridlewise-v0.0.3-preview-source.tar.gz
-sha256sum -c SHA256SUMS --ignore-missing
-```
+The [preview archive]({{ preview_repo }}/releases) holds three historical releases. On 2026-11-30 UTC, all 17 downloads matched their published GitHub asset digests. Each release's `SHA256SUMS` file also verified every payload it lists.
 
-Expected (the actual verification on 2026-10-20):
+| Release | Payloads matching `SHA256SUMS` | Published files with a verified GitHub build attestation |
+| --- | ---: | ---: |
+| `v0.0.1-preview` | 3 of 3 | 0 of 4. GitHub returned no attestation for any file. |
+| `v0.0.2-preview` | 5 of 5 | 6 of 6 |
+| `v0.0.3-preview` | 6 of 6 | 7 of 7 |
 
-```text
-./bridlewise-v0.0.3-preview-cockpit.tar.gz: OK
-./bridlewise-v0.0.3-preview-engine-bundle.js: OK
-./bridlewise-v0.0.3-preview-sbom-engine.spdx.json: OK
-./bridlewise-v0.0.3-preview-sbom-web.spdx.json: OK
-./bridlewise-v0.0.3-preview-source.tar.gz: OK
-./bridlewise-v0.0.3-preview-promotion-receipt.json: OK
-```
-
-Download the cockpit archive, engine bundle, both SPDX SBOMs, and the promotion receipt too; the same check covers every asset in `SHA256SUMS`. The `v0.0.3-preview` release is marked **prerelease** and publishes a GitHub build-provenance attestation. It does **not** publish an OS-signed installer, a maintainer signature, a reproducible-build proof, or a hosted deployment.
+The published file count includes `SHA256SUMS` itself. To check the third preview, open a shell in a new empty directory. The numeric repository ID locates the archive even if its name changes.
 
 ```bash
-gh attestation verify bridlewise-v0.0.3-preview-source.tar.gz \
-  --repo {{ site.product_repository }}
+archive_id=1426215854
+repo=$(gh api "repositories/$archive_id" --jq .full_name) || exit 1
+tag=v0.0.3-preview
+gh release download "$tag" --repo "$repo" &&
+  sha256sum --check --strict SHA256SUMS
 ```
 
-The attestation binds the asset digest to the release workflow run and commit under GitHub's OIDC identity. It does not prove the source is correct or the build is reproducible. On 2026-10-20 the command exited `0` for all seven published assets.
+The six listed payloads are the source archive, cockpit archive, engine bundle, two SPDX SBOMs and promotion receipt. A matching checksum establishes that the downloaded bytes agree with the published list.
+
+In the same shell, verify the source archive's build provenance. The certificate retains the repository name used when GitHub Actions signed it. Looking up the attestation by organization and checking the signed repository ID preserves that identity across a rename.
+
+```bash
+commit=$(gh api "repos/$repo/commits/$tag" --jq .sha) || exit 1
+gh attestation verify "bridlewise-$tag-source.tar.gz" \
+  --owner "${repo%/*}" --source-digest "$commit" --source-ref "refs/tags/$tag" \
+  --format json > verified-release.json &&
+  jq -e --arg id "$archive_id" \
+    'any(.[]; .verificationResult.signature.certificate.sourceRepositoryIdentifier == $id)' \
+    verified-release.json
+```
+
+An exit status of zero and `true` bind this asset to the tagged source commit and the original repository through GitHub Actions' signing identity. OS signing, maintainer signatures and reproducible builds require separate evidence.
 
 ## 6. The docs
 

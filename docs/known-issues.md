@@ -5,11 +5,16 @@ description: "The honest gap register for the Bridlewise developer preview: pre-
 permalink: /known-issues/
 ---
 
+{% assign development_repo = site.testing_url | default: site.repository_url %}
+{% assign product_repo = site.product_repository_url | default: site.repository_url %}
+{% assign preview_repo = site.preview_repository_url | default: site.repository_url %}
+
 # Known issues and current gaps
 
 This is a gap register, not a roadmap promise. Every item below is known, stated with its impact and the mitigation that exists today. Statuses describe the snapshot, not a commitment to a date.
 
-> **The short version:** Bridlewise is pre-admission, unaudited, Linux-first for confinement, and not safe for sensitive code. The gaps are real. Read them before you run anything.
+> [!WARNING]
+> Bridlewise is pre-admission and has not had a security audit. Filesystem confinement requires Linux Landlock. Use a disposable repository that contains no sensitive code.
 
 | Gap | Impact | Status |
 |---|---|---|
@@ -54,29 +59,29 @@ Read the capability decisions, not just the boolean. Use a disposable copy. Trea
 
 **What it is.** The full engine suite depends on a 4.1 GB external corpus at `engine/large-codebases`. The floor pins a public subset manifest for the corpus-backed tests, but the raw cache and the performance report are deliberately not published. The runners refuse a missing prerequisite by name rather than silently skipping.
 
-**Impact.** A fresh clone of `product` or `main` cannot reproduce the complete engine inventory. Coverage claims are limited to what the public smoke suites and CI actually run. Large-repository behavior is not publicly reproducible.
+**Impact.** A fresh clone of either public repository cannot reproduce the complete engine inventory. Coverage claims are limited to what the public smoke suites and CI actually run. Large-repository behavior is not publicly reproducible.
 
 **Mitigation.** The public smoke suites, the guardian tests, and the CI gate are reproducible. The development floor documents every prerequisite. If you need the complete suite, you need the full corpus and the report; the project does not pretend otherwise.
 
-**Status:** By design for now. See [Testing]({{ '/testing/' | relative_url }}#development-floor-setup) and the [development floor]({{ '/floor/' | relative_url }}).
+**Status:** By design for now. See [Testing]({{ '/testing/' | relative_url }}#development-floor-setup) and the [development floor](floor/index.md).
 
 ## 4. Dependency alerts can return
 
-**What it is.** At the 2026-10-19 snapshot, the then-separate product repository had 21 open Dependabot alerts, mostly transitive or development dependencies. The lockfiles were then updated: `npm audit` reports **0 vulnerabilities** in the root and engine trees, and the production-only audit is clean. The engine's former `@xenova/transformers` tree was moved to an optional peer so its vulnerable `sharp`/`protobufjs` chain is not installed by default. Dependabot's queue may lag until its next scan.
+**What it is.** At the 2026-10-19 snapshot, the product repository had 21 open Dependabot alerts, mostly transitive or development dependencies. The lockfiles were then updated: `npm audit` reports **0 vulnerabilities** in the root and engine trees, and the production-only audit is clean. The engine's former `@xenova/transformers` tree was moved to an optional peer so its vulnerable `sharp`/`protobufjs` chain is not installed by default. Dependabot's queue may lag until its next scan.
 
 **Impact.** A vulnerable version can remain in a lockfile or a cached install. An alert is not proof of an exploitable path, and a clean audit is not proof that no exploit exists. Dependency review fails pull requests on high-severity changes; it does not replace review.
 
-**Mitigation.** Re-run `npm audit` and `npm --prefix engine audit` after installing. Inspect the [Dependabot queue]({{ site.repository_url }}/security). Do not deploy the preview. If you build on it, update and test the dependency yourself, and record what you changed.
+**Mitigation.** Re-run `npm audit` and `npm --prefix engine audit` after installing. Inspect the [Dependabot queue]({{ product_repo }}/security). Do not deploy the preview. If you build on it, update and test the dependency yourself, and record what you changed.
 
-**Status:** Closed for the current lockfiles. The Dependabot queue reported **0 open alerts**, and every audit tree reports 0 vulnerabilities. New advisories can reopen the queue; this is not a permanent clean bill.
+**Status:** The October audit recorded zero findings for that snapshot. The [dependency triage issue]({{ development_repo }}/issues/937) tracks current lockfiles and outstanding work.
 
 ## 5. CodeQL findings
 
-**What it is.** CodeQL analysis runs and uploads results. At the 2026-10-19 snapshot, the then-separate product repository had 15 open security-query alerts plus 29 OpenSSF Scorecard checks in the same queue. The code was then changed: unknown server errors no longer expose arbitrary messages, HTML script-tag parsing is case-insensitive, and action references and token permissions were hardened. Test-only, benchmark, and documented-limitation findings were dismissed with path-specific reasons. The script-tag reader now recognizes browser-valid closing tags with attributes and case-folded tag names; the parser differential suite covers the shape.
+**What it is.** CodeQL analysis runs and uploads results. At the 2026-10-19 snapshot, the product repository had 15 open security-query alerts plus 29 OpenSSF Scorecard checks in the same queue. The code was then changed: unknown server errors no longer expose arbitrary messages, HTML script-tag parsing is case-insensitive, and action references and token permissions were hardened. Test-only, benchmark, and documented-limitation findings were dismissed with path-specific reasons. The script-tag reader now recognizes browser-valid closing tags with attributes and case-folded tag names; the parser differential suite covers the shape.
 
 **Impact.** A dismissed finding is not a fixed finding unless the comment says so. A green CodeQL workflow proves the analyzer ran, not that the code is clean. The preview does not claim a clean scan.
 
-**Mitigation.** Use the [Security tab]({{ site.repository_url }}/security), sort by severity, and read the path and query. Treat the queue as a finding list, not a score. The [evidence page]({{ '/evidence/' | relative_url }}#codeql) gives the inspection command.
+**Mitigation.** Use the [Security tab]({{ product_repo }}/security), sort by severity, and read the path and query. Treat the queue as a finding list, not a score. The [evidence page]({{ '/evidence/' | relative_url }}#codeql) gives the inspection command.
 
 **Status:** Closed for the current analysis. The security-query queue reports **0 open alerts**; test-only, benchmark, and false-positive findings are dismissed with path-specific reasons. Re-run CodeQL for a fresh receipt; a dismissal is not a fix, and a new commit can introduce a new finding.
 
@@ -106,7 +111,7 @@ Read the capability decisions, not just the boolean. Use a disposable copy. Trea
 
 **Impact.** `SHA256SUMS` proves the downloaded bytes match the published list. A provenance attestation says which workflow and commit produced the asset under GitHub's OIDC identity; it does not prove the source is correct, the build is reproducible, or the maintainer account was uncompromised. A tag ruleset reduces accidental or forced tag movement but is not a signature.
 
-**Mitigation.** Build from source and compare what you run. For `v0.0.2-preview`, all five checksummed assets passed `sha256sum -c`, the release is marked prerelease with six assets, and `gh attestation verify` exited `0` for all five attested assets. Review the commit and the workflow. Do not treat the release as a deployment artifact.
+**Mitigation.** Build from source and compare what you run. The [historical verification](evidence.md#5-the-release) records which payloads matched their checksums and which published files had a verified build attestation for each tag. Review the commit and the workflow. Do not treat the release as a deployment artifact.
 
 **Status:** Partial. Provenance and SBOM are added for new releases; OS signing and independent audit remain absent. See [Shipping and releases]({{ '/shipping/' | relative_url }}) and [Evidence]({{ '/evidence/' | relative_url }}#5-the-release).
 
@@ -132,20 +137,18 @@ Read the capability decisions, not just the boolean. Use a disposable copy. Trea
 
 ## Tracked work
 
-The public queue is part of the record. These issues are scoped, labeled, and open for contribution:
+- [Document every typed refusal with a reproduction]({{ development_repo }}/issues/933). The catalog should connect each code to its trigger, remedy and a reproducible example.
+- [Check heading anchors in the preview’s docs gate]({{ preview_repo }}/issues/11). The closed product issue records the outcome.
+- [Exercise a second provider through the Chat Completions adapter]({{ development_repo }}/issues/936). The existing stream fixtures cover text and tool calls. The issue also asks for adapter-level failure behavior and contributor documentation.
+- [Triage dependency alerts and record each disposition]({{ development_repo }}/issues/937). Record production and development findings against the affected lockfile and verify each update.
+- [Restore or explicitly refuse the missing inventory-test-run fixture]({{ development_repo }}/issues/9).
+- [Give the development docs link checker a failure fixture]({{ development_repo }}/issues/10). This issue tracks the command’s exit status and the location it reports.
 
-- [Document every typed refusal with a reproduction]({{ site.repository_url }}/issues/10) — the refusal surface needs a single table.
-- [Add anchor and external-link checks to the docs gate]({{ site.repository_url }}/issues/11) — the current checker resolves files, not headings.
-- [Add a Chat Completions conformance fixture]({{ site.repository_url }}/issues/12) — provider coverage is narrow.
-- [Triage the dependency alerts and record each disposition]({{ site.repository_url }}/issues/13) — audited trees are clean; the queue needs a durable account.
-- [Restore or explicitly refuse the missing inventory-test-run fixture]({{ site.repository_url }}/issues/9) — a public test should not fail with `ERR_MODULE_NOT_FOUND`.
-- [Give the docs link checker a failure fixture]({{ site.repository_url }}/issues/10) — a gate that has never failed is not evidence.
-
-An issue is a finding with an owner-shaped next step, not a promise. The [milestone]({{ site.repository_url }}/milestone/1) is `v0.0.3-preview`.
+The historical preview issues belong to the [v0.0.2-preview milestone]({{ preview_repo }}/milestone/1).
 
 ## What is not on this list
 
-This register does not include private vulnerability reports, undisclosed findings, or every item on the [roadmap]({{ '/floor/roadmap/' | relative_url }}). It is not a complete threat model; that is the [security page]({{ '/security/' | relative_url }}). It is not a promise to fix anything by a date.
+This register does not include private vulnerability reports, undisclosed findings, or every item on the [roadmap](floor/roadmap.md). It is not a complete threat model; that is the [security page]({{ '/security/' | relative_url }}). It is not a promise to fix anything by a date.
 
 If you find a gap that is not here, open a reproducible issue with the revision, environment, command, and typed error — after removing secrets and private code. Use the [issue list]({{ site.repository_url }}/issues) and the [bug template]({{ site.repository_url }}/issues/new/choose). Security reports belong in the private channel described in [SECURITY.md](../SECURITY.md), not in a public issue.
 

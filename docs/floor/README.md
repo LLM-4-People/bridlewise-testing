@@ -4,7 +4,7 @@ published: false
 
 # Floor content integration notes
 
-These pages are the floor part of the one Pages site, which is built from `docs/` on `main`. The site root is the product home, the contributor hub is `/contribute/`, and this folder adds `/floor/`.
+These pages belong to the development site, built from `docs/` on the development repository’s `main` branch. The contributor hub is `/contribute/`, and this folder publishes `/floor/`. The product repository publishes its own site and projects shared documentation with its `scripts/sync-docs.mjs` command.
 
 This README is integration notes, not a site page. `published: false` keeps it out of the Jekyll output if it sits in the source tree.
 
@@ -71,7 +71,7 @@ Write them into the Jekyll source before the build, not into `_site` after it. D
   "schemaVersion": "bridlewise-floor-atlas/v1",
   "generatedAt": "2026-10-19T00:00:00Z",
   "source": {
-    "repository": "{{ site.product_repository }}",
+    "repository": "{{ site.repository }}",
     "commit": "<sha>",
     "inventoryHash": "<sha256>",
     "dispositionHash": "<sha256>"
@@ -132,13 +132,13 @@ Write them into the Jekyll source before the build, not into `_site` after it. D
   "schemaVersion": "bridlewise-floor-status/v1",
   "generatedAt": "2026-10-19T00:00:00Z",
   "source": {
-    "repository": "{{ site.product_repository }}",
+    "repository": "{{ site.repository }}",
     "ref": "refs/heads/main",
     "commit": "<sha>",
     "committedAt": "2026-10-19T00:00:00Z"
   },
   "product": {
-    "repository": "{{ site.product_repository }}",
+    "repository": "{{ site.repository }}",
     "ref": "refs/heads/product",
     "commit": "<sha>",
     "committedAt": "2026-10-19T00:00:00Z"
@@ -173,7 +173,7 @@ Write them into the Jekyll source before the build, not into `_site` after it. D
     "reason": null,
     "runs": [
       {
-        "repository": "{{ site.product_repository }}",
+        "repository": "{{ site.repository }}",
         "workflow": "ci.yml",
         "runId": 123,
         "status": "completed",

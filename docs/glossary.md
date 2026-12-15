@@ -5,6 +5,9 @@ description: "The working vocabulary of Bridlewise: runs, beats, causal edges, a
 permalink: /glossary/
 ---
 
+{% assign development_repo = site.testing_url | default: site.repository_url %}
+{% assign product_repo = site.product_repository_url | default: site.repository_url %}
+
 # Glossary
 
 Bridlewise uses ordinary words for specific things. This page keeps the meanings sharp so a claim can be read precisely. Where a term has a cheaper synonym, the cheaper synonym is usually hiding a distinction.
@@ -62,11 +65,11 @@ The development floor is where the product is tested, measured, decided, and pro
 |---|---|
 | **Harness** | The whole local system: cockpit, loopback server, engine, guardian, shared contracts, and the record they produce. “Harness” is not a synonym for “model” or “chat.” |
 | **Block** | One server capability declaration that projects its route, input schema, client binding, and UI contract. One declaration, one owner; the projections follow. |
-| **Development floor** | The verification half of the [repository]({{ site.repository_url }}) on `main`: the prevention suite, unit and integration tests, benchmarks, curated design records, and the decision log. It is where claims are checked before they are promoted. |
+| **Development floor** | The [development repository]({{ development_repo }}) holds the prevention suite, unit and integration tests, benchmarks, curated design records, and the decision log on `main`. It is where claims are checked before they are promoted. |
 | **Corpus** | The external 4.1 GB `engine/large-codebases` fixture root used by the full engine suite. The raw cache is not published; the floor pins a public subset manifest, and `npm run corpus:fetch` materialises the files the corpus-backed tests read. The complete corpus-backed suite still needs the host prerequisites. |
 | **Decision record** | One file per decision, with an id, status, implementation state, and a generated index. A decision record is the durable answer to “why is it like this?” — not a meeting note. |
 | **Projection** | A surface derived from one declaration or source: a route, schema, client binding, or UI from a block; the public product tree from the development floor. A projection is not a second owner of the fact. |
-| **Promotion** | The gate that builds a candidate product tree from the development floor, runs the checks, commits the exact tree, and fast-forwards `main`. It is maintainer tooling, not a public release process. |
+| **Promotion** | The private workflow that builds a candidate tree from `main`, checks it, and advances its `product` ref. Maintainers publish public preview releases in the [product repository]({{ product_repo }}/releases). |
 | **Preview** | A developer preview: runnable, inspectable, and explicitly not production-ready. The preview makes no compatibility, support, or safety promise beyond what its evidence shows. |
 | **Evidence** | An artifact or observation someone else can inspect or rerun: a CI log, a checksum, a test receipt, a code-scanning alert, a recorded run. A claim without evidence is a hypothesis. |
 | **Workspace** | An isolated worktree created by `harness workspace` for a bounded change, with its own gates and merge path. A Codespace is a development environment, not a harness workspace. |

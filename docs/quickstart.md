@@ -5,11 +5,15 @@ description: "Install Bridlewise from source, start the loopback server, create 
 permalink: /quickstart/
 ---
 
+{% assign development_repo = site.testing_url | default: site.repository_url %}
+{% assign product_repo = site.product_repository_url | default: site.repository_url %}
+
 # Quickstart
 
 This gets a **developer preview** running from source on a disposable copy of a repository. It is not an installation guide for a supported product.
 
-> **Read this first.** Bridlewise is pre-1.0 and pre-admission. Do not use it on proprietary, regulated, client-confidential, or production code. Expect breaking changes and data loss. See [Security and limits]({{ '/security/' | relative_url }}).
+> [!WARNING]
+> Bridlewise is pre-1.0 and pre-admission. Do not use it on proprietary, regulated, client-confidential, or production code. Expect breaking changes and data loss. See [Security and limits]({{ '/security/' | relative_url }}).
 
 ## Prerequisites
 
@@ -39,10 +43,10 @@ your GitHub plan's included quota; it is not a free hosted deployment.
 
 ## Install
 
-From the repository root:
+Clone the [product repository]({{ product_repo }}) into a directory named `bridlewise`:
 
 ```bash
-git clone {{ site.repository_url }}.git
+git clone {{ product_repo }}.git bridlewise
 cd bridlewise
 
 npm ci
@@ -51,10 +55,10 @@ npm ci
 chmod 600 engine/bridlewise.config.json
 ```
 
-Three details matter here:
+After installation, check the packages and the config file mode.
 
-1. **Both packages install separately.** The engine has its own `package.json` and lockfile. A root-only install leaves the engine incomplete.
-3. **The config must be `0600`.** Git does not preserve exact non-executable Unix modes, so a fresh checkout can materialize `engine/bridlewise.config.json` as `0644` or `0664`. Self-protection is enabled in the checked-in config, and the runtime fails closed with `config_mode_insecure` until the mode is fixed.
+- **Both packages install separately.** The engine has its own `package.json` and lockfile. A root-only install leaves the engine incomplete.
+- **The config must be `0600`.** Git does not preserve exact non-executable Unix modes, so a fresh checkout can materialize `engine/bridlewise.config.json` as `0644` or `0664`. Self-protection is enabled in the checked-in config, and the runtime fails closed with `config_mode_insecure` until the mode is fixed.
 
 If you prefer to inspect before running, the config is a strict, typed document. It contains no secrets; secrets live behind handles outside the repository.
 
@@ -100,12 +104,12 @@ Choose a username and a password you are willing to lose with the disposable env
 
 ### 2. Add a model provider
 
-Open **Settings → Model providers** and choose the add action. You need:
+In **Settings**, open **Model providers** and choose **Add provider**.
 
-- a **name** for the provider (what the picker shows);
-- an **API address** — an HTTP or HTTPS base URL such as `https://your-provider.example/v1`, with no embedded credentials, query string, or fragment;
-- an **API key**;
-- at least one **model id** the endpoint serves.
+- Enter a **name** you will recognize in the provider picker.
+- Set the **API address** to an HTTP or HTTPS base URL such as `https://your-provider.example/v1`. Leave out credentials, query strings, and fragments.
+- Enter the **API key** issued by your provider.
+- Add at least one **model ID** that the endpoint serves.
 
 You can add optional per-model limits (context window, max reply tokens, temperature) and extra non-secret headers. The key is stored in the encrypted provider record and is never echoed back by the read path. If a provider is saved without a key, it is listed as incomplete and a run that selects it refuses by name. There is no fallback provider.
 
@@ -117,14 +121,12 @@ Choose a **disposable copy** of a repository. The harness reads and writes insid
 
 ### 4. Send a run
 
-Send a prompt. The cockpit opens a run and streams its beats. Expect to see:
+Send a prompt to open the run timeline. It shows your message and the model's reply. The task determines which other records appear.
 
-- the user turn and the model turn;
-- tool calls with their arguments and results;
-- file effects with diffs;
-- check deltas when a check changes state;
-- findings authored by the harness;
-- typed refusals where a capability is blocked.
+- **Tool calls** with their arguments and results.
+- **File changes** with their diffs.
+- **Checks** that changed state and **findings** the harness recorded.
+- **Refusals** with the code identifying why the harness blocked a capability.
 
 A run executes once. If you open the same run in another view, it attaches to the recorded stream rather than starting a second execution. Cancelling or steering is an explicit action on the run.
 
@@ -164,7 +166,7 @@ node scripts/sd.mjs start
 | UI loads but no models | No provider saved for this account | Settings → Model providers; add a provider and a model, then set a default. |
 | `provider_key_missing` | Provider saved without a key | Edit the provider and add its key. |
 | `provider_not_configured` | No provider, no model chosen, or the model is not served | Add the model to a provider or choose a model that provider serves. |
-| `SelfProtectionUnavailableError` | Landlock is unavailable, or the guardian binary is missing | Use a Linux kernel with Landlock; build the guardian with `cd engine/guardian && make all`; check `node engine/src/cli.ts preflight` from `engine/`. WSL2 may not expose the needed ABI. |
+| `SelfProtectionUnavailableError` | Landlock is unavailable, or the guardian binary is missing | Use a Linux kernel with Landlock. From the repository root, build the guardian with `(cd engine/guardian && make all)`. Then follow [Verify the install](#verify-the-install) to run preflight. WSL2 may not expose the required Landlock ABI. |
 | Engine complains the bundled payload is missing | Production mode expects `engine/dist/bundle.js` | From `engine/`, run `npm run build:bundle`; after source changes, `node src/cli.ts harness sync --with-bundle`. |
 | Stale UI after a code change | Old Vite process or browser tab | `node scripts/sd.mjs restart`; reload the tab. Confirm the served tree with `status`. |
 | Registration refused as closed | A first account already exists | Sign in as the administrator. Open registration is closed by design after setup. |
@@ -179,17 +181,17 @@ npm run typecheck
 (cd engine && npm run typecheck)
 ```
 
-The product tree exposes type checks, not the full prevention suite. The complete test inventory, benchmarks, and verification tooling live on [`main`]({{ site.repository_url }}). The engine's `preflight` is an integrity receipt:
+The product tree exposes type checks, not the full prevention suite. The complete test inventory, benchmarks, and verification tooling live in the [development repository]({{ development_repo }}). The engine's `preflight` is an integrity receipt:
 
 ```bash
 (cd engine && node src/cli.ts preflight)
 ```
 
-It reports `harnessReady: false` while the governance gate is open. That is the current, honest state of the preview — not a bug in your install.
+In this preview, a successful preflight reports `harnessReady: false`. The command verifies integrity. Interactive capabilities still require admission through the governance gate.
 
 ## Next
 
-- [Architecture]({{ '/architecture/' | relative_url }}) — how the pieces fit and where the trust boundary is.
-- [Security and limits]({{ '/security/' | relative_url }}) — what is protected, what is not, and how to report a vulnerability.
-- [Design]({{ '/design/' | relative_url }}) — the cockpit's surfaces, tokens, and accessibility rules.
-- [FAQ]({{ '/faq/' | relative_url }}) — readiness, providers, licensing, and the `main` and `product` branches.
+- Read the [architecture guide]({{ '/architecture/' | relative_url }}) to see how the components fit together and where the trust boundary lies.
+- Check [security and limits]({{ '/security/' | relative_url }}) for coverage, known gaps, and vulnerability reporting.
+- Explore the [design guide]({{ '/design/' | relative_url }}) for the cockpit's components, design tokens, and accessibility rules.
+- Use the [FAQ]({{ '/faq/' | relative_url }}) for questions about readiness, providers, licensing, and the two repositories.
