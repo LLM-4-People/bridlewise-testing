@@ -31,6 +31,7 @@ import {
   everyDepthName,
   gitignoreAnchoringFailure,
   parseGitignore,
+  parseGitignoreLines,
   submoduleRoots,
   trackedSegments,
   unremediedFindings,
@@ -564,4 +565,80 @@ test("DRIVEN B-plant: the same nesting BREAKS a rule that reached down from abov
   // point of anchoring in the first place.
   assert.equal(ignored("merged/web/coverage/report.html"), true);
   assert.equal(ignored("merged/web/other/coverage/report.html"), false);
+});
+
+
+test("Gitignore line interpretation preserves payload whitespace and pattern data", () => {
+  const source = "\uFEFF# Comment — prose.\r\n\\#literal\\ \r\n #pattern\r\n\t#tab\r\n/foo#bar\r\n!/saved/\r\n#    Code  \r\n\r\n\uFEFF#later\r\n";
+  const lines = parseGitignoreLines(source, "nested/.gitignore");
+  assert.deepEqual(lines.filter(line => line.kind !== "pattern"), [
+    {kind: "comment", line: 1, text: " Comment — prose."},
+    {kind: "comment", line: 7, text: "    Code  "},
+    {kind: "blank", line: 8}, {kind: "blank", line: 10},
+  ]);
+  assert.deepEqual(parseGitignore(source, "nested/.gitignore"), [
+    {file: "nested/.gitignore", line: 2, raw: "\\#literal\\ ", pattern: "\\#literal\\ ", negated: false},
+    {file: "nested/.gitignore", line: 3, raw: " #pattern", pattern: " #pattern", negated: false},
+    {file: "nested/.gitignore", line: 4, raw: "\t#tab", pattern: "\t#tab", negated: false},
+    {file: "nested/.gitignore", line: 5, raw: "/foo#bar", pattern: "/foo#bar", negated: false},
+    {file: "nested/.gitignore", line: 6, raw: "!/saved/", pattern: "/saved/", negated: true},
+    {file: "nested/.gitignore", line: 9, raw: "\uFEFF#later", pattern: "\uFEFF#later", negated: false},
+  ]);
+});
+
+test("Real Git agrees on comment markers, escaped patterns and the first byte order mark", () => {
+  const root = scratchRepository();
+  const cases = [
+    {source: "#literal\n", path: "#literal", ignored: false, patternCount: 0},
+    {source: "\\#literal\n", path: "#literal", ignored: true, patternCount: 1},
+    {source: " #literal\n", path: " #literal", ignored: true, patternCount: 1},
+    {source: "\t#literal\n", path: "\t#literal", ignored: true, patternCount: 1},
+    {source: "name#literal\n", path: "name#literal", ignored: true, patternCount: 1},
+    {source: "#\r\n", path: "#", ignored: false, patternCount: 0},
+    {source: "\uFEFF#literal\r\n", path: "#literal", ignored: false, patternCount: 0},
+    {source: "\uFEFFlead*\n", path: "lead-file", ignored: true, patternCount: 1},
+    {source: "\n\uFEFF#literal\n", path: "\uFEFF#literal", ignored: true, patternCount: 1},
+    {source: "\\!literal\n", path: "!literal", ignored: true, patternCount: 1},
+    {source: "literal\\ \n", path: "literal ", ignored: true, patternCount: 1},
+  ];
+  for (const sample of cases) {
+    writeFile(root, ".gitignore", sample.source);
+    assert.equal(ignoredAmong(root, [sample.path]).has(sample.path), sample.ignored, JSON.stringify(sample));
+    assert.equal(parseGitignore(sample.source, ".gitignore").length, sample.patternCount, JSON.stringify(sample));
+  }
+});
+
+
+test("Gitignore trims only unescaped trailing ASCII spaces with real Git parity", () => {
+  const root = scratchRepository();
+  const cases = [
+    {raw: "\t", normalized: "\t", filename: "\t"},
+    {raw: "\u00a0", normalized: "\u00a0", filename: "\u00a0"},
+    {raw: "\u2003", normalized: "\u2003", filename: "\u2003"},
+    {raw: "\uFEFF", normalized: "\uFEFF", filename: "\uFEFF"},
+    {raw: "\u000b", normalized: "\u000b", filename: "\u000b"},
+    {raw: " \t", normalized: " \t", filename: " \t"},
+    {raw: "tail\t", normalized: "tail\t", filename: "tail\t"},
+    {raw: "tail\u00a0", normalized: "tail\u00a0", filename: "tail\u00a0"},
+    {raw: "tail  ", normalized: "tail", filename: "tail"},
+    {raw: "tail\\  ", normalized: "tail\\ ", filename: "tail "},
+  ];
+  for (let count = 0; count <= 4; count += 1) {
+    const slashes = "\\".repeat(count);
+    cases.push({raw: "tail" + slashes + " ", normalized: "tail" + slashes + (count % 2 ? " " : ""),
+      filename: "tail" + "\\".repeat(Math.floor(count / 2)) + (count % 2 ? " " : "")});
+  }
+  for (const sample of cases) {
+    for (const ending of ["\n", "\r\n", ""]) {
+      // A leading blank makes an interior BOM a literal pattern.
+      const source = "\n" + sample.raw + ending;
+      const parsed = parseGitignore(source, ".gitignore");
+      assert.deepEqual(parsed.map(pattern => [pattern.line, pattern.raw]), [[2, sample.normalized]], JSON.stringify(sample));
+      writeFile(root, ".gitignore", source);
+      assert.equal(ignoredAmong(root, [sample.filename]).has(sample.filename), true, JSON.stringify({sample, ending}));
+    }
+  }
+  for (const raw of ["", " ", "  ", "\r"]) {
+    assert.deepEqual(parseGitignore(raw + "\n", ".gitignore"), [], JSON.stringify(raw));
+  }
 });
