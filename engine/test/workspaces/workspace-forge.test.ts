@@ -40,6 +40,17 @@ function forgeRev(bare: string, ref: string): string {
   return rawGit(bare, ["rev-parse", ref]);
 }
 
+const NO_VALIDATION_AT_PUBLICATION = "No `ws validate` result was available for this tree at publication.";
+
+function assertPublicationNotice(body: string, workspaceId: string): void {
+  const prefix = "<!-- bridlewise:workspace ";
+  assert.deepEqual(body.split("\n", 2), [
+    `${prefix}${workspaceId} -->`,
+    "<!-- Each run of `ws publish` replaces this description. -->",
+  ]);
+  assert.equal(body.lastIndexOf(prefix), 0);
+}
+
 test("the first round publishes signed twins with the same trees, moves the local branch to them, and opens ONE draft pull request with a generated body", async () => {
   const { root, bare, manager, forge } = forgeFixture("ws-forge-round");
   const record = await manager.create({ agentName: "writer", mode: "feature", writeSet: ["src", "bin"] });
@@ -87,10 +98,13 @@ test("the first round publishes signed twins with the same trees, moves the loca
   assert.equal(pull.head, record.lease.branch);
   assert.equal(pull.base, "main");
   assert.equal(pull.title, "Add the feature", "the title is the branch's first commit subject");
-  assert.ok(pull.body.includes(`bridlewise:workspace ${record.workspaceId}`));
+  assert.deepEqual(forge.calls.find((call) => call.op === "openDraftPullRequest")?.request, {
+    head: pull.head, base: pull.base, title: pull.title, body: pull.body,
+  });
+  assertPublicationNotice(pull.body, record.workspaceId);
   assert.ok(pull.body.includes("- `src`") && pull.body.includes("- `bin`"), "the write set is listed");
   assert.ok(pull.body.includes("Tune the feature"), "the commits are listed");
-  assert.ok(pull.body.includes("Not validated at this tree yet"));
+  assert.ok(pull.body.includes(NO_VALIDATION_AT_PUBLICATION));
   assert.ok(!pull.body.includes(worktree), "no local path reaches the forge");
   assert.deepEqual(published.forge, { remote: "origin", trunk: "main", pullRequest: { number: 1, url: "https://forge.test/pull/1" }, publishedHead: round.head, ready: false, land: null, stackedOn: null });
   assert.equal(forgeStateOf(manager.status(record.workspaceId)).publishedHead, round.head, "the record is saved");
@@ -100,7 +114,8 @@ test("a later round publishes only what is new, regenerates the same pull reques
   const { bare, manager, forge } = forgeFixture("ws-forge-rounds");
   const record = await manager.create({ agentName: "writer", mode: "feature", writeSet: ["src"] });
   const worktree = record.lease.worktreePath;
-  commitFile(worktree, "src/a.ts", "export const a = 1;\n", "First round");
+  const subject = "First round \u2014 preserve the subject";
+  commitFile(worktree, "src/a.ts", "export const a = 1;\n", subject);
   const first = (await manager.publish(record.workspaceId)).round;
   forge.calls.length = 0;
   commitFile(worktree, "src/b.ts", "export const b = 1;\n", "Second round");
@@ -110,7 +125,11 @@ test("a later round publishes only what is new, regenerates the same pull reques
   assert.deepEqual(forge.calls.find((call) => call.op === "setBranch")?.request, { branch: record.lease.branch, sha: second.head, previous: first.head, forwardOnly: false });
   assert.equal(forgeRev(bare, `${second.head}^`), first.head);
   assert.equal(forge.pulls.size, 1, "no second pull request");
-  assert.ok(forge.pulls.get(1)!.body.includes("Second round"), "the body is regenerated");
+  const pull = forge.pulls.get(1)!;
+  assertPublicationNotice(pull.body, record.workspaceId);
+  assert.equal(pull.title, subject);
+  assert.ok(pull.body.includes(subject));
+  assert.ok(pull.body.includes("Second round"), "the body is regenerated");
   assert.equal(forge.calls.filter((call) => call.op === "openDraftPullRequest").length, 0);
 
   forge.calls.length = 0;
@@ -249,7 +268,7 @@ test("ready: only a published head whose tree passed validation leaves draft; un
   await manager.publish(record.workspaceId);
   await assert.rejects(() => manager.ready(record.workspaceId), throwsCode("workspace_not_validated"), "the validation was of another tree");
   assert.equal((await manager.validate(record.workspaceId)).status, "pass");
-  assert.ok(forge.pulls.get(1)!.body.includes("Not validated at this tree yet"), "the body was generated before this validation");
+  assert.ok(forge.pulls.get(1)!.body.includes(NO_VALIDATION_AT_PUBLICATION), "the body was generated before this validation");
 
   const intruder = rawGit(bare, ["commit-tree", rawGit(bare, ["rev-parse", `refs/heads/${record.lease.branch!}^{tree}`]), "-p", `refs/heads/${record.lease.branch!}`, "-m", "intruder"]);
   const before = rawGit(bare, ["rev-parse", `refs/heads/${record.lease.branch!}`]);
@@ -327,7 +346,7 @@ test("the ready gate holds on every round: publishing a new head after ready ret
   const { record: republished } = await manager.publish(record.workspaceId);
   assert.equal(forgeStateOf(republished).ready, false, "the record forgets ready");
   assert.equal(forge.pulls.get(1)!.draft, true, "the pull request is a draft again");
-  assert.ok(forge.pulls.get(1)!.body.includes("Not validated at this tree yet"));
+  assert.ok(forge.pulls.get(1)!.body.includes(NO_VALIDATION_AT_PUBLICATION));
   await assert.rejects(() => manager.ready(record.workspaceId), throwsCode("workspace_not_validated"));
   // A round that publishes nothing new keeps a ready pull request ready.
   assert.equal((await manager.validate(record.workspaceId)).status, "pass");
