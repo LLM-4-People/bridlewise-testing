@@ -120,6 +120,15 @@ export function ownersOf(rows: readonly TaskRow[], ...names: readonly string[]):
 /** The field names and values of one front matter, in file order. */
 export type FrontMatter = ReadonlyMap<string, string>;
 
+/** Locate the YAML between the two fence lines and the body that follows. */
+export function markdownFrontMatterRange(text: string): Readonly<{ start: number; end: number; body: number }> | null {
+  const fence = "---\n";
+  if (!text.startsWith(fence)) return null;
+  const close = text.indexOf("\n" + fence, fence.length - 1);
+  if (close < 0) return null;
+  return { start: fence.length, end: Math.max(fence.length, close), body: close + 1 + fence.length };
+}
+
 /**
  * The front matter of `text` (between a leading `---` line and the next), or
  * `null` when the text opens with none. `body` is everything after it;
@@ -128,18 +137,18 @@ export type FrontMatter = ReadonlyMap<string, string>;
  * stale status could hide below a fresh one).
  */
 export function parseFrontMatter(text: string): { readonly fields: FrontMatter; readonly body: string; readonly duplicates: readonly string[] } | null {
-  const match = /^---\n([\s\S]*?)\n---\n/u.exec(text);
-  if (match === null) return null;
+  const range = markdownFrontMatterRange(text);
+  if (range === null) return null;
   const fields = new Map<string, string>();
   const duplicates: string[] = [];
-  for (const line of match[1]!.split("\n")) {
+  for (const line of text.slice(range.start, range.end).split("\n")) {
     const colon = line.indexOf(":");
     if (colon <= 0) continue;
     const name = line.slice(0, colon).trim();
     if (fields.has(name)) duplicates.push(name);
     else fields.set(name, line.slice(colon + 1).trim());
   }
-  return { fields, body: text.slice(match[0].length), duplicates };
+  return { fields, body: text.slice(range.body), duplicates };
 }
 
 /** A `[a, b]` list value as its items; `null` when the value is not a bracketed list. */
