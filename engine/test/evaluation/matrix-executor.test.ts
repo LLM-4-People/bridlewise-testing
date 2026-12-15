@@ -14,7 +14,7 @@ import {
   type CellResultRecord,
   type MatrixExecutionResults,
 } from "../../src/evaluation/results-writer.ts";
-import { createScenarioRunner } from "../../src/evaluation/scenario-runner.ts";
+import { createScenarioRunner, type ScenarioRunner } from "../../src/evaluation/scenario-runner.ts";
 import { SEED_SCENARIOS, SEED_PROJECTS } from "../../src/evaluation/scenarios.ts";
 import { calculateBudget, formatBudgetReport } from "../../src/evaluation/budget-calculator.ts";
 import type {
@@ -122,7 +122,7 @@ type ExecutorHarness = Readonly<{
   progress: { updates: import("../../src/evaluation/matrix-executor.ts").ProgressUpdate[] };
 }>;
 
-async function runExecutor(adapter: ProviderAdapter, overrides: Record<string, unknown> = {}): Promise<{
+async function runExecutor(adapter: ProviderAdapter | (() => ProviderAdapter), overrides: Record<string, unknown> = {}): Promise<{
   outcome: import("../../src/evaluation/matrix-executor.ts").MatrixExecutorOutcome;
   harness: ExecutorHarness;
 }> {
@@ -139,7 +139,9 @@ async function runExecutor(adapter: ProviderAdapter, overrides: Record<string, u
   writer.writeMatrixDocument();
   const timeline = mkTimeline(dir);
   const progress = { updates: [] as import("../../src/evaluation/matrix-executor.ts").ProgressUpdate[] };
-  const runner = createScenarioRunner({ adapter });
+  const runner: ScenarioRunner = typeof adapter === "function"
+    ? { runCell: (request, options) => createScenarioRunner({ adapter: adapter() }).runCell(request, options) }
+    : createScenarioRunner({ adapter });
   const outcome = await executeMatrix({
     matrix,
     runner,
@@ -354,6 +356,88 @@ test("evaluation/matrix-executor: tokens accumulate from run usage", async () =>
   }
   assert.equal(outcome.tokensUsed, expected);
 });
+
+for (const { name, throwOnNthCall } of [
+  { name: "completed probe usage survives a main call failure", throwOnNthCall: 2 },
+  { name: "completed probe and main usage count once on success", throwOnNthCall: null },
+  { name: "no completed probe usage is reported when the probe fails", throwOnNthCall: 1 },
+] as const) {
+  test(`evaluation/matrix-executor: ${name}`, async () => {
+    const probeUsage = { promptTokens: 7, completionTokens: 4, totalTokens: 11 };
+    const mainUsage = { promptTokens: 13, completionTokens: 5, totalTokens: 18 };
+    const probeCompletes = throwOnNthCall !== 1;
+    const mainCompletes = throwOnNthCall === null;
+    const matrix = devMatrix();
+    const cellToArm = buildCellToArmMap(matrix);
+    const referencePopulation = matrix.cells.filter(cell => cellToArm.get(cell.cell_id) === "R1-reference").length;
+    // The executor shuffles before limiting. This guarantees a direct cell
+    // without depending on the generated seed or changing the frozen matrix.
+    const limitCells = probeCompletes ? referencePopulation + 1 : 1;
+    const { outcome, harness } = await runExecutor(() => sharedMakeMockProvider({
+      content: PASS_ALL_RESPONSE,
+      usage: mainUsage,
+      probeUsage,
+      ...(throwOnNthCall !== null ? { throwOnNthCall } : {}),
+    }), { limitCells, maxRunsPerCell: 1, concurrency: 1 });
+    try {
+      const results = readResults(harness.dir);
+      const progress = readProgress(harness.dir);
+      const referenceCells = results.cellResults.filter(cell => cell.conditionArm === "R1-reference");
+      const directCells = results.cellResults.filter(cell => cell.conditionArm !== "R1-reference");
+      if (probeCompletes) assert.ok(directCells.length > 0, "the injected adapter main call must be exercised");
+      const directTokens = probeCompletes ? probeUsage.totalTokens + (mainCompletes ? mainUsage.totalTokens : 0) : 0;
+      // The existing reference fetch fixture reports 15 main-call tokens and
+      // bypasses the adapter's second-call failure; its probe still uses P.
+      const referenceTokens = probeCompletes ? probeUsage.totalTokens + 15 : 0;
+      const expectedTokens = directCells.length * directTokens + referenceCells.length * referenceTokens;
+      assert.equal(outcome.tokensUsed, expectedTokens);
+      assert.equal(progress.tokensUsed, expectedTokens);
+      assert.equal(results.budget.tokensUsed, expectedTokens);
+      assert.equal(outcome.completedCells, limitCells);
+      assert.equal(results.cellResults.length, limitCells);
+      assert.equal(progress.completedCellIds.length, limitCells);
+      for (const cell of results.cellResults) {
+        assert.equal(cell.runs.length, 1);
+        assert.equal(cell.totalTokens, cell.conditionArm === "R1-reference" ? referenceTokens : directTokens);
+        assert.equal(cell.error, null);
+        const run = cell.runs[0]!;
+        const plannedCell = harness.matrix.cells.find(planned => planned.cell_id === cell.cellId)!;
+        assert.equal(run.runId, plannedCell.runs[0]!.run_id);
+        assert.equal(run.replicate, plannedCell.runs[0]!.replicate);
+        assert.equal(run.modelRevision.requestedModelId, cell.modelId);
+        assert.equal(run.modelRevision.mappingStatus, probeCompletes ? "exact" : "not-returned");
+        assert.equal(run.modelRevision.returnedModelId, probeCompletes ? cell.modelId : null);
+        if (probeCompletes) {
+          assert.deepEqual(run.capabilityProbe?.usage, probeUsage);
+          assert.equal(run.capabilityProbe?.content, "IDENTITY_PROBE_OK");
+          assert.equal(run.capabilityProbe?.headers["x-model-id"], cell.modelId);
+          assert.equal(Object.hasOwn(run.capabilityProbe!, "model"), false);
+          if (cell.conditionArm !== "R1-reference") {
+            assert.equal(run.isReference, false);
+            assert.equal(run.finishReason, mainCompletes ? "stop" : "error");
+            assert.equal(run.error, mainCompletes ? null : "forced throw on call 2");
+            assert.deepEqual(run.usage, mainCompletes ? mainUsage : undefined);
+            if (!mainCompletes) assert.equal(run.content, "");
+          }
+        } else {
+          // No completed probe response is available; this does not assert
+          // whether a real provider charged a failed request.
+          assert.equal(run.capabilityProbe, undefined);
+          assert.equal(run.usage, undefined);
+          assert.equal(run.finishReason, "identity_not_established");
+          assert.equal(run.error, null);
+          assert.equal(run.isReference, false);
+        }
+      }
+      for (const model of results.aggregates.perModel) {
+        const modelCells = results.cellResults.filter(cell => cell.modelId === model.modelId);
+        const expectedModelTokens = modelCells.reduce((sum, cell) => sum +
+          (cell.conditionArm === "R1-reference" ? referenceTokens : directTokens), 0);
+        assert.equal(model.totalTokens, expectedModelTokens);
+      }
+    } finally { rmSync(harness.dir, { recursive: true, force: true }); }
+  });
+}
 
 test("evaluation/matrix-executor: cell results include scenarioId and conditionArm", async () => {
   const { harness } = await runExecutor(makeMockProvider("test"));

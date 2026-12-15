@@ -8,12 +8,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { createScenarioRunner, type OfflineTrial } from "../../src/evaluation/scenario-runner.ts";
+import { detectAllMistakes } from "../../src/self-improving/mistake-detector.ts";
 import { buildCommandRecord, CommandLog } from "../../src/self-improving/command-log.ts";
-import { LearnedRulesStore, BestPracticesStore, loadSelfImprovingConfig } from "../../src/self-improving/config.ts";
+import { LearnedRulesStore, BestPracticesStore, escapeRegex, loadSelfImprovingConfig } from "../../src/self-improving/config.ts";
 import {
   applyRulesToOperations,
   type CleanOperation,
   LlmCallCounter,
+  validateRule,
+  applyProposedRules,
   runLearningRound,
 } from "../../src/self-improving/learner.ts";
 
@@ -85,6 +89,7 @@ test("learner: 50 mistakes → rules generated, 0 FPs, 0 LLM calls", () => {
   const cleanSet = buildCleanSet();
 
   const result = runLearningRound(log, rules, practices, config, 1, "test-source", { cleanSet });
+  assert.equal(result.offlineTrial, null, "training-set counts alone have no offline trial verdict");
   // The LlmCallCounter is asserted to stay 0 during learning.
   assert.equal(llmCounter.value(), 0);
   // Rules admitted: 6 distinct (cause) values appear in the outputs:
@@ -257,4 +262,219 @@ test("learner: config overrides drive behavior", () => {
   const result = runLearningRound(log, rules, practices, cfg, 1, "test");
   assert.equal(result.rulesAdmitted.length, 0);
   assert.equal(rules.size(), 0);
+});
+
+test("unassessed learning keeps the incumbent and reports missing clean observations", () => {
+  const log = buildLogWithMistakes("unassessed", [
+    { commandType: "search", cause: "invalid_regex", count: 2, failOutput: "regex error" },
+  ]);
+  const incumbent = {
+    id: "prior", type: "command_failed" as const, causeMatch: "^prior$", action: "prior",
+    admittedAt: 0, source: "prior", provenanceHash: "a".repeat(64),
+  };
+  for (const options of [undefined, { cleanSet: [] }]) {
+    const rules = new LearnedRulesStore([incumbent]);
+    const round = runLearningRound(log, rules, new BestPracticesStore(), config, 1, "test", options);
+    assert.equal(round.rulesProposed.length, 1);
+    assert.equal(round.rulesAdmitted.length, 0);
+    assert.deepEqual(round.rulesRejected, round.rulesProposed);
+    assert.deepEqual(round.rulesInconclusive, round.rulesProposed);
+    assert.deepEqual(rules.all(), [incumbent]);
+    assert.equal(round.ruleAdmissionBasis, "insufficient-evidence");
+    assert.equal(round.offlineTrial, null);
+    assert.equal(round.falsePositiveRate, null);
+    assert.equal(round.cleanControlsByType.command_failed, 0);
+    const mistakes = detectAllMistakes(log);
+    assert.deepEqual(validateRule(round.rulesProposed[0]!, mistakes, []), { admitted: false, reason: "missing_clean_controls" });
+    assert.deepEqual(applyProposedRules(round.rulesProposed, rules, config, mistakes, []).admitted, []);
+    assert.deepEqual(rules.all(), [incumbent]);
+  }
+});
+
+test("unrelated clean controls leave the proposal inconclusive", () => {
+  const log = buildLogWithMistakes("simulation", [
+    { commandType: "search", cause: "invalid_regex", count: 2, failOutput: "regex error" },
+  ]);
+  const round = runLearningRound(log, new LearnedRulesStore(), new BestPracticesStore(), config, 1, "test", {
+    cleanSet: [{ type: "deviation", cause: "usual task", wouldFail: false }],
+  });
+  assert.equal(round.ruleAdmissionBasis, "insufficient-evidence");
+  assert.deepEqual(round.cleanControlsByType, { command_failed: 0, deviation: 1 });
+  assert.equal(round.rulesProposed.length, 1);
+  assert.deepEqual(round.rulesAdmitted, []);
+  assert.deepEqual(round.rulesInconclusive, round.rulesProposed);
+  assert.equal(round.totalRules, 0);
+  assert.equal(round.offlineTrial, null);
+});
+
+test("a mixed simulation admits only rules with a same-type control", () => {
+  const log = buildLogWithMistakes("mixed", [
+    { commandType: "search", cause: "invalid_regex", count: 3, failOutput: "regex error" },
+    { commandType: "search", cause: "invalid_regex", count: 3, failOutput: "regex error" },
+  ]);
+  const rules = new LearnedRulesStore();
+  const round = runLearningRound(log, rules, new BestPracticesStore(), config, 1, "test", {
+    cleanSet: [{ type: "command_failed", cause: "valid_regex", wouldFail: false }],
+  });
+  assert.equal(round.ruleAdmissionBasis, "training-simulation");
+  assert.deepEqual(round.cleanControlsByType, { command_failed: 1, redundant_call: 0 });
+  assert.deepEqual(round.rulesAdmitted.map(rule => rule.spec.type), ["command_failed"]);
+  assert.deepEqual(round.rulesInconclusive.map(rule => rule.spec.type), ["redundant_call"]);
+  assert.deepEqual(round.rulesRejected, round.rulesInconclusive);
+  assert.deepEqual(rules.all().map(rule => rule.type), ["command_failed"]);
+});
+
+function tryLiteralSearchRule(action: string, {
+  taskId = "count-literal-matches", verifierAvailable = true, cleanSet = buildCleanSet(), ...constraints
+}: {
+  taskId?: string;
+  verifierAvailable?: boolean;
+  cleanSet?: readonly CleanOperation[];
+  trainingTaskIds?: readonly string[];
+  budget?: { maxRuns: number };
+} = {}) {
+  const training = buildLogWithMistakes("search-training", [
+    { commandType: "search", cause: "invalid_regex", count: 2, failOutput: "regex error: unterminated character class" },
+  ]);
+  const rules = new LearnedRulesStore();
+  const policy = { ...config.policy, command_failed: { ...config.policy.command_failed, invalid_regex: action } };
+  const inputs: string[] = [];
+  const artifacts: string[] = [];
+  const trial = {
+    ...constraints,
+    taskId,
+    input: JSON.stringify({ text: "paper.mill", queries: [".", "p"] }),
+    verifier: "literal-search-counts-v1",
+    checks: [{ id: "punctuation", kind: "target" }, { id: "letter", kind: "control" }] as const,
+    maxBytes: 4096,
+    execute(strategy: string, input: string) {
+      const specs: { type: string; causeMatch: string; action: string }[] = JSON.parse(strategy);
+      const task: { text: string; queries: string[] } = JSON.parse(input);
+      const escapeLiteral = specs.some((rule) => rule.type === "command_failed" && rule.action === "escape_literal");
+      const counts = task.queries.map((query) => {
+        const pattern = new RegExp(escapeLiteral ? escapeRegex(query) : query, "gu");
+        return [...task.text.matchAll(pattern)].length;
+      });
+      const artifact = JSON.stringify(counts);
+      inputs.push(input);
+      artifacts.push(artifact);
+      return artifact;
+    },
+    verify(artifact: string) {
+      if (!verifierAvailable) return null;
+      const counts: number[] = JSON.parse(artifact);
+      return [{ id: "punctuation", passed: counts[0] === 1 }, { id: "letter", passed: counts[1] === 2 }];
+    },
+  };
+  const result = runLearningRound(training, rules, new BestPracticesStore(), { ...config, policy }, 1, "search-training", {
+    cleanSet,
+    offlineTrial: trial,
+  });
+  return { result, newlyLearnedRules: rules.all(), inputs, artifacts };
+}
+
+test("learner admits a rule whose action improves a held-out literal search and preserves its clean control", () => {
+  const { result, newlyLearnedRules, inputs, artifacts } = tryLiteralSearchRule("escape_literal", { cleanSet: [] });
+  assert.equal(result.ruleAdmissionBasis, "held-out-trial");
+  assert.equal(result.falsePositiveRate, null);
+  assert.deepEqual(artifacts.toSorted(), ["[1,2]", "[10,2]"].toSorted());
+  assert.equal(inputs.length, 2);
+  assert.equal(inputs[0], inputs[1]);
+  assert.equal(result.offlineTrial?.decision, "candidate");
+  assert.equal(result.rulesAdmitted.length, 1);
+  assert.deepEqual(newlyLearnedRules.map((rule) => rule.action), ["escape_literal"]);
+});
+
+test("learner keeps the baseline when the proposed rule covers the training mistake but its action changes nothing", () => {
+  const { result, newlyLearnedRules, artifacts } = tryLiteralSearchRule("leave_literal_unescaped");
+  assert.deepEqual(artifacts, ["[10,2]", "[10,2]"]);
+  assert.equal(result.rulesProposed[0]?.spec.causeMatch, "^invalid_regex$");
+  assert.equal(result.offlineTrial?.decision, "baseline");
+  assert.equal(result.rulesAdmitted.length, 0);
+  assert.deepEqual(newlyLearnedRules, []);
+});
+
+test("learner leaves unverified and training-task proposals unadmitted", () => {
+  const unverified = tryLiteralSearchRule("escape_literal", { verifierAvailable: false });
+  const repeated = tryLiteralSearchRule("escape_literal", { taskId: "test-task", trainingTaskIds: ["earlier-training-task"] });
+  for (const { result, newlyLearnedRules } of [unverified, repeated]) {
+    assert.equal(result.rulesProposed.length, 1);
+    assert.equal(result.offlineTrial?.decision, "inconclusive");
+    assert.equal(result.rulesAdmitted.length, 0);
+    assert.deepEqual(newlyLearnedRules, []);
+  }
+  assert.deepEqual(repeated.inputs, [], "a training task is rejected before either trial executes");
+});
+
+test("learner excludes an earlier round's training task even when the current log uses a different task", () => {
+  const { result, inputs, newlyLearnedRules } = tryLiteralSearchRule("escape_literal", {
+    taskId: "earlier-training-task",
+    trainingTaskIds: ["earlier-training-task"],
+  });
+  assert.equal(result.rulesProposed.length, 1);
+  assert.equal(result.offlineTrial?.decision, "inconclusive");
+  assert.equal(result.offlineTrial?.reason, "training-task");
+  assert.deepEqual(inputs, []);
+  assert.deepEqual(newlyLearnedRules, []);
+});
+
+test("learner needs budget for both arms before running the held-out comparison", () => {
+  const { result, inputs, newlyLearnedRules } = tryLiteralSearchRule("escape_literal", { budget: { maxRuns: 1 } });
+  assert.equal(result.rulesProposed.length, 1);
+  assert.equal(result.offlineTrial?.decision, "inconclusive");
+  assert.equal(result.offlineTrial?.reason, "insufficient-run-budget");
+  assert.deepEqual(inputs, []);
+  assert.deepEqual(newlyLearnedRules, []);
+});
+
+test("learner evaluates the incumbent rules in their actual stored precedence", () => {
+  const existing = { type: "command_failed" as const, admittedAt: 1, source: "prior-round", provenanceHash: "a".repeat(64) };
+  const store = new LearnedRulesStore([
+    { ...existing, id: "z-specific", causeMatch: "^literal$", action: "literal-search" },
+    { ...existing, id: "a-general", causeMatch: ".*", action: "generic-search" },
+  ]);
+  const observed: string[] = [];
+  const result = runLearningRound(new CommandLog(), store, new BestPracticesStore(), config, 2, "next-round", {
+    offlineTrial: {
+      taskId: "held-out-order", input: "literal", verifier: "expected search mode", maxBytes: 4096,
+      checks: [{ id: "search-mode", kind: "target" }, { id: "valid-mode", kind: "control" }],
+      execute: (strategy, task) => {
+        const parsed: { causeMatch: string; action: string }[] = JSON.parse(strategy);
+        const action = parsed.find(rule => new RegExp(rule.causeMatch, "u").test(task))!.action;
+        observed.push(action);
+        return action;
+      },
+      verify: action => [{ id: "search-mode", passed: action === "literal-search" }, { id: "valid-mode", passed: action.endsWith("-search") }],
+    },
+  });
+  assert.deepEqual(observed, ["literal-search", "literal-search"]);
+  assert.equal(result.offlineTrial?.decision, "baseline");
+});
+
+test("offline evaluation and learning preserve the receiver of a class-backed trial", () => {
+  class HostTrial implements OfflineTrial {
+    readonly #artifact = "receiver-owned result";
+    readonly baseline = "existing strategy";
+    readonly candidate = "alternative strategy";
+    readonly verifier = "known output";
+    readonly checks = [{ id: "output", kind: "target" }, { id: "working", kind: "control" }] as const;
+    readonly maxBytes = 4096;
+    get taskId(): string { return "receiver-bound-task"; }
+    get input(): string { return this.#artifact; }
+    execute(_strategy: string, input: string): string | null {
+      return input === this.#artifact ? input : null;
+    }
+    verify(artifact: string) {
+      return this.checks.map(({ id }) => ({ id, passed: artifact === this.#artifact }));
+    }
+  }
+  const trial = new HostTrial();
+  const direct = createScenarioRunner().compareOfflineTrial(trial);
+  const round = runLearningRound(new CommandLog(), new LearnedRulesStore(), new BestPracticesStore(), config, 1, "held-out", { offlineTrial: trial });
+  assert.deepEqual([direct, round.offlineTrial].map(observation => [
+    observation?.decision, observation?.reason, observation?.baseline?.outcome, observation?.candidate?.outcome,
+  ]), [
+    ["baseline", "no-improvement", "measured", "measured"],
+    ["baseline", "no-improvement", "measured", "measured"],
+  ]);
 });
