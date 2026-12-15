@@ -70,6 +70,9 @@ The shared domain: the agnostic helpers every engine domain consumes, owned once
 - `type-guards.ts` — Canonical type-guard and exhaustiveness helpers.
 - `fault-description.ts` — `describeFault(value)`: the one TOTAL description of a thrown or rejected value (an Error, `undefined`, a Symbol, a null-prototype object, a throwing getter — one hostile getter loses only its own field) as plain strings, and `faultLine`/`describeFaultLine`: the one `Name [code]: message` spelling (the fault policy's report, a refusal reason, the database threads' restart report); a leaf module, so the fault policy, `guarded` and the debug system use it without a cycle.
 
+- `writing-config.ts`: Accepted spellings and stock introductions shared by runtime and source checks.
+- `writing-policy.ts`: Format-neutral writing spans and diagnostic matching shared by runtime labels and source adapters.
+
 ## Where it lives
 
 The folder lives at `engine/src/shared/`.

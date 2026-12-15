@@ -22,6 +22,7 @@ import { ISSUE_BODY_LIMIT, PROJECTION_INPUT_SCHEMA, type ProjectionInput } from 
 import { escapeGithubText } from "../../../shared/markup.ts";
 import { computeProjection, projectionInput } from "../../src/workflow/forge/projector/projection.ts";
 import { configuredConfinement, type ProjectorConfinement } from "../../src/workflow/forge/projector/confined.ts";
+import { lintAuthoredLabel } from "../../src/shared/writing-policy.ts";
 import { emptyKeepOutFacts } from "../support/keep-out-facts.ts";
 import { createTempDir } from "../support/temp-dir.ts";
 import { testGitIdentityEnvironment } from "../support/test-git-identity.ts";
@@ -75,7 +76,8 @@ test("a red workflow is ONE open, pinned Bug naming each failing test and its ow
     { path: "tests/b.test.ts", message: "a | b", owners: [] },
   ] }]), CONFINEMENT).projection;
   const issue = red.objects.find((object) => object.key === "MAIN-RED/door")!;
-  assert.deepEqual([issue.fields.title, issue.fields.type, issue.fields.state, issue.fields.pinned], ["main is red: door", "Bug", "open", true]);
+  assert.deepEqual(lintAuthoredLabel(String(issue.fields.title)), [], "The projector's own red title follows the shared writing policy");
+  assert.deepEqual([issue.fields.title, issue.fields.type, issue.fields.state, issue.fields.pinned], ["The main branch is red: door", "Bug", "open", true]);
   const block = String(issue.fields.block);
   assert.match(block, /^<!-- bridlewise:item=MAIN-RED\/door digest=[0-9a-f]{64} -->/u);
   assert.ok(block.includes(`| ${escapeGithubText("tests/a.test.ts")} | ${escapeGithubText("FLAKY-A")} | ${escapeGithubText("expected 1")} |`), "an owned failure names its open record; only the message's first line");
@@ -89,7 +91,8 @@ test("a red workflow is ONE open, pinned Bug naming each failing test and its ow
   assert.equal(closed.verified, true);
   assert.deepEqual(closed.foreignEdits, []);
   const live = github.get("issue", "MAIN-RED/door")!.fields;
-  assert.deepEqual([live.title, live.state, live.stateReason, live.pinned], ["main is green again: door", "closed", "completed", false]);
+  assert.deepEqual(lintAuthoredLabel(String(live.title)), [], "The projector's own green title follows the shared writing policy");
+  assert.deepEqual([live.title, live.state, live.stateReason, live.pinned], ["The main branch is green again: door", "closed", "completed", false]);
   // Another failure of the same workflow reopens the SAME issue: one per workflow, never one per run.
   const again = await applyProjection(red, github.store, { allowance: 100, previous: closed, foreignEdit: "approval" });
   assert.ok(again.writes.every((write) => write.kind !== "create"), "no second issue");
@@ -97,13 +100,13 @@ test("a red workflow is ONE open, pinned Bug naming each failing test and its ow
 });
 
 test("a run's texts are text: no code-span breakout, no markup, no @mention; a body past GitHub's limit ends with a stable count of what it does not show", () => {
-  const planted = computeProjection(input([{ workflow: "door", commit: RED, conclusion: "failure", runUrl: "https://github.com/owner/repo/actions/runs/1", failedTests: [
-    { path: "tests/x`; @everyone ping `y.test.ts", message: "@org/team look ``` <img src=x onerror=alert(1)> [x](javascript:y)", owners: ["@owner-team"] },
-  ] }]), CONFINEMENT).projection;
+  const reporter = { path: "tests/EXTERNAL FILE — unchanged`; @everyone ping `y.test.ts", message: "EXTERNAL REPORT — unchanged @org/team look ``` <img src=x onerror=alert(1)> [x](javascript:y)", owners: ["EXTERNAL OWNER — unchanged @owner-team"] };
+  const planted = computeProjection(input([{ workflow: "door", commit: RED, conclusion: "failure", runUrl: "https://github.com/owner/repo/actions/runs/1", failedTests: [reporter] }]), CONFINEMENT).projection;
   const block = String(planted.objects.find((object) => object.key === "MAIN-RED/door")!.fields.block);
   for (const raw of ["@everyone", "@org/team", "@owner-team", "<img", "](javascript"]) assert.ok(!block.includes(raw), `${raw} reached the issue raw:\n${block}`);
   const row = block.split("\n").find((line) => line.startsWith("| tests"))!;
   assert.doesNotMatch(row, /(?:^|[^\\])`/u, "no backtick opens a code span: every one is escaped");
+  assert.equal(row, `| ${escapeGithubText(reporter.path)} | ${escapeGithubText(reporter.owners[0]!)} | ${escapeGithubText(reporter.message)} |`, "Imported reporter case and punctuation stay exact through the existing markup owner");
   const many = Array.from({ length: 4000 }, (_, index) => ({ path: `tests/generated/${String(index).padStart(4, "0")}.test.ts`, message: "x".repeat(60), owners: [] as string[] }));
   const capped = String(computeProjection(input([{ workflow: "door", commit: RED, conclusion: "failure", runUrl: "https://github.com/owner/repo/actions/runs/1", failedTests: many }]), CONFINEMENT).projection.objects.find((object) => object.key === "MAIN-RED/door")!.fields.block);
   assert.ok(capped.length <= ISSUE_BODY_LIMIT, `the body is ${String(capped.length)} characters`);

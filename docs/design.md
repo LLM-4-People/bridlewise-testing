@@ -89,6 +89,9 @@ Semantic shape and text accompany color. A refusal is a decision, not a malfunct
 
 Sentence case, concise copy, familiar words. Preserve recorded and user text exactly. Essential metadata must remain legible; it may not rely on faint ink. The docs site uses a subset of this scale for long-form reading, with the same faces and palette roles.
 
+Check your staged copy with `node engine/scripts/verification/writing-sources.ts --staged`.
+The [writing decision](decisions/WRITING-STYLE-human-facing-text.md) covers authored prose, labels and preserved records.
+
 ## Shape and space
 
 - **Hairlines, not shadows.** Bezels are one-pixel lines. Raised surfaces are a luminance step, not a drop shadow.
