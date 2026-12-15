@@ -23,11 +23,12 @@ import { commandSubstitutions, networkInstalls, shellCommands, shellWords } from
  * and never cancels. Shorthand `concurrency: <group>` (a shared group with the
  * single-slot queue) is refused.
  *
- * Every check a pull request runs also runs in the merge queue. `main` is
- * guarded by a merge queue, which judges the composed tree on `merge_group`
- * events; a workflow that runs on `pull_request` but not on `merge_group`
- * would leave its check unreported in the queue (a required one would block
- * every land). The one exemption is named below with its reason.
+ * Every required check a pull request runs also runs in the merge queue.
+ * `main` is guarded by a merge queue, which judges the composed tree on
+ * `merge_group` events; a workflow omitting that trigger would leave its
+ * required checks unreported and block every land. The unrequired Engine
+ * job keeps PR, main-push and dispatch execution; only its optional composed
+ * preview is omitted. The separate PR-only workflow exemption is named below.
  *
  * A gating workflow (one the merge queue runs) triggers unconditionally on
  * `pull_request` and `merge_group` (no branch or path filter), and its
@@ -1242,8 +1243,28 @@ test("draft CI defers before checkout and keeps complete final qualification", (
   assert.equal(shards.concurrency.group, "test-shards-${{ " + PER_RUN_GROUP + " }}");
   assert.equal(shards.concurrency["cancel-in-progress"], false);
   const condition = "github.event_name != 'pull_request' || !github.event.pull_request.draft";
-  for (const [name, job] of Object.entries(ci.jobs)) {
-    assert.equal(job.if, condition, name + ": defer a draft before allocating a runner");
+  const engineCondition = "github.event_name != 'merge_group' && (" + condition + ")";
+  const assertJobConditions = (jobs) => {
+    assert.ok(Object.hasOwn(jobs, "engine-suite"), "retain the real Engine job");
+    for (const [name, job] of Object.entries(jobs)) {
+      assert.equal(job.if, name === "engine-suite" ? engineCondition : condition,
+        name + ": defer drafts; only the optional Engine job skips merge groups");
+    }
+  };
+  assertJobConditions(ci.jobs);
+  assert.ok(!declaredRequiredChecks().has(ci.jobs["engine-suite"].name), "skipping a merge-group job must never suppress a required check");
+  for (const [name, altered] of [
+    ["engine-suite", condition], // Restoring the overlapping optional execution is refused.
+    ["engine-suite", "github.event_name != 'merge_group'"], // Drafts must still defer.
+    ["engine-suite", "github.event_name == 'push'"], // PR and dispatch execution must remain.
+    ["gate", engineCondition],
+    ["generated", engineCondition],
+    ["rendered", engineCondition],
+    ["shards", engineCondition],
+  ]) {
+    const planted = structuredClone(ci.jobs);
+    planted[name].if = altered;
+    assert.throws(() => assertJobConditions(planted), { code: "ERR_ASSERTION" }, name + ": refuse an altered event boundary");
   }
   for (const [job, required, deferred] of [
     ["gate", "Typecheck, public tests, build", "Draft qualification deferred"],
