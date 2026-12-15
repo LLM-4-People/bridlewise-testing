@@ -652,6 +652,39 @@ test("a plan and wrapped shard reports merge into a receipt bound to one commit"
     assert.equal(receipt.testPhaseMs, 1_500);
     assert.equal(receipt.testPhaseCpuMs, 2_000);
 
+    // The merge job installs no packages. A fresh process denies bare package
+    // resolution, then exercises both assignment and the real receipt replay.
+    const replay = execFileSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", String.raw`
+      import assert from "node:assert/strict";
+      import { isBuiltin, registerHooks } from "node:module";
+      import { isAbsolute } from "node:path";
+      registerHooks({ resolve(specifier, context, nextResolve) {
+        if (!isBuiltin(specifier) && !specifier.startsWith(".") && !specifier.startsWith("file:") && !isAbsolute(specifier)) {
+          throw new Error("package resolution forbidden: " + specifier);
+        }
+        return nextResolve(specifier, context);
+      } });
+      await assert.rejects(import("zod"), (error) => error instanceof Error && error.message === "package resolution forbidden: zod");
+      const input = JSON.parse(process.argv[1]);
+      const { assignShards } = await import(input.manifestModule);
+      const { mergeShardReports } = await import(input.mergeModule);
+      assert.deepEqual(assignShards([
+        { path: "a", weightMs: 90 }, { path: "b", weightMs: 60 },
+        { path: "c", weightMs: 30 }, { path: "d", weightMs: 20 },
+      ], 2).map((shard) => shard.files), [["a", "d"], ["b", "c"]]);
+      const result = mergeShardReports(input.options);
+      console.log(JSON.stringify({ head: result.headSha, assignment: result.assignmentHash, passed: result.passedTests }));
+    `, JSON.stringify({
+      manifestModule: new URL("../../scripts/test-shard-manifest.mjs", import.meta.url).href,
+      mergeModule: new URL("../../scripts/test-shard-merge.mjs", import.meta.url).href,
+      options: {
+        root: work, manifestPath: join(planDir, "manifest.json"), weightsPath: manifest,
+        planPath: join(planDir, "plan.json"), shardPaths: reports, expectedShards: 2,
+        headSha: head, outPath: join(work, "package-free-receipt.json"),
+      },
+    })], { encoding: "utf8" });
+    assert.deepEqual(JSON.parse(replay), { head, assignment: receipt.assignmentHash, passed: 2 });
+
     assert.throws(
       () => mergeShardReports({
         root: work,
